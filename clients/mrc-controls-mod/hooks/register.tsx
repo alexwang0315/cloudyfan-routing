@@ -13,7 +13,9 @@ const monitor = atom({ plugin: 'mrc-controls', key: 'monitor' } as const, { stat
 type Field = keyof typeof DEFINITION.fields
 const FIELDS = ['risk', 'route', 'setting', 'escalation', 'max_usd'] as const satisfies readonly Field[]
 
-const DEFAULT_MONITOR_PORT = 18767
+// 18767 is the MR60 radar tunnel in the root launch.json; 18768–18776 are other previews.
+const DEFAULT_MONITOR_PORT = 18777
+const PREVIEW_DATA = 'runtime/mrc-controls-preview'
 let preview: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | null = null
 
 export function tags(c: Controls): string[] {
@@ -151,7 +153,15 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
     return failed
   }
   await update($, monitor, () => ({ state: 'starting' }))
-  const child = $.process.spawn({ argv: [`${root}/scripts/preview`, '--port', String(port)], cwd: root })
+  // Monitor's identity store refuses a data folder others can read, so the preview gets its own 0700 one.
+  const data = `${root}/${PREVIEW_DATA}`
+  const made = await $.process.run(['/bin/sh', '-c', 'mkdir -p "$1" && chmod 700 "$1"', 'sh', data]).catch(() => null)
+  if (made?.exitCode !== 0) {
+    const failed: MonitorState = { state: 'failed', detail: `無法建立預覽資料夾 ${PREVIEW_DATA}` }
+    await update($, monitor, () => failed)
+    return failed
+  }
+  const child = $.process.spawn({ argv: [`${root}/scripts/preview`, '--port', String(port), '--data', data], cwd: root })
   preview = child
   void (async () => {
     let tail = ''
@@ -166,7 +176,9 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
       if (preview === child) preview = null
       const lastLine = tail.trim().split('\n').pop() ?? ''
       await update($, monitor, (m): MonitorState =>
-        m.state === 'up' || m.state === 'starting' ? { state: 'down', detail: lastLine ? `${ended}；${lastLine.slice(0, 120)}` : ended } : m,
+        m.state === 'up' || m.state === 'starting'
+          ? { state: m.state === 'up' ? 'down' : 'failed', detail: lastLine ? `${ended}；${lastLine.slice(0, 160)}` : ended }
+          : m,
       )
     }
   })()
@@ -178,12 +190,14 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
       return up
     }
   }
-  if (preview === child) {
-    await child.return(undefined as never).catch(() => undefined)
-    preview = null
-  }
-  const failed: MonitorState = { state: 'failed', detail: '20 秒內沒有回應' }
+  const now = await read($, monitor)
+  if (now.state === 'failed') return now
+  const failed: MonitorState = { state: 'failed', detail: '20 秒內沒有回應，已停止預覽' }
   await update($, monitor, () => failed)
+  if (preview === child) {
+    preview = null
+    await child.return(undefined as never).catch(() => undefined)
+  }
   return failed
 }
 

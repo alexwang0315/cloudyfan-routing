@@ -88,7 +88,7 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - 狀態列：顯示目前設定、上一題的一行回報與累計花費。
   - 「MRC 控制」面板：`/mrc` 開啟，切換風險、路徑、模型、升級與花費上限。
   - 高風險確認按鈕：命中判斷清單、又還沒設定風險時，先擋下訊息，由使用者選「改用高風險送出／維持一般送出／取消」。
-  - Monitor 區塊（0.2.0）：面板與 `/mrc monitor［檢查｜啟動｜停止］`可以檢查本機 Monitor、啟動或停止預覽（`scripts/preview`，上游是 MockTransport，不呼叫真實模型），執行中時提供開啟頁面的連結。Monitor 資料夾預設從工作目錄往上找，也可以在 `/config` 設定 `monitor_root` 與 `monitor_port`（預設 18767）。預覽只活在這個 mod 載入期間，mod 重新載入就會停止。
+  - Monitor 區塊（0.2.0）：面板與 `/mrc monitor［檢查｜啟動｜停止］`可以檢查本機 Monitor、啟動或停止預覽（`scripts/preview`，上游是 MockTransport，不呼叫真實模型），執行中時提供開啟頁面的連結。Monitor 資料夾預設從工作目錄往上找，也可以在 `/config` 設定 `monitor_root` 與 `monitor_port`（預設 18777；18767 是根目錄 `launch.json` 裡 MR60 雷達 Monitor 的通道）。預覽用自己的資料夾 `runtime/mrc-controls-preview`（權限 700）：Monitor 預設的 `runtime/local-integration` 權限是 755，新版身分庫會拒絕啟動。預覽只活在這個 mod 載入期間，mod 重新載入就會停止。
   - 面板的設定以 `mrc-controls（mod）` 區塊附在訊息後面，skill 把它當成單題標記，所以兩種前端送出的是同一組 `overrides`。
   - `hooks/definition.ts` 由 `controls definition --typescript` 產生，`tests/test_controls.py` 核對沒有漂移。
 

@@ -38,8 +38,8 @@ test('Monitor is looked for upward from the session folder, or at the configured
   ])
   expect(monitorCandidates('/x/cloudyfan-monitor', '')[0]).toBe('/x/cloudyfan-monitor')
   expect(monitorCandidates('/a/b', '/opt/cloudyfan-monitor/')).toEqual(['/opt/cloudyfan-monitor'])
-  expect(monitorText({ state: 'up', startedHere: true }, 18767)).toBe('Monitor 執行中（127.0.0.1:18767，由這個 mod 啟動）')
-  expect(monitorText({ state: 'down' }, 18767)).toBe('Monitor 沒在執行')
+  expect(monitorText({ state: 'up', startedHere: true }, 18777)).toBe('Monitor 執行中（127.0.0.1:18777，由這個 mod 啟動）')
+  expect(monitorText({ state: 'down' }, 18777)).toBe('Monitor 沒在執行')
 })
 
 test('/mrc monitor reports a Monitor that is not running', async ($, on) => {

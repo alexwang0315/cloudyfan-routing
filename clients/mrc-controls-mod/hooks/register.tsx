@@ -53,7 +53,7 @@ export function applyWords(c: Controls, words: string[]): Controls | string {
   const [label, word] = words
   const field = label === undefined ? undefined : byLabel[label]
   if (field === undefined || word === undefined || words.length !== 2) {
-    return '用法：/mrc 風險 高｜/mrc 路徑 二｜/mrc 模型 sonnet-xhigh｜/mrc 升級 關｜/mrc 上限 0.5（「自動」「無」「開」改回預設）｜/mrc monitor［檢查｜啟動｜停止］'
+    return '用法：/mrc 風險 高｜/mrc 路徑 二｜/mrc 模型 sonnet-xhigh｜/mrc 升級 關｜/mrc 上限 0.5（「自動」「無」「開」改回預設）｜/mrc monitor［檢查｜啟動｜開啟｜停止］'
   }
   const spec = DEFINITION.fields[field]
   const next: Controls = { ...c }
@@ -89,7 +89,7 @@ export function monitorCandidates(cwd: string, configured: string): string[] {
 
 export function monitorText(m: MonitorState, port: number): string {
   switch (m.state) {
-    case 'up': return `Monitor 執行中（127.0.0.1:${port}${m.startedHere ? '，由這個 mod 啟動' : ''}）`
+    case 'up': return `Monitor 執行中（127.0.0.1:${port}${m.startedHere ? '，由這個 mod 啟動' : ''}）${m.detail ? '：' + m.detail : ''}`
     case 'down': return `Monitor 沒在執行${m.detail ? '：' + m.detail : ''}`
     case 'starting': return 'Monitor 啟動中…'
     case 'checking': return '檢查 Monitor 中…'
@@ -185,7 +185,8 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
   for (let i = 0; i < 40 && preview === child; i++) {
     await $.clock.sleep(500)
     if (await probe($, port)) {
-      const up: MonitorState = { state: 'up', startedHere: true }
+      const problem = await openMonitor($, `http://127.0.0.1:${port}/`)
+      const up: MonitorState = problem === null ? { state: 'up', startedHere: true } : { state: 'up', startedHere: true, detail: problem }
       await update($, monitor, () => up)
       return up
     }
@@ -199,6 +200,12 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
     await child.return(undefined as never).catch(() => undefined)
   }
   return failed
+}
+
+// A remote surface (the desktop app) draws a non-https Link as plain text, so the page opens in the default browser.
+async function openMonitor($: EngineInterface, url: string): Promise<string | null> {
+  const opened = await $.process.run(['/usr/bin/open', url]).catch(() => null)
+  return opened?.exitCode === 0 ? null : `無法打開瀏覽器；請自己開啟 ${url}`
 }
 
 async function stopMonitor($: EngineInterface): Promise<MonitorState> {
@@ -215,6 +222,13 @@ async function stopMonitor($: EngineInterface): Promise<MonitorState> {
   return m
 }
 
+async function openFromCommand($: EngineInterface, port: number, url: string): Promise<MonitorState> {
+  const m = await checkMonitor($, port)
+  if (m.state !== 'up') return m
+  const problem = await openMonitor($, url)
+  return problem === null ? m : { ...m, detail: problem }
+}
+
 const RISK_COLOR = { high: 'warning', normal: 'success' } as const
 
 export const register: Register = (on, options) => {
@@ -225,7 +239,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'mrc',
       description: 'MRC 控制：開啟面板、設定 風險／路徑／模型／升級／上限，或檢查與啟動 Monitor',
-      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5｜monitor 檢查／啟動／停止]',
+      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5｜monitor 檢查／啟動／開啟／停止]',
     })
     await refresh($)
     return next(e)
@@ -244,10 +258,11 @@ export const register: Register = (on, options) => {
       const action = words[1] ?? '檢查'
       const m =
         action === '啟動' ? await startMonitor($, options)
+        : action === '開啟' ? await openFromCommand($, port, url)
         : action === '停止' ? await stopMonitor($)
         : action === '檢查' ? await checkMonitor($, port)
         : null
-      if (m === null) return { text: '用法：/mrc monitor［檢查｜啟動｜停止］' }
+      if (m === null) return { text: '用法：/mrc monitor［檢查｜啟動｜開啟｜停止］' }
       return { text: m.state === 'up' ? `${monitorText(m, port)}：${url}` : monitorText(m, port) }
     }
     const result = applyWords(await read($, controls), words)
@@ -316,7 +331,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Text, Link } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const c = await read($, controls)
     const task = await read($, last)
     const m = await read($, monitor)
@@ -407,7 +422,10 @@ export const register: Register = (on, options) => {
           <Box gap="sm" alignItems="center" flexWrap="wrap">
             <Button key="check" variant="secondary" label="檢查" onPress={async () => void (await checkMonitor($, port))} />
             {m.state === 'up' ? (
-              <Link key="open" href={url} label="開啟 Monitor ↗" />
+              <Button key="open" variant="primary" label="開啟 Monitor ↗" onPress={async () => {
+                const problem = await openMonitor($, url)
+                if (problem !== null) await update($, monitor, (old): MonitorState => ({ ...old, detail: problem }))
+              }} />
             ) : (
               <Button key="start" variant="primary" label="啟動預覽" onPress={async () => void (await startMonitor($, options))} />
             )}
@@ -415,6 +433,7 @@ export const register: Register = (on, options) => {
               <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void (await stopMonitor($))} />
             ) : null}
           </Box>
+          {m.state === 'up' ? <Text color="subtle">網址：{url}</Text> : null}
           <Text color="subtle" dimColor>預覽是本機示範服務：上游是模擬的，不呼叫真實模型、不花錢。</Text>
         </Box>
 

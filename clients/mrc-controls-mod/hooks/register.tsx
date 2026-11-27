@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PluginOptions, ProcessSpawnChunk, ProcessSpawnResult, HookStream, Register } from 'claude-code'
+import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
 import type { Controls, LastTask, MonitorState, Pending } from '../types'
 import { DEFINITION } from './definition'
@@ -16,7 +16,6 @@ const FIELDS = ['risk', 'route', 'setting', 'escalation', 'max_usd'] as const sa
 // 18767 is the MR60 radar tunnel in the root launch.json; 18768–18776 are other previews.
 const DEFAULT_MONITOR_PORT = 18777
 const PREVIEW_DATA = 'runtime/mrc-controls-preview'
-let preview: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | null = null
 
 export function tags(c: Controls): string[] {
   const out: string[] = []
@@ -124,20 +123,57 @@ async function probe($: EngineInterface, port: number): Promise<boolean> {
   }
 }
 
-async function checkMonitor($: EngineInterface, port: number): Promise<MonitorState> {
+// The preview runs on its own session (setsid), so it outlives a button press and a mod reload;
+// preview.pid in its data folder is how this mod finds, and only ever stops, the one it started.
+const START_SH = `set -e
+mkdir -p "$3"; chmod 700 "$3"; cd "$1"
+/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' ./scripts/preview --port "$2" --data "$3" </dev/null >"$3/preview.log" 2>&1 &
+echo $! > "$3/preview.pid"`
+const OURS_SH = `pid=$(cat "$1/preview.pid" 2>/dev/null) || exit 1
+case "$(ps -p "$pid" -o command= 2>/dev/null)" in *cloudyfan_monitor*) echo "$pid" ;; *) exit 1 ;; esac`
+
+async function run($: EngineInterface, argv: readonly string[]) {
+  try {
+    return await $.process.run(argv)
+  } catch {
+    return null
+  }
+}
+
+async function sh($: EngineInterface, script: string, ...args: string[]) {
+  return run($, ['/bin/sh', '-c', script, 'sh', ...args])
+}
+
+async function ourPreview($: EngineInterface, data: string | null): Promise<string | null> {
+  if (data === null) return null
+  const found = await sh($, OURS_SH, data)
+  return found?.exitCode === 0 ? found.stdout.trim() : null
+}
+
+async function previewData($: EngineInterface, options: PluginOptions): Promise<string | null> {
+  const root = await findMonitorRoot($, options)
+  return root === null ? null : `${root}/${PREVIEW_DATA}`
+}
+
+async function checkMonitor($: EngineInterface, options: PluginOptions): Promise<MonitorState> {
   await update($, monitor, (m): MonitorState => ({ ...m, state: 'checking' }))
+  const port = monitorPort(options)
   const up = await probe($, port)
+  const mine = (await ourPreview($, await previewData($, options))) !== null
   const next: MonitorState = up
-    ? { state: 'up', startedHere: preview !== null }
-    : { state: 'down', detail: '按「啟動預覽」開一個本機示範服務' }
+    ? { state: 'up', startedHere: mine }
+    : mine
+      ? { state: 'starting', startedHere: true }
+      : { state: 'down', detail: '按「啟動預覽」開一個本機示範服務' }
   await update($, monitor, () => next)
   return next
 }
 
 async function findMonitorRoot($: EngineInterface, options: PluginOptions): Promise<string | null> {
   const configured = typeof options.monitor_root === 'string' ? options.monitor_root.trim() : ''
-  for (const dir of monitorCandidates(await $.session.cwd(), configured)) {
-    const found = await $.process.run(['test', '-x', `${dir}/scripts/preview`]).catch(() => null)
+  const cwd = await $.session.cwd().catch(() => '')
+  for (const dir of monitorCandidates(cwd, configured)) {
+    const found = await run($, ['test', '-x', `${dir}/scripts/preview`])
     if (found?.exitCode === 0) return dir
   }
   return null
@@ -145,7 +181,8 @@ async function findMonitorRoot($: EngineInterface, options: PluginOptions): Prom
 
 async function startMonitor($: EngineInterface, options: PluginOptions): Promise<MonitorState> {
   const port = monitorPort(options)
-  if (await probe($, port)) return checkMonitor($, port)
+  const url = `http://127.0.0.1:${port}/`
+  if (await probe($, port)) return openFromCommand($, options, url)
   const root = await findMonitorRoot($, options)
   if (root === null) {
     const failed: MonitorState = { state: 'failed', detail: '找不到 cloudyfan-monitor 資料夾，請在 /config 設定 mrc-controls 的 monitor_root' }
@@ -155,75 +192,55 @@ async function startMonitor($: EngineInterface, options: PluginOptions): Promise
   await update($, monitor, () => ({ state: 'starting' }))
   // Monitor's identity store refuses a data folder others can read, so the preview gets its own 0700 one.
   const data = `${root}/${PREVIEW_DATA}`
-  const made = await $.process.run(['/bin/sh', '-c', 'mkdir -p "$1" && chmod 700 "$1"', 'sh', data]).catch(() => null)
-  if (made?.exitCode !== 0) {
-    const failed: MonitorState = { state: 'failed', detail: `無法建立預覽資料夾 ${PREVIEW_DATA}` }
-    await update($, monitor, () => failed)
-    return failed
-  }
-  const child = $.process.spawn({ argv: [`${root}/scripts/preview`, '--port', String(port), '--data', data], cwd: root })
-  preview = child
-  void (async () => {
-    let tail = ''
-    let ended = ''
-    try {
-      for await (const piece of child) tail = (tail + piece.text).slice(-300)
-      const result = await child.result
-      ended = result.code === 0 || result.signal !== null ? '預覽已停止' : `預覽結束（代碼 ${result.code}）`
-    } catch (error) {
-      ended = `預覽無法啟動：${String(error).slice(0, 160)}`
-    } finally {
-      if (preview === child) preview = null
-      const lastLine = tail.trim().split('\n').pop() ?? ''
-      await update($, monitor, (m): MonitorState =>
-        m.state === 'up' || m.state === 'starting'
-          ? { state: m.state === 'up' ? 'down' : 'failed', detail: lastLine ? `${ended}；${lastLine.slice(0, 160)}` : ended }
-          : m,
-      )
+  if ((await ourPreview($, data)) === null) {
+    const started = await sh($, START_SH, root, String(port), data)
+    if (started?.exitCode !== 0) {
+      const failed: MonitorState = { state: 'failed', detail: `預覽無法啟動：${(started?.stderr ?? '').trim().slice(-160) || '原因不明'}` }
+      await update($, monitor, () => failed)
+      return failed
     }
-  })()
-  for (let i = 0; i < 40 && preview === child; i++) {
+  }
+  for (let i = 0; i < 40; i++) {
     await $.clock.sleep(500)
     if (await probe($, port)) {
-      const problem = await openMonitor($, `http://127.0.0.1:${port}/`)
-      const up: MonitorState = problem === null ? { state: 'up', startedHere: true } : { state: 'up', startedHere: true, detail: problem }
+      const problem = await openMonitor($, url)
+      const up: MonitorState = { state: 'up', startedHere: true, ...(problem === null ? {} : { detail: problem }) }
       await update($, monitor, () => up)
       return up
     }
+    if ((await ourPreview($, data)) === null) break
   }
-  const now = await read($, monitor)
-  if (now.state === 'failed') return now
-  const failed: MonitorState = { state: 'failed', detail: '20 秒內沒有回應，已停止預覽' }
+  const log = await sh($, 'tail -n 2 "$1/preview.log"', data)
+  const lastLine = (log?.stdout ?? '').trim().split('\n').pop()?.slice(0, 160) ?? ''
+  if ((await ourPreview($, data)) !== null) await stopPreview($, data)
+  const failed: MonitorState = { state: 'failed', detail: lastLine ? `預覽沒有起來；${lastLine}` : '20 秒內沒有回應，已停止預覽' }
   await update($, monitor, () => failed)
-  if (preview === child) {
-    preview = null
-    await child.return(undefined as never).catch(() => undefined)
-  }
   return failed
 }
 
 // A remote surface (the desktop app) draws a non-https Link as plain text, so the page opens in the default browser.
 async function openMonitor($: EngineInterface, url: string): Promise<string | null> {
-  const opened = await $.process.run(['/usr/bin/open', url]).catch(() => null)
+  const opened = await run($, ['/usr/bin/open', url])
   return opened?.exitCode === 0 ? null : `無法打開瀏覽器；請自己開啟 ${url}`
 }
 
-async function stopMonitor($: EngineInterface): Promise<MonitorState> {
-  const child = preview
-  if (child === null) {
-    const m: MonitorState = { state: 'down', detail: '這個 mod 沒有啟動過預覽；別處開的 Monitor 要在原處關閉' }
-    await update($, monitor, () => m)
-    return m
-  }
-  preview = null
-  await child.return(undefined as never).catch(() => undefined)
-  const m: MonitorState = { state: 'down', detail: '預覽已停止' }
+async function stopPreview($: EngineInterface, data: string): Promise<boolean> {
+  const stopped = await sh($, `${OURS_SH.replace('echo "$pid"', 'kill "$pid"')}\nrm -f "$1/preview.pid"`, data)
+  return stopped?.exitCode === 0
+}
+
+async function stopMonitor($: EngineInterface, options: PluginOptions): Promise<MonitorState> {
+  const data = await previewData($, options)
+  const stopped = data !== null && (await ourPreview($, data)) !== null && (await stopPreview($, data))
+  const m: MonitorState = stopped
+    ? { state: 'down', detail: '預覽已停止' }
+    : { state: 'down', detail: '這個 mod 沒有啟動中的預覽；別處開的 Monitor 要在原處關閉' }
   await update($, monitor, () => m)
   return m
 }
 
-async function openFromCommand($: EngineInterface, port: number, url: string): Promise<MonitorState> {
-  const m = await checkMonitor($, port)
+async function openFromCommand($: EngineInterface, options: PluginOptions, url: string): Promise<MonitorState> {
+  const m = await checkMonitor($, options)
   if (m.state !== 'up') return m
   const problem = await openMonitor($, url)
   return problem === null ? m : { ...m, detail: problem }
@@ -251,16 +268,16 @@ export const register: Register = (on, options) => {
       await update($, controls, c => ({ ...c, enabled: true }))
       await $.ui.open({ id: PANE, title: 'MRC 控制' })
       await refresh($)
-      void checkMonitor($, port)
+      void checkMonitor($, options)
       return { text: 'MRC 控制已開啟。' }
     }
     if (words[0]?.toLowerCase() === 'monitor') {
       const action = words[1] ?? '檢查'
       const m =
         action === '啟動' ? await startMonitor($, options)
-        : action === '開啟' ? await openFromCommand($, port, url)
-        : action === '停止' ? await stopMonitor($)
-        : action === '檢查' ? await checkMonitor($, port)
+        : action === '開啟' ? await openFromCommand($, options, url)
+        : action === '停止' ? await stopMonitor($, options)
+        : action === '檢查' ? await checkMonitor($, options)
         : null
       if (m === null) return { text: '用法：/mrc monitor［檢查｜啟動｜開啟｜停止］' }
       return { text: m.state === 'up' ? `${monitorText(m, port)}：${url}` : monitorText(m, port) }
@@ -420,7 +437,7 @@ export const register: Register = (on, options) => {
             <Text color={monitorColor}>● {monitorText(m, port)}</Text>
           </Box>
           <Box gap="sm" alignItems="center" flexWrap="wrap">
-            <Button key="check" variant="secondary" label="檢查" onPress={async () => void (await checkMonitor($, port))} />
+            <Button key="check" variant="secondary" label="檢查" onPress={async () => void (await checkMonitor($, options))} />
             {m.state === 'up' ? (
               <Button key="open" variant="primary" label="開啟 Monitor ↗" onPress={async () => {
                 const problem = await openMonitor($, url)
@@ -429,8 +446,8 @@ export const register: Register = (on, options) => {
             ) : (
               <Button key="start" variant="primary" label="啟動預覽" onPress={async () => void (await startMonitor($, options))} />
             )}
-            {preview !== null ? (
-              <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void (await stopMonitor($))} />
+            {m.startedHere ? (
+              <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void (await stopMonitor($, options))} />
             ) : null}
           </Box>
           {m.state === 'up' ? <Text color="subtle">網址：{url}</Text> : null}

@@ -1,16 +1,20 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, PluginOptions, ProcessSpawnChunk, ProcessSpawnResult, HookStream, Register } from 'claude-code'
 
-import type { Controls, LastTask, Pending } from '../types'
+import type { Controls, LastTask, MonitorState, Pending } from '../types'
 import { DEFINITION } from './definition'
 
 const PANE = 'mrc-controls'
 const controls = atom({ plugin: 'mrc-controls', key: 'controls' } as const, {} as Controls, { shape: 'controls-1' })
 const pending = atom({ plugin: 'mrc-controls', key: 'pending' } as const, null as Pending | null)
 const last = atom({ plugin: 'mrc-controls', key: 'last' } as const, null as LastTask | null)
+const monitor = atom({ plugin: 'mrc-controls', key: 'monitor' } as const, { state: 'unknown' } as MonitorState)
 
 type Field = keyof typeof DEFINITION.fields
 const FIELDS = ['risk', 'route', 'setting', 'escalation', 'max_usd'] as const satisfies readonly Field[]
+
+const DEFAULT_MONITOR_PORT = 18767
+let preview: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | null = null
 
 export function tags(c: Controls): string[] {
   const out: string[] = []
@@ -47,7 +51,7 @@ export function applyWords(c: Controls, words: string[]): Controls | string {
   const [label, word] = words
   const field = label === undefined ? undefined : byLabel[label]
   if (field === undefined || word === undefined || words.length !== 2) {
-    return '用法：/mrc 風險 高｜/mrc 路徑 二｜/mrc 模型 sonnet-xhigh｜/mrc 升級 關｜/mrc 上限 0.5（「自動」「無」「開」改回預設）'
+    return '用法：/mrc 風險 高｜/mrc 路徑 二｜/mrc 模型 sonnet-xhigh｜/mrc 升級 關｜/mrc 上限 0.5（「自動」「無」「開」改回預設）｜/mrc monitor［檢查｜啟動｜停止］'
   }
   const spec = DEFINITION.fields[field]
   const next: Controls = { ...c }
@@ -69,6 +73,29 @@ export function applyWords(c: Controls, words: string[]): Controls | string {
   return `${spec.command.slice(1)} 不接受「${word}」`
 }
 
+export function monitorCandidates(cwd: string, configured: string): string[] {
+  if (configured !== '') return [configured.replace(/\/+$/, '')]
+  const out: string[] = []
+  let dir = cwd.replace(/\/+$/, '')
+  for (let i = 0; i < 8 && dir !== ''; i++) {
+    if (dir.endsWith('/cloudyfan-monitor')) out.push(dir)
+    out.push(`${dir}/cloudyfan-monitor`)
+    dir = dir.slice(0, dir.lastIndexOf('/'))
+  }
+  return out
+}
+
+export function monitorText(m: MonitorState, port: number): string {
+  switch (m.state) {
+    case 'up': return `Monitor 執行中（127.0.0.1:${port}${m.startedHere ? '，由這個 mod 啟動' : ''}）`
+    case 'down': return `Monitor 沒在執行${m.detail ? '：' + m.detail : ''}`
+    case 'starting': return 'Monitor 啟動中…'
+    case 'checking': return '檢查 Monitor 中…'
+    case 'failed': return `Monitor 無法使用：${m.detail ?? '原因不明'}`
+    default: return 'Monitor 還沒檢查'
+  }
+}
+
 function contextBlock(c: Controls): string {
   return (
     'mrc-controls（mod）：使用者在 MRC 控制面板上設定了這題的控制，等同在訊息開頭加上這些單題標記：' +
@@ -82,12 +109,109 @@ async function refresh($: EngineInterface) {
   $.ui.status(c.enabled ? statusText(c, await read($, last)) : undefined)
 }
 
-export const register: Register = on => {
+function monitorPort(options: PluginOptions): number {
+  const port = options.monitor_port
+  return typeof port === 'number' && Number.isInteger(port) && port > 0 && port < 65536 ? port : DEFAULT_MONITOR_PORT
+}
+
+async function probe($: EngineInterface, port: number): Promise<boolean> {
+  try {
+    return (await $.http.fetch(`http://127.0.0.1:${port}/`)).ok
+  } catch {
+    return false
+  }
+}
+
+async function checkMonitor($: EngineInterface, port: number): Promise<MonitorState> {
+  await update($, monitor, (m): MonitorState => ({ ...m, state: 'checking' }))
+  const up = await probe($, port)
+  const next: MonitorState = up
+    ? { state: 'up', startedHere: preview !== null }
+    : { state: 'down', detail: '按「啟動預覽」開一個本機示範服務' }
+  await update($, monitor, () => next)
+  return next
+}
+
+async function findMonitorRoot($: EngineInterface, options: PluginOptions): Promise<string | null> {
+  const configured = typeof options.monitor_root === 'string' ? options.monitor_root.trim() : ''
+  for (const dir of monitorCandidates(await $.session.cwd(), configured)) {
+    const found = await $.process.run(['test', '-x', `${dir}/scripts/preview`]).catch(() => null)
+    if (found?.exitCode === 0) return dir
+  }
+  return null
+}
+
+async function startMonitor($: EngineInterface, options: PluginOptions): Promise<MonitorState> {
+  const port = monitorPort(options)
+  if (await probe($, port)) return checkMonitor($, port)
+  const root = await findMonitorRoot($, options)
+  if (root === null) {
+    const failed: MonitorState = { state: 'failed', detail: '找不到 cloudyfan-monitor 資料夾，請在 /config 設定 mrc-controls 的 monitor_root' }
+    await update($, monitor, () => failed)
+    return failed
+  }
+  await update($, monitor, () => ({ state: 'starting' }))
+  const child = $.process.spawn({ argv: [`${root}/scripts/preview`, '--port', String(port)], cwd: root })
+  preview = child
+  void (async () => {
+    let tail = ''
+    let ended = ''
+    try {
+      for await (const piece of child) tail = (tail + piece.text).slice(-300)
+      const result = await child.result
+      ended = result.code === 0 || result.signal !== null ? '預覽已停止' : `預覽結束（代碼 ${result.code}）`
+    } catch (error) {
+      ended = `預覽無法啟動：${String(error).slice(0, 160)}`
+    } finally {
+      if (preview === child) preview = null
+      const lastLine = tail.trim().split('\n').pop() ?? ''
+      await update($, monitor, (m): MonitorState =>
+        m.state === 'up' || m.state === 'starting' ? { state: 'down', detail: lastLine ? `${ended}；${lastLine.slice(0, 120)}` : ended } : m,
+      )
+    }
+  })()
+  for (let i = 0; i < 40 && preview === child; i++) {
+    await $.clock.sleep(500)
+    if (await probe($, port)) {
+      const up: MonitorState = { state: 'up', startedHere: true }
+      await update($, monitor, () => up)
+      return up
+    }
+  }
+  if (preview === child) {
+    await child.return(undefined as never).catch(() => undefined)
+    preview = null
+  }
+  const failed: MonitorState = { state: 'failed', detail: '20 秒內沒有回應' }
+  await update($, monitor, () => failed)
+  return failed
+}
+
+async function stopMonitor($: EngineInterface): Promise<MonitorState> {
+  const child = preview
+  if (child === null) {
+    const m: MonitorState = { state: 'down', detail: '這個 mod 沒有啟動過預覽；別處開的 Monitor 要在原處關閉' }
+    await update($, monitor, () => m)
+    return m
+  }
+  preview = null
+  await child.return(undefined as never).catch(() => undefined)
+  const m: MonitorState = { state: 'down', detail: '預覽已停止' }
+  await update($, monitor, () => m)
+  return m
+}
+
+const RISK_COLOR = { high: 'warning', normal: 'success' } as const
+
+export const register: Register = (on, options) => {
+  const port = monitorPort(options)
+  const url = `http://127.0.0.1:${port}/`
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'mrc',
-      description: 'MRC 控制：開啟面板，或設定 風險／路徑／模型／升級／上限',
-      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5]',
+      description: 'MRC 控制：開啟面板、設定 風險／路徑／模型／升級／上限，或檢查與啟動 Monitor',
+      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5｜monitor 檢查／啟動／停止]',
     })
     await refresh($)
     return next(e)
@@ -99,7 +223,18 @@ export const register: Register = on => {
       await update($, controls, c => ({ ...c, enabled: true }))
       await $.ui.open({ id: PANE, title: 'MRC 控制' })
       await refresh($)
+      void checkMonitor($, port)
       return { text: 'MRC 控制已開啟。' }
+    }
+    if (words[0]?.toLowerCase() === 'monitor') {
+      const action = words[1] ?? '檢查'
+      const m =
+        action === '啟動' ? await startMonitor($, options)
+        : action === '停止' ? await stopMonitor($)
+        : action === '檢查' ? await checkMonitor($, port)
+        : null
+      if (m === null) return { text: '用法：/mrc monitor［檢查｜啟動｜停止］' }
+      return { text: m.state === 'up' ? `${monitorText(m, port)}：${url}` : monitorText(m, port) }
     }
     const result = applyWords(await read($, controls), words)
     if (typeof result === 'string') return { text: result }
@@ -149,23 +284,28 @@ export const register: Register = on => {
       await $.prompt.fill({ text: held.text })
     }
     return (
-      <Box flexDirection="column">
-        <Text>
-          MRC：這題可能是高風險（{held.labels.join('、')}）。{DEFINITION.high_risk_note}
-        </Text>
-        <Box>
-          <Button key="high" label="改用高風險送出" onPress={() => send('high')} />
-          <Button key="normal" label="維持一般送出" onPress={() => send('normal')} />
-          <Button key="cancel" label="取消，放回輸入框" onPress={cancel} />
+      <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1} gap="xs">
+        <Box gap="sm">
+          <Text color="warning" bold>⚠ MRC：這題可能是高風險</Text>
+          {held.labels.map(label => (
+            <Text key={label} color="warning">［{label}］</Text>
+          ))}
+        </Box>
+        <Text color="subtle">{DEFINITION.high_risk_note}</Text>
+        <Box gap="sm">
+          <Button key="high" variant="primary" label="改用高風險送出" onPress={() => send('high')} />
+          <Button key="normal" variant="secondary" label="維持一般送出" onPress={() => send('normal')} />
+          <Button key="cancel" variant="secondary" dimColor label="取消，放回輸入框" onPress={cancel} />
         </Box>
       </Box>
     )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Text, Link } = $.ui.resolve(e)
     const c = await read($, controls)
     const task = await read($, last)
+    const m = await read($, monitor)
     const set = (patch: Partial<Controls>, clear?: keyof Controls) => async () => {
       await update($, controls, old => {
         const next = { ...old, ...patch }
@@ -174,47 +314,103 @@ export const register: Register = on => {
       })
       await refresh($)
     }
-    const row = (label: string, options: [string, boolean, () => Promise<void>][]) => (
-      <Box key={label}>
-        <Text>{label}：</Text>
+    const row = (label: string, color: string, options: [string, boolean, () => Promise<void>][]) => (
+      <Box key={label} gap="sm" alignItems="center" flexWrap="wrap">
+        <Box width={8}>
+          <Text color={color} bold>{label}</Text>
+        </Box>
         {options.map(([text, isOn, onPress]) => (
-          <Button key={text} label={isOn ? `● ${text}` : text} onPress={onPress} />
+          <Button
+            key={text}
+            variant={isOn ? 'primary' : 'secondary'}
+            dimColor={!isOn}
+            label={isOn ? `✓ ${text}` : text}
+            onPress={onPress}
+          />
         ))}
       </Box>
     )
+    const chip = (key: string, text: string, color: string) => (
+      <Text key={key} color={color} bold>
+        ▍{text}
+      </Text>
+    )
+    const risk = c.risk === 'high' ? 'high' : 'normal'
+    const monitorColor =
+      m.state === 'up' ? 'success' : m.state === 'failed' ? 'error' : m.state === 'down' ? 'warning' : 'subtle'
     return (
-      <Box flexDirection="column">
-        {row('MRC 控制', [
-          ['開', c.enabled === true, set({ enabled: true })],
-          ['關', c.enabled !== true, set({ enabled: false })],
-        ])}
-        {row('風險', [
-          ['一般', c.risk !== 'high', set({}, 'risk')],
-          ['高', c.risk === 'high', set({ risk: 'high' })],
-        ])}
-        {row('路徑', [
-          ['自動分流', c.route === undefined, set({}, 'route')],
-          ['路徑一', c.route === 'path1', set({ route: 'path1' })],
-          ['路徑二', c.route === 'path2', set({ route: 'path2' })],
-        ])}
-        {row('模型', [
-          ['自動', c.setting === undefined, set({}, 'setting')],
-          ...DEFINITION.suggested_settings.map(
-            (s): [string, boolean, () => Promise<void>] => [s, c.setting === s, set({ setting: s })],
-          ),
-        ])}
-        {row('升級', [
-          ['自動', c.escalation === undefined, set({}, 'escalation')],
-          ['不升級', c.escalation === 'off', set({ escalation: 'off' })],
-        ])}
-        {row('花費上限', [
-          ['無', c.max_usd === undefined, set({}, 'max_usd')],
-          ...DEFINITION.max_usd_presets.map(
-            (v): [string, boolean, () => Promise<void>] => [`US$${v}`, c.max_usd === v, set({ max_usd: v })],
-          ),
-        ])}
-        <Text dimColor>{task === null ? '還沒有送出的題目。' : `${task.line}${task.total ? '　' + task.total : ''}`}</Text>
-        <Text dimColor>面板只組出覆寫；池外模型、超過契約上限的金額，MRC 一樣會拒絕。</Text>
+      <Box flexDirection="column" gap="sm" paddingX={1}>
+        <Box justifyContent="space-between" alignItems="center">
+          <Text color="claude" bold size="heading">◆ MRC 控制</Text>
+          <Text color={c.enabled ? 'success' : 'subtle'} bold>{c.enabled ? '● 啟用中' : '○ 已關閉'}</Text>
+        </Box>
+
+        <Box gap="sm" flexWrap="wrap">
+          {chip('risk', c.risk === 'high' ? '高風險' : '一般風險', RISK_COLOR[risk])}
+          {chip('route', c.route === undefined ? '自動分流' : DEFINITION.fields.route.values[c.route], 'suggestion')}
+          {chip('model', `模型 ${c.setting ?? '自動'}`, 'permission')}
+          {chip('esc', c.escalation === 'off' ? '不升級' : '自動升級', 'planMode')}
+          {chip('cap', `上限 ${c.max_usd === undefined ? '無' : 'US$' + c.max_usd}`, 'claude')}
+        </Box>
+
+        <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} gap="xs">
+          {row('MRC', 'claude', [
+            ['開', c.enabled === true, set({ enabled: true })],
+            ['關', c.enabled !== true, set({ enabled: false })],
+          ])}
+          {row('風險', RISK_COLOR[risk], [
+            ['一般', c.risk !== 'high', set({}, 'risk')],
+            ['高', c.risk === 'high', set({ risk: 'high' })],
+          ])}
+          {row('路徑', 'suggestion', [
+            ['自動分流', c.route === undefined, set({}, 'route')],
+            ['路徑一', c.route === 'path1', set({ route: 'path1' })],
+            ['路徑二', c.route === 'path2', set({ route: 'path2' })],
+          ])}
+          {row('模型', 'permission', [
+            ['自動', c.setting === undefined, set({}, 'setting')],
+            ...DEFINITION.suggested_settings.map(
+              (s): [string, boolean, () => Promise<void>] => [s, c.setting === s, set({ setting: s })],
+            ),
+          ])}
+          {row('升級', 'planMode', [
+            ['自動', c.escalation === undefined, set({}, 'escalation')],
+            ['不升級', c.escalation === 'off', set({ escalation: 'off' })],
+          ])}
+          {row('花費上限', 'claude', [
+            ['無', c.max_usd === undefined, set({}, 'max_usd')],
+            ...DEFINITION.max_usd_presets.map(
+              (v): [string, boolean, () => Promise<void>] => [`US$${v}`, c.max_usd === v, set({ max_usd: v })],
+            ),
+          ])}
+        </Box>
+
+        <Box flexDirection="column" borderStyle="round" borderColor={monitorColor} paddingX={1} gap="xs">
+          <Box gap="sm" alignItems="center">
+            <Text color="suggestion" bold>Monitor</Text>
+            <Text color={monitorColor}>● {monitorText(m, port)}</Text>
+          </Box>
+          <Box gap="sm" alignItems="center" flexWrap="wrap">
+            <Button key="check" variant="secondary" label="檢查" onPress={async () => void (await checkMonitor($, port))} />
+            {m.state === 'up' ? (
+              <Link key="open" href={url} label="開啟 Monitor ↗" />
+            ) : (
+              <Button key="start" variant="primary" label="啟動預覽" onPress={async () => void (await startMonitor($, options))} />
+            )}
+            {preview !== null ? (
+              <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void (await stopMonitor($))} />
+            ) : null}
+          </Box>
+          <Text color="subtle" dimColor>預覽是本機示範服務：上游是模擬的，不呼叫真實模型、不花錢。</Text>
+        </Box>
+
+        <Box flexDirection="column" borderStyle="round" borderColor={task === null ? 'subtle' : 'success'} paddingX={1}>
+          <Text color="success" bold>上一題</Text>
+          <Text color={task === null ? 'subtle' : 'text'}>{task === null ? '還沒有送出的題目。' : task.line}</Text>
+          {task?.total ? <Text color="subtle">{task.total}</Text> : null}
+        </Box>
+
+        <Text color="subtle" dimColor>面板只組出覆寫；池外模型、超過契約上限的金額，MRC 一樣會拒絕。</Text>
       </Box>
     )
   })

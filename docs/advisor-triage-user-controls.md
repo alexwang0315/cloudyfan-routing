@@ -88,6 +88,7 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - 狀態列：顯示目前設定、上一題的一行回報與累計花費。
   - 「MRC 控制」面板：`/mrc` 開啟，切換風險、路徑、模型、升級與花費上限。
   - 高風險確認按鈕：命中判斷清單、又還沒設定風險時，先擋下訊息，由使用者選「改用高風險送出／維持一般送出／取消」。
+  - Monitor 區塊（0.2.0）：面板與 `/mrc monitor［檢查｜啟動｜停止］`可以檢查本機 Monitor、啟動或停止預覽（`scripts/preview`，上游是 MockTransport，不呼叫真實模型），執行中時提供開啟頁面的連結。Monitor 資料夾預設從工作目錄往上找，也可以在 `/config` 設定 `monitor_root` 與 `monitor_port`（預設 18767）。預覽只活在這個 mod 載入期間，mod 重新載入就會停止。
   - 面板的設定以 `mrc-controls（mod）` 區塊附在訊息後面，skill 把它當成單題標記，所以兩種前端送出的是同一組 `overrides`。
   - `hooks/definition.ts` 由 `controls definition --typescript` 產生，`tests/test_controls.py` 核對沒有漂移。
 
@@ -97,7 +98,7 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - `tests/test_advisor_triage.py`：Core 流程、重問與備案、`no_verifier`、開放題的顧問自答／派送／無法使用、覆寫、續跑不重付、預算預留與 `max_usd`。
   - `tests/test_http_triage_overrides.py`：HTTP 欄位、合約允許清單、池外設定、凍結、不帶覆寫時行為不變。
   - `tests/test_controls.py`：指令解析、高風險提醒與每題回報。
-  - mod：`claude plugin validate` 通過；`claude plugin test` 5 項通過；TypeScript 6.0.3 型別檢查無誤。
+  - mod：`claude plugin validate` 通過；`claude plugin test` 7 項通過；TypeScript 6.0.3 型別檢查無誤。Monitor 區塊的啟動、停止與連結還沒在 App 裡實際按過。
 - 還沒驗證：
   - 沒有用真實模型跑過這個模式。分流準確率只來自 2026-11-26 的 72 題測驗，花費都是牌價計算值。
   - 2026-11-26 開放題顧問先答測驗（盲測計畫 §11.12，顧問暫用 Haiku 5.5 xhigh，10 題）：

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { applyWords, signals, statusText, tags } from '../hooks/register'
+import { applyWords, monitorCandidates, monitorText, signals, statusText, tags } from '../hooks/register'
 
 test('the panel settings become the same tags the skill reads', async () => {
   expect(tags({ risk: 'high', route: 'path2', escalation: 'off', max_usd: '0.50', setting: 'sonnet-xhigh' })).toEqual([
@@ -28,6 +28,30 @@ test('risk checklist and status line', async () => {
   expect(statusText({ risk: 'high' }, { line: '本題：開放題／x／高風險／約 US$0.11', total: null })).toBe(
     'MRC｜高風險／自動分流／模型 自動／自動升級／上限 無｜本題：開放題／x／高風險／約 US$0.11',
   )
+})
+
+test('Monitor is looked for upward from the session folder, or at the configured path', async () => {
+  expect(monitorCandidates('/a/b/cloudyfan-mrc', '')).toEqual([
+    '/a/b/cloudyfan-mrc/cloudyfan-monitor',
+    '/a/b/cloudyfan-monitor',
+    '/a/cloudyfan-monitor',
+  ])
+  expect(monitorCandidates('/x/cloudyfan-monitor', '')[0]).toBe('/x/cloudyfan-monitor')
+  expect(monitorCandidates('/a/b', '/opt/cloudyfan-monitor/')).toEqual(['/opt/cloudyfan-monitor'])
+  expect(monitorText({ state: 'up', startedHere: true }, 18767)).toBe('Monitor 執行中（127.0.0.1:18767，由這個 mod 啟動）')
+  expect(monitorText({ state: 'down' }, 18767)).toBe('Monitor 沒在執行')
+})
+
+test('/mrc monitor reports a Monitor that is not running', async ($, on) => {
+  await engine(on)
+  on('http.fetch', () => {
+    throw new Error('connection refused')
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const out = await $.command.run(mrc('monitor'))
+  expect('text' in out && out.text).toContain('Monitor 沒在執行')
+  const bad = await $.command.run(mrc('monitor 重開'))
+  expect('text' in bad && bad.text).toContain('用法')
 })
 
 const COMPOSER = { kind: 'composer' } as const

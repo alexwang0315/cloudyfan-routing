@@ -1,6 +1,20 @@
 {
   "name": "mrc-controls",
-  "version": "0.1.0",
-  "description": "MRC 使用者控制：狀態列、控制面板與高風險確認按鈕，送出與 mrc-controls skill 相同的覆寫（ADR 0038）",
-  "types": "./types/index.d.ts"
+  "version": "0.2.0",
+  "description": "MRC 使用者控制：狀態列、控制面板與高風險確認按鈕，送出與 mrc-controls skill 相同的覆寫（ADR 0038）；可檢查、啟動本機 Monitor 預覽",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "monitor_root": {
+      "type": "string",
+      "title": "Monitor 資料夾",
+      "description": "cloudyfan-monitor 的完整路徑；留空時從工作目錄往上找",
+      "default": ""
+    },
+    "monitor_port": {
+      "type": "number",
+      "title": "Monitor 埠號",
+      "description": "本機 Monitor 預覽的埠號",
+      "default": 18767
+    }
+  }
 }

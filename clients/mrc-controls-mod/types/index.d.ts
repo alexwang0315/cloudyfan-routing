@@ -8,9 +8,19 @@ export type Controls = {
 }
 export type Pending = { text: string; labels: string[] }
 export type LastTask = { line: string; total: string | null }
+export type MonitorState = {
+  state: 'unknown' | 'checking' | 'up' | 'down' | 'starting' | 'failed'
+  detail?: string
+  startedHere?: boolean
+}
 
 declare module 'claude-code' {
   interface PluginState {
-    'mrc-controls': { controls: Shaped<Controls>; pending: Pending | null; last: LastTask | null }
+    'mrc-controls': {
+      controls: Shaped<Controls>
+      pending: Pending | null
+      last: LastTask | null
+      monitor: MonitorState
+    }
   }
 }

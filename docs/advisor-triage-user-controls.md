@@ -89,6 +89,12 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - 「MRC 控制」面板：`/mrc` 開啟，切換風險、路徑、模型、升級與花費上限。
   - 高風險確認按鈕：命中判斷清單、又還沒設定風險時，先擋下訊息，由使用者選「改用高風險送出／維持一般送出／取消」。
   - Monitor 區塊（0.2.0）：面板與 `/mrc monitor［檢查｜啟動｜開啟｜停止］`可以檢查本機 Monitor、啟動或停止預覽（`scripts/preview`，上游是 MockTransport，不呼叫真實模型）。啟動成功後會用 `/usr/bin/open` 在預設瀏覽器打開頁面，之後也可以按「開啟 Monitor」再開；桌面 App 不會把非 https 的連結畫成可點，所以不用 Link。Monitor 資料夾預設從工作目錄往上找，也可以在 `/config` 設定 `monitor_root` 與 `monitor_port`（預設 18777；18767 是根目錄 `launch.json` 裡 MR60 雷達 Monitor 的通道）。預覽用自己的資料夾 `runtime/mrc-controls-preview`（權限 700）：Monitor 預設的 `runtime/local-integration` 權限是 755，新版身分庫會拒絕啟動。預覽用 `setsid` 在背景獨立執行，按鈕結束或 mod 重新載入都不會停；行程編號記在資料夾裡的 `preview.pid`，「停止預覽」只會停這個 mod 啟動、且確認是 `cloudyfan_monitor` 的那一個。關掉對話後預覽仍在跑，要自己按停止。
+  - 查詢分頁（0.3.0，示範版）：面板上方分成「控制」與「查詢」兩頁；`/mrc 查詢［管理端｜客戶端 studio｜agent｜batch］`也能在對話裡查。
+    - 管理端讀 `/monitor/snapshot`，看得到全部客戶的題數、通過率、升級、花費與最近的題目。
+    - 客戶端讀自己的 `/v1/monitor` 與 `/v1/billing`，只看得到自己的題與帳本。
+    - 只在 `/demo/session` 回報 `demo: true` 時使用 Monitor 公開的示範權杖；正式模式的權杖發放與主機部署還沒決定，所以沒有做。
+    - 為了讓客戶端也能查，mod 啟動的預覽改用舊版示範模式（`--legacy-demo`），資料夾改成 `runtime/mrc-controls-demo`。
+    - 需要等待的按鈕（啟動、停止、檢查、查詢）都改成立刻返回、在背景完成，避開 App 每次按鈕 10 秒的上限。
   - 面板的設定以 `mrc-controls（mod）` 區塊附在訊息後面，skill 把它當成單題標記，所以兩種前端送出的是同一組 `overrides`。
   - `hooks/definition.ts` 由 `controls definition --typescript` 產生，`tests/test_controls.py` 核對沒有漂移。
 
@@ -98,7 +104,7 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - `tests/test_advisor_triage.py`：Core 流程、重問與備案、`no_verifier`、開放題的顧問自答／派送／無法使用、覆寫、續跑不重付、預算預留與 `max_usd`。
   - `tests/test_http_triage_overrides.py`：HTTP 欄位、合約允許清單、池外設定、凍結、不帶覆寫時行為不變。
   - `tests/test_controls.py`：指令解析、高風險提醒與每題回報。
-  - mod：`claude plugin validate` 通過；`claude plugin test` 7 項通過；TypeScript 6.0.3 型別檢查無誤。Monitor 區塊的啟動、停止與連結還沒在 App 裡實際按過。
+  - mod：`claude plugin validate` 通過；`claude plugin test` 9 項通過；TypeScript 6.0.3 型別檢查無誤。Monitor 區塊的啟動、停止與連結還沒在 App 裡實際按過。
 - 還沒驗證：
   - 沒有用真實模型跑過這個模式。分流準確率只來自 2026-11-26 的 72 題測驗，花費都是牌價計算值。
   - 2026-11-26 開放題顧問先答測驗（盲測計畫 §11.12，顧問暫用 Haiku 5.5 xhigh，10 題）：

@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { applyWords, monitorCandidates, monitorText, signals, statusText, tags } from '../hooks/register'
+import { toView, viewLines } from '../hooks/query'
 
 test('the panel settings become the same tags the skill reads', async () => {
   expect(tags({ risk: 'high', route: 'path2', escalation: 'off', max_usd: '0.50', setting: 'sonnet-xhigh' })).toEqual([
@@ -84,4 +85,59 @@ test('with the controls off, prompts pass untouched', async ($, on) => {
   const sent = await $.prompt.submit(typed('刪除這個檔案'))
   expect('text' in sent && sent.text).toBe('刪除這個檔案')
   expect('text' in sent && (sent.context ?? []).length).toBe(0)
+})
+
+const TASK = (run: string, client: string, tiers: string[], pass = true) => ({
+  run, client, mode: 'cloudyfan', status: 'passed', final_pass: pass, known_api_usd: '0.0012', created: Number(run.slice(-3)),
+  path: tiers.map(tier => ({ tier, models: [`example/${tier}`], passed: true })),
+})
+const SNAPSHOT = (tasks: unknown[], clients: unknown[]) => ({
+  demo: true, tasks, clients,
+  summary: { tasks: tasks.length, passed: tasks.length, failed: 0, in_progress: 0, escalated: 1, first_rate: 0.5, final_rate: 1, known_api_usd: '0.0024' },
+})
+
+test('a Monitor snapshot becomes the query view the panel draws', async () => {
+  const snapshot = SNAPSHOT([TASK('demo-001', 'agent', ['open_source']), TASK('demo-002', 'agent', ['open_source', 'mid'])],
+    [{ id: 'agent', label: 'Agent / SDK', stats: { completed: 2, known_api_usd: '0.0024' } }])
+  const view = toView('admin', null, snapshot, null, 0)
+  expect(view.tasks.map(t => t.run)).toEqual(['demo-002', 'demo-001'])
+  expect(view.tasks[0]?.escalated).toBe(true)
+  expect(view.tasks[0]?.model).toBe('mid：example/mid')
+  expect(view.clients).toEqual([{ id: 'agent', label: 'Agent / SDK', completed: 2, usd: '0.0024' }])
+  expect(viewLines(view)[0]).toContain('管理端（全部客戶）｜示範資料：2 題')
+  const mine = toView('client', 'agent', snapshot, { clients: [{ id: 'agent', balance_usd: '1', charges_usd: '0.5' }] }, 0)
+  expect(mine.clients).toEqual([])
+  expect(mine.balance).toEqual({ balance: '1', charges: '0.5' })
+})
+
+function fakeMonitor(on: On, seen: string[]) {
+  const reply = (body: unknown, status = 200) => ({ value: { status, ok: status < 400, headers: {}, text: JSON.stringify(body) } })
+  on('http.fetch', (_, e) => {
+    const auth = e.init?.headers?.Authorization ?? ''
+    seen.push(`${new URL(e.url).pathname} ${auth}`)
+    const path = new URL(e.url).pathname
+    if (path === '/demo/session') return reply({ demo: true, token: 'operator-demo' })
+    if (path === '/monitor/snapshot') return auth === 'Bearer operator-demo'
+      ? reply(SNAPSHOT([TASK('demo-001', 'agent', ['high']), TASK('demo-002', 'batch', ['high'])], []))
+      : reply({ error: { code: 'unauthorized' } }, 401)
+    if (path === '/v1/monitor') return reply(SNAPSHOT([TASK('demo-001', 'agent', ['high'])], []))
+    if (path === '/v1/billing') return reply({ clients: [{ id: 'agent', balance_usd: '0', charges_usd: '0' }] })
+    return reply({ error: { code: 'endpoint_not_supported' } }, 404)
+  })
+}
+
+test('/mrc 查詢 reads everything as admin and only its own data as a client', async ($, on) => {
+  await engine(on)
+  const seen: string[] = []
+  fakeMonitor(on, seen)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const admin = await $.command.run(mrc('查詢 管理端'))
+  expect('text' in admin && admin.text).toContain('管理端（全部客戶）｜示範資料：2 題')
+  expect(seen).toContain('/monitor/snapshot Bearer operator-demo')
+  const client = await $.command.run(mrc('查詢 客戶端 agent'))
+  expect('text' in client && client.text).toContain('客戶端 Agent / SDK｜示範資料：1 題')
+  expect(seen).toContain('/v1/monitor Bearer local-demo-agent-client-token-not-real')
+  expect(seen.filter(s => s.startsWith('/monitor/snapshot')).length).toBe(1)
+  const bad = await $.command.run(mrc('查詢 老闆'))
+  expect('text' in bad && bad.text).toContain('用法')
 })

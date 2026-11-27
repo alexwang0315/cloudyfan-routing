@@ -1,21 +1,26 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
-import type { Controls, LastTask, MonitorState, Pending } from '../types'
+import type { Controls, LastTask, MonitorState, Pending, QueryPrefs, QueryResult, QueryRole } from '../types'
 import { DEFINITION } from './definition'
+import { DEMO_CLIENTS, demoClientToken, percent, toView, viewLines } from './query'
+import type { DemoClient } from './query'
 
 const PANE = 'mrc-controls'
 const controls = atom({ plugin: 'mrc-controls', key: 'controls' } as const, {} as Controls, { shape: 'controls-1' })
 const pending = atom({ plugin: 'mrc-controls', key: 'pending' } as const, null as Pending | null)
 const last = atom({ plugin: 'mrc-controls', key: 'last' } as const, null as LastTask | null)
 const monitor = atom({ plugin: 'mrc-controls', key: 'monitor' } as const, { state: 'unknown' } as MonitorState)
+const queryPrefs = atom({ plugin: 'mrc-controls', key: 'queryPrefs' } as const, { tab: 'controls', role: 'client', client: 'agent' } as QueryPrefs)
+const query = atom({ plugin: 'mrc-controls', key: 'query' } as const, null as QueryResult)
 
 type Field = keyof typeof DEFINITION.fields
 const FIELDS = ['risk', 'route', 'setting', 'escalation', 'max_usd'] as const satisfies readonly Field[]
 
 // 18767 is the MR60 radar tunnel in the root launch.json; 18768–18776 are other previews.
 const DEFAULT_MONITOR_PORT = 18777
-const PREVIEW_DATA = 'runtime/mrc-controls-preview'
+// The legacy demo is the Monitor mode whose client tokens are public, so the client side can be queried too.
+const PREVIEW_DATA = 'runtime/mrc-controls-demo'
 
 export function tags(c: Controls): string[] {
   const out: string[] = []
@@ -127,7 +132,7 @@ async function probe($: EngineInterface, port: number): Promise<boolean> {
 // preview.pid in its data folder is how this mod finds, and only ever stops, the one it started.
 const START_SH = `set -e
 mkdir -p "$3"; chmod 700 "$3"; cd "$1"
-/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' ./scripts/preview --port "$2" --data "$3" </dev/null >"$3/preview.log" 2>&1 &
+/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or exit 127' ./scripts/preview --port "$2" --data "$3" --legacy-demo </dev/null >"$3/preview.log" 2>&1 &
 echo $! > "$3/preview.pid"`
 const OURS_SH = `pid=$(cat "$1/preview.pid" 2>/dev/null) || exit 1
 case "$(ps -p "$pid" -o command= 2>/dev/null)" in *cloudyfan_monitor*) echo "$pid" ;; *) exit 1 ;; esac`
@@ -246,6 +251,59 @@ async function openFromCommand($: EngineInterface, options: PluginOptions, url: 
   return problem === null ? m : { ...m, detail: problem }
 }
 
+async function getJson($: EngineInterface, url: string, token?: string): Promise<unknown> {
+  const response = await $.http.fetch(url, token === undefined ? undefined : { headers: { Authorization: `Bearer ${token}` } })
+  if (!response.ok) {
+    let code = `HTTP ${response.status}`
+    try {
+      const error = (JSON.parse(response.text) as { error?: { code?: string } | string }).error
+      code = (typeof error === 'string' ? error : error?.code) ?? code
+    } catch {}
+    throw new Error(code)
+  }
+  return JSON.parse(response.text) as unknown
+}
+
+const QUERY_ERRORS: Record<string, string> = {
+  endpoint_not_supported: '這個 Monitor 不是示範模式；正式模式要另外設定管理端或客戶端權杖',
+  unauthorized: '示範權杖被拒：這個 Monitor 不是舊版示範模式。請在「控制」分頁停止預覽，再按「啟動預覽」重開',
+}
+
+/** Admin reads /monitor/snapshot; a client reads only its own /v1/monitor and /v1/billing. Demo tokens only. */
+async function runQuery($: EngineInterface, port: number, prefs: QueryPrefs): Promise<QueryResult> {
+  const base = `http://127.0.0.1:${port}`
+  try {
+    const session = (await getJson($, `${base}/demo/session`)) as { demo?: unknown; token?: unknown }
+    if (session.demo !== true || typeof session.token !== 'string') return { error: QUERY_ERRORS.endpoint_not_supported! }
+    const now = Date.now()
+    if (prefs.role === 'admin') {
+      return { view: toView('admin', null, await getJson($, `${base}/monitor/snapshot`, session.token), null, now) }
+    }
+    const client = (prefs.client in DEMO_CLIENTS ? prefs.client : 'agent') as DemoClient
+    const token = demoClientToken(client)
+    const [snapshot, billing] = await Promise.all([getJson($, `${base}/v1/monitor`, token), getJson($, `${base}/v1/billing`, token)])
+    return { view: toView('client', client, snapshot, billing, now) }
+  } catch (error) {
+    const code = error instanceof Error ? error.message : String(error)
+    return { error: QUERY_ERRORS[code] ?? (code.includes('fetch') || code.includes('ECONNREFUSED') || code === 'HTTP 0'
+      ? 'Monitor 沒在執行；先到「控制」分頁按「啟動預覽」'
+      : `查詢失敗：${code.slice(0, 120)}`) }
+  }
+}
+
+async function refreshQuery($: EngineInterface, port: number): Promise<QueryResult> {
+  const result = await runQuery($, port, await read($, queryPrefs))
+  await update($, query, () => result)
+  return result
+}
+
+function clockText(ms: number): string {
+  const d = new Date(ms)
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
+}
+
+const ROLE_WORDS: Record<string, QueryRole> = { 管理端: 'admin', admin: 'admin', 客戶端: 'client', client: 'client' }
+
 const RISK_COLOR = { high: 'warning', normal: 'success' } as const
 
 export const register: Register = (on, options) => {
@@ -255,8 +313,8 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'mrc',
-      description: 'MRC 控制：開啟面板、設定 風險／路徑／模型／升級／上限，或檢查與啟動 Monitor',
-      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5｜monitor 檢查／啟動／開啟／停止]',
+      description: 'MRC 控制：開啟面板、設定 風險／路徑／模型／升級／上限、檢查與啟動 Monitor，或查詢管理端／客戶端資料',
+      argumentHint: '[風險 高｜路徑 二｜模型 <設定>｜升級 關｜上限 0.5｜monitor 檢查／啟動／開啟／停止｜查詢 管理端／客戶端 agent]',
     })
     await refresh($)
     return next(e)
@@ -281,6 +339,17 @@ export const register: Register = (on, options) => {
         : null
       if (m === null) return { text: '用法：/mrc monitor［檢查｜啟動｜開啟｜停止］' }
       return { text: m.state === 'up' ? `${monitorText(m, port)}：${url}` : monitorText(m, port) }
+    }
+    if (words[0] === '查詢') {
+      const role = words[1] === undefined ? undefined : ROLE_WORDS[words[1]]
+      const client = words[2]
+      if ((words[1] !== undefined && role === undefined) || (client !== undefined && !(client in DEMO_CLIENTS))) {
+        return { text: '用法：/mrc 查詢［管理端｜客戶端 studio｜agent｜batch］' }
+      }
+      await update($, queryPrefs, (p): QueryPrefs => ({ ...p, ...(role ? { role } : {}), ...(client ? { client } : {}) }))
+      const result = await refreshQuery($, port)
+      if (result === null) return { text: '還沒有查詢結果。' }
+      return { text: 'error' in result ? result.error : viewLines(result.view).join('\n') }
     }
     const result = applyWords(await read($, controls), words)
     if (typeof result === 'string') return { text: result }
@@ -384,83 +453,180 @@ export const register: Register = (on, options) => {
     const risk = c.risk === 'high' ? 'high' : 'normal'
     const monitorColor =
       m.state === 'up' ? 'success' : m.state === 'failed' ? 'error' : m.state === 'down' ? 'warning' : 'subtle'
+    const prefs = await read($, queryPrefs)
+    const result = await read($, query)
+    const setPrefs = (patch: Partial<QueryPrefs>, refetch: boolean) => async () => {
+      await update($, queryPrefs, (old): QueryPrefs => ({ ...old, ...patch }))
+      if (refetch) void refreshQuery($, port)
+    }
+    const tab = (id: QueryPrefs['tab'], label: string) => (
+      <Button key={id} variant={prefs.tab === id ? 'primary' : 'secondary'} dimColor={prefs.tab !== id}
+        label={label} onPress={setPrefs({ tab: id }, id === 'query' && result === null)} />
+    )
+    const controlsBody = (
+      <Box flexDirection="column" gap="sm">
+          <Box gap="sm" flexWrap="wrap">
+            {chip('risk', c.risk === 'high' ? '高風險' : '一般風險', RISK_COLOR[risk])}
+            {chip('route', c.route === undefined ? '自動分流' : DEFINITION.fields.route.values[c.route], 'suggestion')}
+            {chip('model', `模型 ${c.setting ?? '自動'}`, 'permission')}
+            {chip('esc', c.escalation === 'off' ? '不升級' : '自動升級', 'planMode')}
+            {chip('cap', `上限 ${c.max_usd === undefined ? '無' : 'US$' + c.max_usd}`, 'claude')}
+          </Box>
+
+          <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} gap="xs">
+            {row('MRC', 'claude', [
+              ['開', c.enabled === true, set({ enabled: true })],
+              ['關', c.enabled !== true, set({ enabled: false })],
+            ])}
+            {row('風險', RISK_COLOR[risk], [
+              ['一般', c.risk !== 'high', set({}, 'risk')],
+              ['高', c.risk === 'high', set({ risk: 'high' })],
+            ])}
+            {row('路徑', 'suggestion', [
+              ['自動分流', c.route === undefined, set({}, 'route')],
+              ['路徑一', c.route === 'path1', set({ route: 'path1' })],
+              ['路徑二', c.route === 'path2', set({ route: 'path2' })],
+            ])}
+            {row('模型', 'permission', [
+              ['自動', c.setting === undefined, set({}, 'setting')],
+              ...DEFINITION.suggested_settings.map(
+                (s): [string, boolean, () => Promise<void>] => [s, c.setting === s, set({ setting: s })],
+              ),
+            ])}
+            {row('升級', 'planMode', [
+              ['自動', c.escalation === undefined, set({}, 'escalation')],
+              ['不升級', c.escalation === 'off', set({ escalation: 'off' })],
+            ])}
+            {row('花費上限', 'claude', [
+              ['無', c.max_usd === undefined, set({}, 'max_usd')],
+              ...DEFINITION.max_usd_presets.map(
+                (v): [string, boolean, () => Promise<void>] => [`US$${v}`, c.max_usd === v, set({ max_usd: v })],
+              ),
+            ])}
+          </Box>
+
+          <Box flexDirection="column" borderStyle="round" borderColor={monitorColor} paddingX={1} gap="xs">
+            <Box gap="sm" alignItems="center">
+              <Text color="suggestion" bold>Monitor</Text>
+              <Text color={monitorColor}>● {monitorText(m, port)}</Text>
+            </Box>
+            <Box gap="sm" alignItems="center" flexWrap="wrap">
+              <Button key="check" variant="secondary" label="檢查" onPress={async () => void checkMonitor($, options)} />
+              {m.state === 'up' ? (
+                <Button key="open" variant="primary" label="開啟 Monitor ↗" onPress={async () => {
+                  void openMonitor($, url).then(problem =>
+                    problem === null ? undefined : update($, monitor, (old): MonitorState => ({ ...old, detail: problem })))
+                }} />
+              ) : (
+                <Button key="start" variant="primary" label="啟動預覽" onPress={async () => void startMonitor($, options)} />
+              )}
+              {m.startedHere ? (
+                <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void stopMonitor($, options)} />
+              ) : null}
+            </Box>
+            {m.state === 'up' ? <Text color="subtle">網址：{url}</Text> : null}
+            <Text color="subtle" dimColor>預覽是本機示範服務：上游是模擬的，不呼叫真實模型、不花錢。</Text>
+          </Box>
+
+          <Box flexDirection="column" borderStyle="round" borderColor={task === null ? 'subtle' : 'success'} paddingX={1}>
+            <Text color="success" bold>上一題</Text>
+            <Text color={task === null ? 'subtle' : 'text'}>{task === null ? '還沒有送出的題目。' : task.line}</Text>
+            {task?.total ? <Text color="subtle">{task.total}</Text> : null}
+          </Box>
+
+          <Text color="subtle" dimColor>面板只組出覆寫；池外模型、超過契約上限的金額，MRC 一樣會拒絕。</Text>
+      </Box>
+    )
+    const view = result !== null && 'view' in result ? result.view : null
+    const queryBody = (
+      <Box flexDirection="column" gap="sm">
+        <Box flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1} gap="xs">
+          {row('身分', 'suggestion', [
+            ['管理端', prefs.role === 'admin', setPrefs({ role: 'admin' }, true)],
+            ['客戶端', prefs.role === 'client', setPrefs({ role: 'client' }, true)],
+          ])}
+          {prefs.role === 'client'
+            ? row('客戶', 'permission', (Object.keys(DEMO_CLIENTS) as DemoClient[]).map(
+                (id): [string, boolean, () => Promise<void>] => [DEMO_CLIENTS[id], prefs.client === id, setPrefs({ client: id }, true)],
+              ))
+            : null}
+          <Box gap="sm" alignItems="center">
+            <Button key="refresh" variant="primary" label="重新查詢" onPress={async () => void refreshQuery($, port)} />
+            <Text color="subtle">{view === null ? '' : `查詢時間 ${clockText(view.fetchedAt)}`}</Text>
+          </Box>
+        </Box>
+
+        {result === null ? <Text color="subtle">按「重新查詢」讀取 Monitor 的資料。</Text> : null}
+        {result !== null && 'error' in result ? (
+          <Box borderStyle="round" borderColor="error" paddingX={1}>
+            <Text color="error">✗ {result.error}</Text>
+          </Box>
+        ) : null}
+
+        {view !== null ? (
+          <Box flexDirection="column" gap="sm">
+            <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} gap="xs">
+              <Text color="claude" bold>
+                {view.role === 'admin' ? '管理端：全部客戶' : `客戶端：${DEMO_CLIENTS[view.client as DemoClient] ?? view.client}（只看得到自己的題）`}
+              </Text>
+              <Box gap="sm" flexWrap="wrap">
+                {chip('tasks', `${view.summary.tasks} 題`, 'claude')}
+                {chip('passed', `通過 ${view.summary.passed}`, 'success')}
+                {chip('failed', `失敗 ${view.summary.failed}`, view.summary.failed > 0 ? 'error' : 'subtle')}
+                {chip('esc', `升級 ${view.summary.escalated}`, 'warning')}
+                {chip('first', `首答 ${percent(view.summary.firstRate)}`, 'planMode')}
+                {chip('final', `最終 ${percent(view.summary.finalRate)}`, 'success')}
+                {chip('usd', `US$${view.summary.usd ?? '?'}`, 'permission')}
+              </Box>
+              {view.balance !== null ? (
+                <Text color="subtle">帳本：餘額 US${view.balance.balance ?? '?'}，已扣 US${view.balance.charges ?? '?'}</Text>
+              ) : null}
+            </Box>
+
+            {view.role === 'admin' ? (
+              <Box flexDirection="column" borderStyle="round" borderColor="permission" paddingX={1}>
+                <Text color="permission" bold>各客戶</Text>
+                {view.clients.map(cl => (
+                  <Box key={cl.id} gap="sm">
+                    <Box width={16}><Text bold>{cl.label}</Text></Box>
+                    <Text color="claude">{cl.completed} 題</Text>
+                    <Text color="permission">US${cl.usd ?? '?'}</Text>
+                  </Box>
+                ))}
+              </Box>
+            ) : null}
+
+            <Box flexDirection="column" borderStyle="round" borderColor="success" paddingX={1}>
+              <Text color="success" bold>最近的題目</Text>
+              {view.tasks.length === 0 ? <Text color="subtle">沒有題目。</Text> : null}
+              {view.tasks.map(t => (
+                <Box key={t.run} gap="sm" flexWrap="wrap">
+                  <Text color={t.passed ? 'success' : 'error'} bold>{t.passed ? '✓' : '✗'}</Text>
+                  <Text bold>{t.run}</Text>
+                  <Text color="suggestion">{t.mode}</Text>
+                  <Text color={t.escalated ? 'warning' : 'planMode'}>{t.model}</Text>
+                  <Text color="permission">US${t.usd ?? '?'}</Text>
+                  {view.role === 'admin' ? <Text color="subtle">{t.client}</Text> : null}
+                </Box>
+              ))}
+            </Box>
+          </Box>
+        ) : null}
+
+        <Text color="subtle" dimColor>示範資料：模型（example/*）與費用都是 Monitor 示範模式合成的，只用公開示範權杖。</Text>
+      </Box>
+    )
     return (
       <Box flexDirection="column" gap="sm" paddingX={1}>
         <Box justifyContent="space-between" alignItems="center">
           <Text color="claude" bold size="heading">◆ MRC 控制</Text>
           <Text color={c.enabled ? 'success' : 'subtle'} bold>{c.enabled ? '● 啟用中' : '○ 已關閉'}</Text>
         </Box>
-
-        <Box gap="sm" flexWrap="wrap">
-          {chip('risk', c.risk === 'high' ? '高風險' : '一般風險', RISK_COLOR[risk])}
-          {chip('route', c.route === undefined ? '自動分流' : DEFINITION.fields.route.values[c.route], 'suggestion')}
-          {chip('model', `模型 ${c.setting ?? '自動'}`, 'permission')}
-          {chip('esc', c.escalation === 'off' ? '不升級' : '自動升級', 'planMode')}
-          {chip('cap', `上限 ${c.max_usd === undefined ? '無' : 'US$' + c.max_usd}`, 'claude')}
+        <Box gap="sm">
+          {tab('controls', '控制')}
+          {tab('query', '查詢')}
         </Box>
-
-        <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} gap="xs">
-          {row('MRC', 'claude', [
-            ['開', c.enabled === true, set({ enabled: true })],
-            ['關', c.enabled !== true, set({ enabled: false })],
-          ])}
-          {row('風險', RISK_COLOR[risk], [
-            ['一般', c.risk !== 'high', set({}, 'risk')],
-            ['高', c.risk === 'high', set({ risk: 'high' })],
-          ])}
-          {row('路徑', 'suggestion', [
-            ['自動分流', c.route === undefined, set({}, 'route')],
-            ['路徑一', c.route === 'path1', set({ route: 'path1' })],
-            ['路徑二', c.route === 'path2', set({ route: 'path2' })],
-          ])}
-          {row('模型', 'permission', [
-            ['自動', c.setting === undefined, set({}, 'setting')],
-            ...DEFINITION.suggested_settings.map(
-              (s): [string, boolean, () => Promise<void>] => [s, c.setting === s, set({ setting: s })],
-            ),
-          ])}
-          {row('升級', 'planMode', [
-            ['自動', c.escalation === undefined, set({}, 'escalation')],
-            ['不升級', c.escalation === 'off', set({ escalation: 'off' })],
-          ])}
-          {row('花費上限', 'claude', [
-            ['無', c.max_usd === undefined, set({}, 'max_usd')],
-            ...DEFINITION.max_usd_presets.map(
-              (v): [string, boolean, () => Promise<void>] => [`US$${v}`, c.max_usd === v, set({ max_usd: v })],
-            ),
-          ])}
-        </Box>
-
-        <Box flexDirection="column" borderStyle="round" borderColor={monitorColor} paddingX={1} gap="xs">
-          <Box gap="sm" alignItems="center">
-            <Text color="suggestion" bold>Monitor</Text>
-            <Text color={monitorColor}>● {monitorText(m, port)}</Text>
-          </Box>
-          <Box gap="sm" alignItems="center" flexWrap="wrap">
-            <Button key="check" variant="secondary" label="檢查" onPress={async () => void (await checkMonitor($, options))} />
-            {m.state === 'up' ? (
-              <Button key="open" variant="primary" label="開啟 Monitor ↗" onPress={async () => {
-                const problem = await openMonitor($, url)
-                if (problem !== null) await update($, monitor, (old): MonitorState => ({ ...old, detail: problem }))
-              }} />
-            ) : (
-              <Button key="start" variant="primary" label="啟動預覽" onPress={async () => void (await startMonitor($, options))} />
-            )}
-            {m.startedHere ? (
-              <Button key="stop" variant="secondary" dimColor label="停止預覽" onPress={async () => void (await stopMonitor($, options))} />
-            ) : null}
-          </Box>
-          {m.state === 'up' ? <Text color="subtle">網址：{url}</Text> : null}
-          <Text color="subtle" dimColor>預覽是本機示範服務：上游是模擬的，不呼叫真實模型、不花錢。</Text>
-        </Box>
-
-        <Box flexDirection="column" borderStyle="round" borderColor={task === null ? 'subtle' : 'success'} paddingX={1}>
-          <Text color="success" bold>上一題</Text>
-          <Text color={task === null ? 'subtle' : 'text'}>{task === null ? '還沒有送出的題目。' : task.line}</Text>
-          {task?.total ? <Text color="subtle">{task.total}</Text> : null}
-        </Box>
-
-        <Text color="subtle" dimColor>面板只組出覆寫；池外模型、超過契約上限的金額，MRC 一樣會拒絕。</Text>
+        {prefs.tab === 'query' ? queryBody : controlsBody}
       </Box>
     )
   })

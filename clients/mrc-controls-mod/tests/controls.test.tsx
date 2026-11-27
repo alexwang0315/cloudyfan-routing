@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { applyWords, monitorCandidates, monitorText, signals, statusText, tags } from '../hooks/register'
+import { applyWords, clientSettingsLine, monitorCandidates, monitorText, signals, statusText, tags } from '../hooks/register'
 import { toView, viewLines } from '../hooks/query'
 
 test('the panel settings become the same tags the skill reads', async () => {
@@ -137,7 +137,16 @@ test('/mrc 查詢 reads everything as admin and only its own data as a client', 
   const client = await $.command.run(mrc('查詢 客戶端 agent'))
   expect('text' in client && client.text).toContain('客戶端 Agent / SDK｜示範資料：1 題')
   expect(seen).toContain('/v1/monitor Bearer local-demo-agent-client-token-not-real')
+  expect('text' in client && client.text).toContain('目前的 MRC 控制設定：已關閉')
+  expect('text' in admin && admin.text).not.toContain('目前的 MRC 控制設定')
   expect(seen.filter(s => s.startsWith('/monitor/snapshot')).length).toBe(1)
   const bad = await $.command.run(mrc('查詢 老闆'))
   expect('text' in bad && bad.text).toContain('用法')
+})
+
+test('a client sees the panel settings it would send next', async () => {
+  expect(clientSettingsLine({})).toBe('目前的 MRC 控制設定：已關閉（送題不帶覆寫）')
+  expect(clientSettingsLine({ enabled: true, risk: 'high', escalation: 'off' })).toBe(
+    '目前的 MRC 控制設定：高風險／自動分流／模型 自動／不升級／上限 無',
+  )
 })

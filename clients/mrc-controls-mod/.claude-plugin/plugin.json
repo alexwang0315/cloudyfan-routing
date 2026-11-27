@@ -1,6 +1,6 @@
 {
   "name": "mrc-controls",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "MRC 使用者控制：狀態列、控制面板與高風險確認按鈕，送出與 mrc-controls skill 相同的覆寫（ADR 0038）；可檢查、啟動本機 Monitor 預覽",
   "types": "./types/index.d.ts",
   "userConfig": {

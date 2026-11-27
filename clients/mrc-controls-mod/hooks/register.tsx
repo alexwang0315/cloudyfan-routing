@@ -302,6 +302,13 @@ function clockText(ms: number): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
 
+const CLIENT_SETTINGS_NOTE =
+  '這是這段對話面板現在的設定，下一題送出時才生效；已送出的題目以送出當時凍結的覆寫為準（Monitor 顯示每題設定另案處理中）。'
+
+export function clientSettingsLine(c: Controls): string {
+  return `目前的 MRC 控制設定：${c.enabled ? statusText(c, null).replace(/^MRC｜/, '') : '已關閉（送題不帶覆寫）'}`
+}
+
 const ROLE_WORDS: Record<string, QueryRole> = { 管理端: 'admin', admin: 'admin', 客戶端: 'client', client: 'client' }
 
 const RISK_COLOR = { high: 'warning', normal: 'success' } as const
@@ -349,7 +356,10 @@ export const register: Register = (on, options) => {
       await update($, queryPrefs, (p): QueryPrefs => ({ ...p, ...(role ? { role } : {}), ...(client ? { client } : {}) }))
       const result = await refreshQuery($, port)
       if (result === null) return { text: '還沒有查詢結果。' }
-      return { text: 'error' in result ? result.error : viewLines(result.view).join('\n') }
+      if ('error' in result) return { text: result.error }
+      const lines = viewLines(result.view)
+      if (result.view.role === 'client') lines.splice(1, 0, clientSettingsLine(await read($, controls)))
+      return { text: lines.join('\n') }
     }
     const result = applyWords(await read($, controls), words)
     if (typeof result === 'string') return { text: result }
@@ -454,6 +464,15 @@ export const register: Register = (on, options) => {
     const monitorColor =
       m.state === 'up' ? 'success' : m.state === 'failed' ? 'error' : m.state === 'down' ? 'warning' : 'subtle'
     const prefs = await read($, queryPrefs)
+    const settingChips = (
+      <Box gap="sm" flexWrap="wrap">
+        {chip('risk', c.risk === 'high' ? '高風險' : '一般風險', RISK_COLOR[risk])}
+        {chip('route', c.route === undefined ? '自動分流' : DEFINITION.fields.route.values[c.route], 'suggestion')}
+        {chip('model', `模型 ${c.setting ?? '自動'}`, 'permission')}
+        {chip('esc', c.escalation === 'off' ? '不升級' : '自動升級', 'planMode')}
+        {chip('cap', `上限 ${c.max_usd === undefined ? '無' : 'US$' + c.max_usd}`, 'claude')}
+      </Box>
+    )
     const result = await read($, query)
     const setPrefs = (patch: Partial<QueryPrefs>, refetch: boolean) => async () => {
       await update($, queryPrefs, (old): QueryPrefs => ({ ...old, ...patch }))
@@ -465,13 +484,7 @@ export const register: Register = (on, options) => {
     )
     const controlsBody = (
       <Box flexDirection="column" gap="sm">
-          <Box gap="sm" flexWrap="wrap">
-            {chip('risk', c.risk === 'high' ? '高風險' : '一般風險', RISK_COLOR[risk])}
-            {chip('route', c.route === undefined ? '自動分流' : DEFINITION.fields.route.values[c.route], 'suggestion')}
-            {chip('model', `模型 ${c.setting ?? '自動'}`, 'permission')}
-            {chip('esc', c.escalation === 'off' ? '不升級' : '自動升級', 'planMode')}
-            {chip('cap', `上限 ${c.max_usd === undefined ? '無' : 'US$' + c.max_usd}`, 'claude')}
-          </Box>
+          {settingChips}
 
           <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1} gap="xs">
             {row('MRC', 'claude', [
@@ -556,6 +569,16 @@ export const register: Register = (on, options) => {
           </Box>
         </Box>
 
+        {prefs.role === 'client' ? (
+          <Box flexDirection="column" borderStyle="round" borderColor="planMode" paddingX={1} gap="xs">
+            <Box gap="sm" alignItems="center">
+              <Text color="planMode" bold>目前的 MRC 控制設定</Text>
+              <Text color={c.enabled ? 'success' : 'subtle'}>{c.enabled ? '● 啟用中' : '○ 已關閉（送題不帶覆寫）'}</Text>
+            </Box>
+            {settingChips}
+            <Text color="subtle" dimColor>{CLIENT_SETTINGS_NOTE}</Text>
+          </Box>
+        ) : null}
         {result === null ? <Text color="subtle">按「重新查詢」讀取 Monitor 的資料。</Text> : null}
         {result !== null && 'error' in result ? (
           <Box borderStyle="round" borderColor="error" paddingX={1}>

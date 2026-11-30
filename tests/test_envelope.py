@@ -44,3 +44,12 @@ def test_corrupted_compact_packet_is_rejected():
 def test_client_names_that_cannot_be_addressed_are_rejected(name):
     with pytest.raises(EnvelopeError):
         Envelope.new(name, 'b', 'hi')
+
+
+def test_a_reply_id_depends_only_on_what_it_answers():
+    original = Envelope.new('甲', '乙', 'PING')
+    first = Envelope.reply_to(original.message_id, '乙', '甲', 'PONG 1')
+    again = Envelope.reply_to(original.message_id, '乙', '甲', 'PONG 2')
+    other = Envelope.reply_to(Envelope.new('甲', '乙', 'PING').message_id, '乙', '甲', 'PONG 1')
+    assert first.message_id == again.message_id != other.message_id
+    assert Envelope.reply_to(original.message_id, '丙', '甲', 'x').message_id != first.message_id

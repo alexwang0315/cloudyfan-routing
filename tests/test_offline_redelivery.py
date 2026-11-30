@@ -173,3 +173,37 @@ def test_killing_the_relay_mid_delivery_loses_nothing_and_shows_nothing_twice(tm
     finally:
         server.kill()
         server.wait()
+
+
+def test_a_handler_that_replies_then_fails_does_not_reply_twice_when_rerun(portal, relay, clock):
+    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice.send('乙', 'PING')
+    runs = []
+
+    def handler_that_fails_after_replying(envelope):
+        runs.append(envelope.id)
+        bob.reply(envelope, '甲', f'PONG run {len(runs)}')
+        if len(runs) == 1:
+            raise RuntimeError('network dropped after the reply went out')
+
+    import threading
+    stop = threading.Event()
+
+    def listen_once():
+        bob.listen(handler_that_fails_after_replying, stop=stop, wait=0, backoff=(0.05,))
+
+    worker = threading.Thread(target=listen_once)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not runs and time.monotonic() < deadline:
+            time.sleep(0.02)
+        clock.now += 31
+        while len(runs) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+    assert len(runs) == 2 and runs[0] == runs[1]
+    replies = alice.receive()
+    assert [reply.body for reply in replies] == [b'PONG run 1']

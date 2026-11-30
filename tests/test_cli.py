@@ -158,3 +158,13 @@ def test_listener_survives_the_portal_going_away_without_missing_or_repeating(tm
         listener.join(timeout=5)
         link.stop()
         relay.close()
+
+
+def test_reply_to_keeps_only_the_first_reply_to_a_message(portal):
+    original = json_lines(cli(portal, '甲', 'send', '乙', 'PING', '--wait-ack', '0', '--json').stdout)[0]
+    first = cli(portal, '乙', 'send', '甲', 'PONG 第一次', '--reply-to', original['id'], '--wait-ack', '0', '--json')
+    again = cli(portal, '乙', 'send', '甲', 'PONG 重跑', '--reply-to', original['id'], '--wait-ack', '0', '--json')
+    assert first.returncode == 0 and again.returncode == 0, again.stderr
+    assert json_lines(first.stdout)[0]['id'] == json_lines(again.stdout)[0]['id']
+    received = json_lines(cli(portal, '甲', 'listen', '--timeout', '2', '--json', '--wait', '1').stdout)
+    assert [item['text'] for item in received] == ['PONG 第一次']

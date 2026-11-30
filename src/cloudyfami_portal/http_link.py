@@ -219,7 +219,12 @@ class FileCorrupted(PortalError):
     """A downloaded file kept failing its hash check."""
 
 
-_ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError}
+class ConflictError(PortalError):
+    """The portal already holds a different message under this id."""
+
+
+_ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
+                'conflict': ConflictError}
 
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
@@ -256,6 +261,19 @@ class PortalClient:
         """Send an envelope that may already have reached the portal. The portal keeps only one copy."""
         self._retrying('POST', '/v1/messages', envelope.to_json())
         return envelope
+
+    def reply(self, original, recipient, body, kind=Kind.TEXT):
+        """Answer `original` (an Envelope or its hex id) at most once.
+
+        The reply's id is derived from the message it answers, so a handler that runs again after a
+        failure sends the same reply id; the portal keeps the first one and the rerun is a no-op.
+        """
+        original_id = original.message_id if isinstance(original, Envelope) else bytes.fromhex(original)
+        envelope = Envelope.reply_to(original_id, self.name, recipient, body, kind)
+        try:
+            return self.resend(envelope)
+        except ConflictError:
+            return envelope
 
     def receive(self, *, wait=0.0, limit=10):
         path = f'/v1/inbox/{parse.quote(self.name, safe="")}?wait={wait}&limit={limit}'

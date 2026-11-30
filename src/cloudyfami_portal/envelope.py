@@ -69,6 +69,15 @@ class Envelope:
             body = body.encode('utf-8')
         return cls(os.urandom(16), sender, recipient, int(clock()), kind, body)
 
+    @classmethod
+    def reply_to(cls, original_id, sender, recipient, body, kind=Kind.TEXT, *, clock=time.time):
+        """A reply whose id depends only on what it answers, so sending it again keeps one copy."""
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        key = b'\0'.join((b'cloudyfami-reply', original_id, check_name('sender', sender),
+                          check_name('recipient', recipient)))
+        return cls(hashlib.sha256(key).digest()[:16], sender, recipient, int(clock()), kind, body)
+
     @property
     def id(self):
         return self.message_id.hex()

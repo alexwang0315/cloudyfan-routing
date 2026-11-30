@@ -61,7 +61,8 @@ def cmd_send(args):
     client = _client(args)
     kind = Kind.SIGNAL if args.signal else Kind.TEXT
     text = args.text if args.text is not None else sys.stdin.read()
-    sent = client.send(args.recipient, text, kind)
+    sent = client.reply(args.reply_to, args.recipient, text, kind) if args.reply_to else \
+        client.send(args.recipient, text, kind)
     state = _wait_for_receipt(client, args, sent.id) or 'queued'
     _print(args, {'id': sent.id, 'recipient': args.recipient, 'size': sent.size, 'state': state},
            f'{sent.id} → {args.recipient}（{sent.size} 位元組）：{state}')
@@ -290,6 +291,9 @@ def build_parser():
     send.add_argument('recipient')
     send.add_argument('text', nargs='?')
     send.add_argument('--signal', action='store_true', help='send as a short signal instead of text')
+    send.add_argument('--reply-to', metavar='MESSAGE_ID',
+                      help='answer this message at most once; sending the same reply again keeps one copy '
+                           '(use $CLOUDYFAMI_MESSAGE_ID inside listen --exec)')
     send.add_argument('--wait-ack', type=float, default=10.0,
                       help='seconds to wait for the receipt; 0 returns as soon as it is queued')
 
@@ -332,7 +336,7 @@ COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file':
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format='cloudyfami-portal: %(message)s')
+    logging.basicConfig(level=logging.WARNING, format='%(asctime)s cloudyfami-portal: %(message)s')
     try:
         return COMMANDS[args.command](args)
     except PortalError as error:

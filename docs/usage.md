@@ -100,6 +100,14 @@ python3 -m cloudyfami_portal listen --exec 'echo "$CLOUDYFAMI_SENDER 說：$(cat
 
 指令結束碼是 0 才會回條。不是 0 的話訊息不回條，平台逾時後會再交一次，所以處理失敗不會讓訊息消失。第一階段不限制這個指令能做什麼。
 
+**處理程式要回覆時，用 `--reply-to`。** 處理失敗時訊息會被再交一次，處理程式就會再跑一次。如果它在失敗前已經送出回覆，重跑會再送一份。`--reply-to` 讓回覆的訊息代號由它回覆的那則訊息決定，重跑時平台認出是同一則回覆，只保留第一份：
+
+```bash
+python3 -m cloudyfami_portal listen --exec 'python3 -m cloudyfami_portal send "$CLOUDYFAMI_SENDER" "收到：$(cat)" --reply-to "$CLOUDYFAMI_MESSAGE_ID" --wait-ack 0'
+```
+
+這是 2026-11-30 跨網路實測發現的：Scout 剛接回網路時查不到網域名稱，一個處理程式在回覆送出後失敗，重跑時又回覆了一次。
+
 ## 設定檔
 
 每次都打 `--url` 與 `--name` 太麻煩時，可以寫一個設定檔 `~/.config/cloudyfami-portal/client.toml`：

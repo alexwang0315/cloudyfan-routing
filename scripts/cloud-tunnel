@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the portal in its cloud role on this machine and expose it through a Cloudflare quick tunnel.
-#   scripts/cloud-tunnel start | stop | status | url | logs
-# The quick tunnel needs no Cloudflare account. Its HTTPS address changes on every start.
+# The quick tunnel needs no Cloudflare account. Its HTTPS address changes on every start;
+# restart-relay restarts only the relay and keeps the address.
+#   scripts/cloud-tunnel start | stop | restart-relay | status | url | logs
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +20,7 @@ start() {
   command -v "$CLOUDFLARED" >/dev/null || { echo "cloudflared not found; set CLOUDFLARED=/path/to/cloudflared" >&2; exit 1; }
   if running relay; then echo "relay already running (pid $(cat "$DATA/relay.pid"))"; else
     PYTHONPATH="$ROOT/src" nohup "$PYTHON" -B -m cloudyfami_portal serve --db "$DATA/cloud.sqlite3" \
-      --port "$PORT" >>"$DATA/relay.log" 2>&1 &
+      --port "$PORT" --access-log "$DATA/access.log" >>"$DATA/relay.log" 2>&1 &
     echo $! >"$DATA/relay.pid"
   fi
   for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 0.2; done
@@ -32,6 +33,16 @@ start() {
   for _ in $(seq 60); do [[ -n "$(url)" ]] && break; sleep 0.5; done
   [[ -n "$(url)" ]] || { echo "tunnel gave no address; see $DATA/tunnel.log" >&2; exit 1; }
   echo "portal: $(url)"
+}
+
+restart_relay() {
+  if running relay; then kill "$(cat "$DATA/relay.pid")"; rm -f "$DATA/relay.pid"; echo "stopped relay"; fi
+  for _ in $(seq 25); do curl -fs "http://127.0.0.1:$PORT/health" >/dev/null || break; sleep 0.2; done
+  PYTHONPATH="$ROOT/src" nohup "$PYTHON" -B -m cloudyfami_portal serve --db "$DATA/cloud.sqlite3" \
+    --port "$PORT" --access-log "$DATA/access.log" >>"$DATA/relay.log" 2>&1 &
+  echo $! >"$DATA/relay.pid"
+  for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 0.2; done
+  curl -fs "http://127.0.0.1:$PORT/health" >/dev/null && echo "relay restarted; tunnel and address unchanged"
 }
 
 stop() {
@@ -51,9 +62,10 @@ status() {
 
 case "${1:-}" in
   start) start ;;
+  restart-relay) restart_relay ;;
   stop) stop ;;
   status) status ;;
   url) url ;;
   logs) tail -n 50 "$DATA/relay.log" "$DATA/tunnel.log" 2>/dev/null ;;
-  *) echo "usage: $0 start|stop|status|url|logs" >&2; exit 2 ;;
+  *) echo "usage: $0 start|stop|restart-relay|status|url|logs" >&2; exit 2 ;;
 esac

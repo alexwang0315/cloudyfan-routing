@@ -212,7 +212,8 @@ def cmd_serve(args):
                                 args.max_attempts or DeliveryPolicy.max_attempts, args.ttl)
     relay = Relay(args.db, policy=policy)
     transfers = Transfers(relay, args.spool or f'{args.db}.spool', limit=args.spool_limit)
-    link = HttpLink(relay, args.host, args.port, transfers=transfers)
+    access_log = open(args.access_log, 'a', encoding='utf-8') if args.access_log else None  # noqa: SIM115
+    link = HttpLink(relay, args.host, args.port, transfers=transfers, access_log=access_log)
     stop = threading.Event()
     worker = None
     if args.role == 'base':
@@ -245,6 +246,8 @@ def cmd_serve(args):
         if worker:
             worker.join(timeout=5)
         relay.close()
+        if access_log:
+            access_log.close()
     return 0
 
 
@@ -277,6 +280,8 @@ def build_parser():
     serving.add_argument('--ttl', type=float, default=DeliveryPolicy.ttl,
                          help='seconds a message is kept before it is marked expired')
     serving.add_argument('--spool', help='folder for file chunks (default: next to --db)')
+    serving.add_argument('--access-log', help='append one JSON line per request: time, caller address, '
+                                              'method, path and status')
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,
                          help='bytes of spool shared by unfinished file transfers')
 

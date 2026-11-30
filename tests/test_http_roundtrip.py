@@ -71,3 +71,22 @@ def test_malformed_and_unknown_requests_are_reported_not_swallowed(portal):
 def test_unreachable_portal_is_an_explicit_error():
     with pytest.raises(PortalError, match='cannot reach'):
         PortalClient('http://127.0.0.1:1', '甲', timeout=1, retry_delays=()).receive()
+
+
+def test_access_log_records_the_caller_address_behind_a_tunnel(tmp_path):
+    import json
+    from urllib import request
+
+    relay = Relay(tmp_path / 'portal.sqlite3')
+    log_path = tmp_path / 'access.log'
+    with open(log_path, 'a', encoding='utf-8') as log:
+        link = HttpLink(relay, access_log=log).start()
+        try:
+            request.urlopen(request.Request(link.url + '/health', headers={'CF-Connecting-IP': '203.0.113.7'}))
+            PortalClient(link.url, '乙').receive()
+        finally:
+            link.stop()
+            relay.close()
+    rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+    assert [(row['ip'], row['method'], row['path'], row['status']) for row in rows] == [
+        ('203.0.113.7', 'GET', '/health', 200), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200)]

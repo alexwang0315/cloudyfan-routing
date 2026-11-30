@@ -47,7 +47,16 @@ def _chunk_index(text):
         raise BadRequest('chunk index must be a whole number') from exc
 
 
-def _handler(relay, transfers):
+def _client_address(handler):
+    """The caller's address. Behind a tunnel or proxy, the address it reports."""
+    for header in ('CF-Connecting-IP', 'X-Forwarded-For'):
+        value = handler.headers.get(header)
+        if value:
+            return value.split(',')[0].strip()
+    return handler.client_address[0]
+
+
+def _handler(relay, transfers, access_log):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -83,6 +92,11 @@ def _handler(relay, transfers):
             else:
                 body, content_type = json.dumps(payload, ensure_ascii=False).encode('utf-8'), \
                     'application/json; charset=utf-8'
+            if access_log is not None:
+                access_log.write(json.dumps({'at': time.time(), 'ip': _client_address(self), 'method': method,
+                                             'path': parse.unquote(url.path), 'status': status},
+                                            ensure_ascii=False) + '\n')
+                access_log.flush()
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
@@ -146,8 +160,9 @@ def _handler(relay, transfers):
 class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
-    def __init__(self, relay, host='127.0.0.1', port=0, *, transfers=None):
-        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers))
+    def __init__(self, relay, host='127.0.0.1', port=0, *, transfers=None, access_log=None):
+        """`access_log` is an open text file; each request is appended to it as one JSON line."""
+        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, access_log))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 

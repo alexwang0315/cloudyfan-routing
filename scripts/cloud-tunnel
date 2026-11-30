@@ -2,6 +2,8 @@
 # Run the portal in its cloud role on this machine and expose it through a Cloudflare quick tunnel.
 # The quick tunnel needs no Cloudflare account. Its HTTPS address changes on every start;
 # restart-relay restarts only the relay and keeps the address.
+# Cloudflare sometimes refuses a new quick tunnel (429 Too Many Requests); start then waits and tries
+# again, after the seconds listed in CLOUDYFAMI_TUNNEL_RETRY_DELAYS (default "15 30 60 120").
 #   scripts/cloud-tunnel start | stop | restart-relay | status | url | logs
 set -euo pipefail
 
@@ -25,14 +27,32 @@ start() {
   fi
   for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 0.2; done
   curl -fs "http://127.0.0.1:$PORT/health" >/dev/null || { echo "relay did not start; see $DATA/relay.log" >&2; exit 1; }
-  if running tunnel; then echo "tunnel already running (pid $(cat "$DATA/tunnel.pid"))"; else
+  if running tunnel; then echo "tunnel already running (pid $(cat "$DATA/tunnel.pid"))"; else start_tunnel; fi
+  echo "portal: $(url)"
+}
+
+# Start cloudflared until it reports an address. A failed attempt's log is appended to tunnel-failed.log.
+start_tunnel() {
+  local delays=(${CLOUDYFAMI_TUNNEL_RETRY_DELAYS:-15 30 60 120}) attempt=0 reason
+  while :; do
     : >"$DATA/tunnel.log"
     nohup "$CLOUDFLARED" tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >>"$DATA/tunnel.log" 2>&1 &
     echo $! >"$DATA/tunnel.pid"
-  fi
-  for _ in $(seq 60); do [[ -n "$(url)" ]] && break; sleep 0.5; done
-  [[ -n "$(url)" ]] || { echo "tunnel gave no address; see $DATA/tunnel.log" >&2; exit 1; }
-  echo "portal: $(url)"
+    for _ in $(seq 60); do [[ -n "$(url)" ]] && return 0; running tunnel || break; sleep 0.5; done
+    [[ -n "$(url)" ]] && return 0
+    if running tunnel; then kill "$(cat "$DATA/tunnel.pid")"; fi
+    rm -f "$DATA/tunnel.pid"
+    cat "$DATA/tunnel.log" >>"$DATA/tunnel-failed.log"
+    reason="no address"
+    grep -q '429\|Too Many Requests' "$DATA/tunnel.log" && reason="rate limited by Cloudflare (429)"
+    if (( attempt >= ${#delays[@]} )); then
+      echo "tunnel failed: $reason, $((attempt + 1)) attempts; see $DATA/tunnel-failed.log" >&2
+      exit 1
+    fi
+    echo "tunnel attempt $((attempt + 1)) failed: $reason; retrying in ${delays[attempt]}s" >&2
+    sleep "${delays[attempt]}"
+    attempt=$((attempt + 1))
+  done
 }
 
 restart_relay() {

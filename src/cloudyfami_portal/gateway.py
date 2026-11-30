@@ -9,6 +9,9 @@ Receipts are end to end. When a client acknowledges a message from another home,
 RECEIPT message back to the sender's home, and every base holding the original along the way marks it
 acknowledged. A forwarded message without a receipt is handed out again after the relay's ack timeout
 and forwarded again, so a copy lost anywhere on the way is retried.
+
+How many more bases a message relayed over LoRa may pass through is kept in the base's database next
+to its relay, so a base that restarts sends a retry with the same hop count, not a fresh one.
 """
 from dataclasses import dataclass, field
 
@@ -24,6 +27,7 @@ FORWARD = 'forward'
 DEFAULT_MAX_HOPS = 3
 # A base keeps trying for as long as an outage may last; ttl still bounds how long a message lives.
 BASE_POLICY = DeliveryPolicy(ack_timeout=120.0, max_attempts=50)
+_HOPS_TABLE = 'CREATE TABLE IF NOT EXISTS base_hops (message_id BLOB PRIMARY KEY, hops INTEGER NOT NULL)'
 
 
 @dataclass(frozen=True)
@@ -91,7 +95,8 @@ class Base:
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = []
         self.now = 0
-        self._hops = {}
+        with relay.transaction() as db:
+            db.execute(_HOPS_TABLE)
         relay.settle_listeners.append(self._settled)
         if lora is not None:
             lora.on_message = self._from_lora
@@ -148,7 +153,7 @@ class Base:
             if envelope.kind is Kind.RECEIPT or self.config.home_of(recipient) == CLOUD:
                 self.relay.ack(recipient, envelope.message_id, CLOUD)
             return
-        hops = self._hops.get(envelope.message_id, self.config.max_hops)
+        hops = self._hops_left(envelope.message_id)
         try:
             self.lora.send(envelope, self.now, hops=hops)
         except RefusedOnLink as error:
@@ -194,7 +199,7 @@ class Base:
         else:
             self.relay.submit(envelope, via)
         if not self.is_local(envelope.recipient):
-            self._hops[envelope.message_id] = hops - 1 if via == 'lora' else self.config.max_hops
+            self._remember_hops(envelope.message_id, hops - 1 if via == 'lora' else self.config.max_hops)
             self._record(envelope, 'relaying', via)
         else:
             self._record(envelope, 'received', via)
@@ -223,9 +228,22 @@ class Base:
         if via == 'lora' and hops <= 1:
             return
         self.relay.submit(receipt, via)
-        self._hops[receipt.message_id] = hops - 1 if via == 'lora' else self.config.max_hops
+        self._remember_hops(receipt.message_id, hops - 1 if via == 'lora' else self.config.max_hops)
+
+    def _remember_hops(self, message_id, hops):
+        with self.relay.transaction() as db:
+            db.execute('INSERT INTO base_hops (message_id, hops) VALUES (?, ?)'
+                       ' ON CONFLICT (message_id) DO UPDATE SET hops = excluded.hops', (message_id, hops))
+
+    def _hops_left(self, message_id):
+        with self.relay.transaction() as db:
+            row = db.execute('SELECT hops FROM base_hops WHERE message_id = ?', (message_id,)).fetchone()
+        return self.config.max_hops if row is None else row['hops']
 
     def _settled(self, message_id, state):
+        # A settled message is never forwarded again, so its hop count is no longer needed.
+        with self.relay.transaction() as db:
+            db.execute('DELETE FROM base_hops WHERE message_id = ?', (message_id,))
         if state is not State.ACKED:
             return
         record = self.relay.status(message_id)

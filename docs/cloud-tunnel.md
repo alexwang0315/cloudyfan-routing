@@ -42,6 +42,8 @@ CLOUDFLARED=~/.local/opt/cloudflared-2026.10.7/cloudflared scripts/cloud-tunnel 
 
 印出 `portal: https://….trycloudflare.com` 就是公開位址。
 
+Cloudflare 有時會拒絕開新的快速通道（429 Too Many Requests）。`start` 遇到時會在標準錯誤說明原因，等 15、30、60、120 秒各再試一次，五次都失敗才放棄。等待秒數可用 `CLOUDYFAMI_TUNNEL_RETRY_DELAYS="15 30 60 120"` 改。每次失敗的紀錄附加在 `tunnel-failed.log`。
+
 ```bash
 scripts/cloud-tunnel status
 ```

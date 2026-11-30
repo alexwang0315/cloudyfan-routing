@@ -308,3 +308,38 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
         cloud.kill()
         base.wait()
         cloud.wait()
+
+
+class RecordingLoRa:
+    on_message = None
+
+    def __init__(self):
+        self.sent = []
+
+    def accepts(self, envelope):
+        return True
+
+    def send(self, envelope, now=0, *, hops=0):
+        self.sent.append((envelope.id, hops))
+
+
+def test_a_restarted_base_keeps_the_hop_count_of_a_message_it_relays(tmp_path):
+    relay = Relay(tmp_path / '乙基地.sqlite3', policy=DeliveryPolicy(ack_timeout=30))
+    transfers = Transfers(relay, tmp_path / 'spool')
+    config = BaseConfig('乙基地', {'alice': '甲基地', 'bob': '丙基地'}, max_hops=3)
+    try:
+        before = Base(config, relay, transfers, lora=RecordingLoRa())
+        passing = Envelope.new('alice', 'bob', '經乙基地轉送')
+        before._from_lora(passing, 3)
+        relay.settle_listeners.remove(before._settled)
+
+        lora = RecordingLoRa()
+        after = Base(config, relay, transfers, lora=lora)
+        after.step(1)
+        assert lora.sent == [(passing.id, 2)]
+
+        relay.ack('bob', passing.message_id, 'lora')
+        with relay.transaction() as db:
+            assert db.execute('SELECT COUNT(*) FROM base_hops').fetchone()[0] == 0
+    finally:
+        relay.close()

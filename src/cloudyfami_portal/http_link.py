@@ -17,6 +17,7 @@ from .transfer import CHUNK_MAX, DEFAULT_CHUNK, ChunkUnavailable, Manifest, Stor
 LINK = 'http'
 MAX_WAIT_SECONDS = 30.0
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, CHUNK_MAX)
 
 
 class BadRequest(ValueError):
@@ -77,6 +78,9 @@ def _handler(relay, transfers, access_log):
             parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
             query = parse.parse_qs(url.query)
             try:
+                # Read the whole body before routing, whether or not the route uses it. A proxy such as
+                # the tunnel reuses connections, and unread bytes would prefix the next request.
+                self._body = self._read_body()
                 status, payload = self._route(method, parts, query)
             except (BadRequest, EnvelopeError, TransferError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
@@ -139,14 +143,24 @@ def _handler(relay, transfers, access_log):
                     return 200, transfers.get_chunk(_message_id(transfer_id), _chunk_index(index))
             raise NotFound('no such route')
 
-        def _raw(self, limit):
+        def _read_body(self):
+            if self.headers.get('Transfer-Encoding'):
+                self.close_connection = True
+                raise BadRequest('chunked request bodies are not supported; send Content-Length')
             try:
-                length = int(self.headers.get('Content-Length', ''))
+                length = int(self.headers.get('Content-Length') or 0)
             except ValueError as exc:
-                raise BadRequest('Content-Length is required') from exc
-            if not 0 < length <= limit:
+                self.close_connection = True
+                raise BadRequest('Content-Length must be a number') from exc
+            if not 0 <= length <= MAX_BODY_BYTES:
+                self.close_connection = True
+                raise BadRequest(f'request body must be at most {MAX_BODY_BYTES} bytes')
+            return self.rfile.read(length) if length else b''
+
+        def _raw(self, limit):
+            if not 0 < len(self._body) <= limit:
                 raise BadRequest(f'request body must be 1..{limit} bytes')
-            return self.rfile.read(length)
+            return self._body
 
         def _json(self):
             try:

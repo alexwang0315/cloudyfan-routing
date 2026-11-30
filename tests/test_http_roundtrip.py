@@ -90,3 +90,25 @@ def test_access_log_records_the_caller_address_behind_a_tunnel(tmp_path):
     rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
     assert [(row['ip'], row['method'], row['path'], row['status']) for row in rows] == [
         ('203.0.113.7', 'GET', '/health', 200), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200)]
+
+
+def test_requests_sharing_one_connection_do_not_leak_into_each_other(portal):
+    import http.client
+    import json
+    from urllib import parse
+
+    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    sent = alice.send('乙', '同一條連線')
+    [received] = bob.receive()
+    connection = http.client.HTTPConnection(parse.urlsplit(portal).netloc, timeout=5)
+    try:
+        inbox = parse.quote('乙')
+        connection.request('POST', f'/v1/inbox/{inbox}/{received.id}/ack', body=b'{}',
+                           headers={'Content-Type': 'application/json'})
+        assert connection.getresponse().read() and True
+        connection.request('GET', f'/v1/messages/{sent.id}')
+        response = connection.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())['state'] == 'acked'
+    finally:
+        connection.close()

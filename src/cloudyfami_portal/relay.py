@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS transmissions (
     to_state TEXT NOT NULL,
     link TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS transmissions_message ON transmissions (message_id, seq);
 CREATE TABLE IF NOT EXISTS transfers (
     transfer_id BLOB PRIMARY KEY,
     manifest BLOB NOT NULL,
@@ -225,6 +226,26 @@ class Relay:
         """Expire messages past their time to live and fail those out of delivery attempts."""
         with self.transaction():
             return self._sweep()
+
+    def prune(self, retention):
+        """Forget settled messages whose last state change is more than `retention` seconds old.
+
+        Their history goes with them. Messages still on their way are never touched. `retention` may
+        not be shorter than the time to live: a sender may resend a message until then, and the relay
+        must still recognise it to keep only one copy. Returns how many messages were forgotten.
+        """
+        if retention < self.policy.ttl:
+            raise ValueError(f'retention ({retention}s) must be at least the time to live ({self.policy.ttl}s)')
+        terminal = tuple(state.value for state in TERMINAL)
+        with self.transaction() as db:
+            rows = db.execute(
+                f'SELECT message_id FROM messages m WHERE state IN ({",".join("?" * len(terminal))}) AND'
+                ' (SELECT MAX(at) FROM transmissions t WHERE t.message_id = m.message_id) <= ?',
+                (*terminal, self._clock() - retention)).fetchall()
+            ids = [(row['message_id'],) for row in rows]
+            db.executemany('DELETE FROM transmissions WHERE message_id = ?', ids)
+            db.executemany('DELETE FROM messages WHERE message_id = ?', ids)
+        return len(ids)
 
     def due_recipients(self):
         """Recipients that have messages still on their way."""

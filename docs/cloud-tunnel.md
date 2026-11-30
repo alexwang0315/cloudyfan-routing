@@ -52,7 +52,7 @@ scripts/cloud-tunnel status
 scripts/cloud-tunnel stop
 ```
 
-資料、紀錄與程序編號放在 `~/.local/share/cloudyfami-portal/`。可用 `CLOUDYFAMI_PORTAL_DATA` 換位置，`CLOUDYFAMI_PORTAL_PORT` 換本機埠，預設 8790。`scripts/cloud-tunnel logs` 看最後 50 行紀錄。
+資料、紀錄與程序編號放在 `~/.local/share/cloudyfami-portal/`。可用 `CLOUDYFAMI_PORTAL_DATA` 換位置，`CLOUDYFAMI_PORTAL_PORT` 換本機埠，預設 8790。`scripts/cloud-tunnel logs` 看最後 50 行紀錄。連線紀錄 `access.log` 超過 10 MB 會換成 `access.log.1`；已結束超過 30 天的訊息與檔案傳輸會自動清掉，見 [README](../README.md) 的「清理舊資料」。
 
 ## 撤除
 

@@ -261,6 +261,28 @@ class Transfers:
             rows = db.execute('SELECT * FROM transfers ORDER BY started_at DESC LIMIT ?', (limit,)).fetchall()
         return [_record(row, None) for row in reversed(rows)]
 
+    def prune(self, retention):
+        """Forget finished transfers older than `retention` seconds, and spool folders nothing owns.
+
+        A folder is only removed once it is that old too, so an upload that just started is safe.
+        Returns how many transfers were forgotten.
+        """
+        cutoff = self._relay.now - retention
+        with self._relay.transaction() as db:
+            rows = db.execute(
+                f'SELECT transfer_id FROM transfers WHERE state NOT IN ({",".join("?" * len(_LIVE))})'
+                ' AND COALESCE(finished_at, started_at) <= ?', (*_LIVE, cutoff)).fetchall()
+            ids = [(row['transfer_id'],) for row in rows]
+            db.executemany('DELETE FROM transfer_chunks WHERE transfer_id = ?', ids)
+            db.executemany('DELETE FROM transfers WHERE transfer_id = ?', ids)
+            live = {bytes(row['transfer_id']).hex() for row in db.execute(
+                f'SELECT transfer_id FROM transfers WHERE state IN ({",".join("?" * len(_LIVE))})', _LIVE)}
+        folder_cutoff = time.time() - retention  # folder times are wall-clock times
+        for folder in self._spool.iterdir():
+            if folder.name not in live and folder.stat().st_mtime <= folder_cutoff:
+                shutil.rmtree(folder, ignore_errors=True)
+        return len(ids)
+
     def _manifest(self, transfer_id):
         with self._relay.transaction() as db:
             self._expire_stale(db)

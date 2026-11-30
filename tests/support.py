@@ -1,13 +1,19 @@
+import atexit
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from cloudyfami_portal.http_link import PortalClient, PortalUnreachable
 
 SRC = Path(__file__).resolve().parents[1] / 'src'
+# Clients started by the tests keep their acknowledged ids here, never in the real home folder.
+STATE_DIR = tempfile.mkdtemp(prefix='cloudyfami-portal-state-')
+atexit.register(shutil.rmtree, STATE_DIR, ignore_errors=True)
 
 
 def free_port():
@@ -18,7 +24,8 @@ def free_port():
 
 def clean_env(**extra):
     env = {key: value for key, value in os.environ.items() if not key.startswith('CLOUDYFAMI_')}
-    return {**env, 'PYTHONPATH': str(SRC), 'HOME': extra.pop('HOME', env.get('HOME', '')), **extra}
+    return {**env, 'PYTHONPATH': str(SRC), 'HOME': extra.pop('HOME', env.get('HOME', '')),
+            'CLOUDYFAMI_PORTAL_STATE_DIR': STATE_DIR, **extra}
 
 
 def start_server(db, port, *args):

@@ -116,7 +116,7 @@ def test_a_lost_acknowledgement_does_not_show_the_recipient_a_duplicate(portal, 
     alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
     sent = alice.send('乙', '回條在路上掉了')
     [received] = bob.receive()
-    bob._acked[received.id] = None
+    bob.acked.add(received.id)
     clock.now += 31
     assert bob.receive() == []
     assert relay.status(sent.message_id)['state'] == 'acked'

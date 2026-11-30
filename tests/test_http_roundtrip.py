@@ -3,7 +3,7 @@ import threading
 import pytest
 
 from cloudyfami_portal import Kind, Relay, State
-from cloudyfami_portal.http_link import HttpLink, PortalClient, PortalError
+from cloudyfami_portal.http_link import AccessLog, HttpLink, PortalClient, PortalError
 
 
 @pytest.fixture
@@ -79,14 +79,15 @@ def test_access_log_records_the_caller_address_behind_a_tunnel(tmp_path):
 
     relay = Relay(tmp_path / 'portal.sqlite3')
     log_path = tmp_path / 'access.log'
-    with open(log_path, 'a', encoding='utf-8') as log:
-        link = HttpLink(relay, access_log=log).start()
-        try:
-            request.urlopen(request.Request(link.url + '/health', headers={'CF-Connecting-IP': '203.0.113.7'}))
-            PortalClient(link.url, '乙').receive()
-        finally:
-            link.stop()
-            relay.close()
+    log = AccessLog(log_path)
+    link = HttpLink(relay, access_log=log).start()
+    try:
+        request.urlopen(request.Request(link.url + '/health', headers={'CF-Connecting-IP': '203.0.113.7'}))
+        PortalClient(link.url, '乙').receive()
+    finally:
+        link.stop()
+        relay.close()
+        log.close()
     rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
     assert [(row['ip'], row['method'], row['path'], row['status']) for row in rows] == [
         ('203.0.113.7', 'GET', '/health', 200), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200)]

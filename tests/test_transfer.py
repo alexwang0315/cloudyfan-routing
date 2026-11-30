@@ -218,3 +218,42 @@ def test_inconsistent_manifests_are_rejected(change):
               'sha256': 'a' * 64, 'chunk_size': CHUNK_MIN, 'chunks': ('b' * 64,) * 3}
     with pytest.raises(TransferError):
         Manifest(**{**fields, **change})
+
+
+def test_an_interrupted_download_resumes_after_the_chunks_already_saved(portal, tmp_path, monkeypatch):
+    source = write_random(tmp_path / 'recording.bin', 5 * MiB)
+    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
+    bob = PortalClient(portal.url, '乙', retry_delays=())
+    original = bob._download_chunk
+    fetched, cut = [], []
+
+    def drop_the_link_once_at_chunk_three(transfer_id, index):
+        if index == 3 and not cut:
+            cut.append(index)
+            raise PortalUnreachable('link dropped')
+        fetched.append(index)
+        return original(transfer_id, index)
+
+    monkeypatch.setattr(bob, '_download_chunk', drop_the_link_once_at_chunk_three)
+    [envelope] = bob.receive(wait=2)
+    target = tmp_path / 'received.bin'
+    with pytest.raises(PortalUnreachable):
+        bob.fetch(envelope, target)
+    partial = tmp_path / 'received.bin.part'
+    assert partial.stat().st_size == 3 * MiB and not target.exists()
+    fetched.clear()
+    bob.fetch(envelope, target)
+    assert fetched == [3, 4]
+    assert sha256_of(target) == manifest.sha256 and not partial.exists()
+
+
+def test_a_leftover_part_file_that_does_not_match_is_downloaded_again_from_the_start(portal, tmp_path):
+    source = write_random(tmp_path / 'recording.bin', 3 * MiB)
+    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
+    target = tmp_path / 'received.bin'
+    (tmp_path / 'received.bin.part').write_bytes(b'\0' * (2 * MiB))
+    bob = PortalClient(portal.url, '乙')
+    [envelope] = bob.receive(wait=2)
+    bob.fetch(envelope, target)
+    assert sha256_of(target) == manifest.sha256
+    assert portal.transfers.record(manifest.transfer_id)['downloads'] == 3

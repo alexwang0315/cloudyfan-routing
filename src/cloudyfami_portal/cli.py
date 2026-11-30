@@ -10,14 +10,16 @@ import threading
 import time
 import tomllib
 from pathlib import Path
+from urllib import parse
 
 from . import inbox
 from .envelope import Kind
-from .http_link import HttpLink, PortalClient, PortalError
+from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .relay import DeliveryPolicy, Relay, State
 from .transfer import DEFAULT_SPOOL_LIMIT, Transfers
 
 DEFAULT_CONFIG = Path('~/.config/cloudyfami-portal/client.toml').expanduser()
+DEFAULT_STATE_DIR = Path('~/.local/state/cloudyfami-portal')
 
 
 class SettingsError(SystemExit):
@@ -42,9 +44,20 @@ def client_settings(args):
     return url, name
 
 
+def acked_file(args, name):
+    """Where a receiving client keeps the ids it acknowledged: --state-dir, then environment, then default."""
+    folder = args.state_dir or os.environ.get('CLOUDYFAMI_PORTAL_STATE_DIR') or DEFAULT_STATE_DIR
+    return Path(folder).expanduser() / f'acked-{parse.quote(name, safe="")}.txt'
+
+
 def _client(args):
     url, name = client_settings(args)
     return PortalClient(url, name)
+
+
+def _receiving_client(args):
+    url, name = client_settings(args)
+    return PortalClient(url, name, acked_file=acked_file(args, name))
 
 
 def _print(args, record, text):
@@ -80,7 +93,7 @@ def cmd_send_file(args):
 
 
 def cmd_listen(args):
-    client = _client(args)
+    client = _receiving_client(args)
     save_dir = Path(args.save_dir).expanduser()
     stop = threading.Event()
     handled = []
@@ -155,8 +168,7 @@ def cmd_clients(args):
 def cmd_mcp(args):
     from .mcp_server import McpServer
 
-    url, name = client_settings(args)
-    McpServer(PortalClient(url, name), args.save_dir).serve()
+    McpServer(_receiving_client(args), args.save_dir).serve()
     return 0
 
 
@@ -200,6 +212,23 @@ def _base_config(path):
         raise SettingsError(f'cannot use base config {path}: {error}') from error
 
 
+CLEANUP_EVERY = 3600.0
+
+
+def _keep_tidy(relay, transfers, retention, stop):
+    """Forget long-settled messages and transfers now and then every `CLEANUP_EVERY` seconds."""
+    while True:
+        try:
+            messages, files = relay.prune(retention), transfers.prune(retention)
+            if messages or files:
+                print(f'清理：移除 {messages} 則已結束的訊息、{files} 筆已結束的檔案傳輸'
+                      f'（保留 {retention / 86400:g} 天）', flush=True)
+        except Exception:
+            logging.getLogger(__name__).exception('cleanup failed')
+        if stop.wait(CLEANUP_EVERY):
+            return
+
+
 def cmd_serve(args):
     if args.role == 'base' and not args.base_config:
         raise SettingsError('--role base needs --base-config')
@@ -211,12 +240,20 @@ def cmd_serve(args):
     else:
         policy = DeliveryPolicy(args.ack_timeout if args.ack_timeout is not None else DeliveryPolicy.ack_timeout,
                                 args.max_attempts or DeliveryPolicy.max_attempts, args.ttl)
+    retention = args.retention_days * 86400
+    if retention and retention < policy.ttl:
+        raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
+                            f'({policy.ttl / 86400:g} days)')
     relay = Relay(args.db, policy=policy)
     transfers = Transfers(relay, args.spool or f'{args.db}.spool', limit=args.spool_limit)
-    access_log = open(args.access_log, 'a', encoding='utf-8') if args.access_log else None  # noqa: SIM115
+    access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
+                  if args.access_log else None)
     link = HttpLink(relay, args.host, args.port, transfers=transfers, access_log=access_log)
     stop = threading.Event()
     worker = None
+    tidy = threading.Thread(target=_keep_tidy, args=(relay, transfers, retention, stop), daemon=True)
+    if retention:
+        tidy.start()
     if args.role == 'base':
         from .gateway import Base, HttpUplink
 
@@ -244,8 +281,9 @@ def cmd_serve(args):
         pass
     finally:
         stop.set()
-        if worker:
-            worker.join(timeout=5)
+        for thread in (worker, tidy):
+            if thread and thread.is_alive():
+                thread.join(timeout=5)
         relay.close()
         if access_log:
             access_log.close()
@@ -257,6 +295,11 @@ def _client_options(parser):
     parser.add_argument('--name', help="this client's name on the portal")
     parser.add_argument('--config', help=f'TOML file with url and name (default: {DEFAULT_CONFIG})')
     parser.add_argument('--json', action='store_true', help='print one JSON object per line')
+
+
+def _state_option(parser):
+    parser.add_argument('--state-dir', help='where acknowledged message ids are kept across restarts '
+                        f'(default: CLOUDYFAMI_PORTAL_STATE_DIR or {DEFAULT_STATE_DIR})')
 
 
 def build_parser():
@@ -283,6 +326,11 @@ def build_parser():
     serving.add_argument('--spool', help='folder for file chunks (default: next to --db)')
     serving.add_argument('--access-log', help='append one JSON line per request: time, caller address, '
                                               'method, path and status')
+    serving.add_argument('--retention-days', type=float, default=30.0,
+                         help='forget messages and file transfers this many days after they settled; '
+                              '0 keeps everything (default: 30, at least the time to live)')
+    serving.add_argument('--access-log-max-mb', type=float, default=10.0,
+                         help='rotate the access log to <file>.1 past this size (default: 10)')
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,
                          help='bytes of spool shared by unfinished file transfers')
 
@@ -307,6 +355,7 @@ def build_parser():
 
     listen = commands.add_parser('listen', help='print incoming messages, or hand them to --exec')
     _client_options(listen)
+    _state_option(listen)
     listen.add_argument('--exec', help='shell command run per message; the body is on stdin and '
                                        'CLOUDYFAMI_MESSAGE_ID/SENDER/KIND/FILE are set. Exit 0 acknowledges')
     listen.add_argument('--save-dir', default='.', help='where received files are written')
@@ -326,6 +375,7 @@ def build_parser():
 
     mcp = commands.add_parser('mcp', help='run an MCP server on stdio for an AI agent')
     _client_options(mcp)
+    _state_option(mcp)
     mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal', help='where received files are written')
     return parser
 

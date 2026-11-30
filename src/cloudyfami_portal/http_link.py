@@ -4,11 +4,11 @@ import json
 import logging
 import threading
 import time
-from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, parse, request
 
+from .acked import AckedIds
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, EnvelopeError, Kind
 from .relay import Conflict, NotFound, State
@@ -57,6 +57,31 @@ def _client_address(handler):
     return handler.client_address[0]
 
 
+class AccessLog:
+    """One JSON line per request. Past `max_bytes` the file is renamed to `<path>.1`, replacing the
+    previous one, so the log never takes more than about twice that."""
+
+    def __init__(self, path, *, max_bytes=10 * 1024 * 1024):
+        self.path = Path(path).expanduser()
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._file = open(self.path, 'a', encoding='utf-8')  # noqa: SIM115
+
+    def write(self, record):
+        line = json.dumps(record, ensure_ascii=False) + '\n'
+        with self._lock:
+            if self._file.tell() + len(line.encode('utf-8')) > self.max_bytes and self._file.tell() > 0:
+                self._file.close()
+                self.path.replace(self.path.with_name(self.path.name + '.1'))
+                self._file = open(self.path, 'a', encoding='utf-8')  # noqa: SIM115
+            self._file.write(line)
+            self._file.flush()
+
+    def close(self):
+        with self._lock:
+            self._file.close()
+
+
 def _handler(relay, transfers, access_log):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -97,10 +122,8 @@ def _handler(relay, transfers, access_log):
                 body, content_type = json.dumps(payload, ensure_ascii=False).encode('utf-8'), \
                     'application/json; charset=utf-8'
             if access_log is not None:
-                access_log.write(json.dumps({'at': time.time(), 'ip': _client_address(self), 'method': method,
-                                             'path': parse.unquote(url.path), 'status': status},
-                                            ensure_ascii=False) + '\n')
-                access_log.flush()
+                access_log.write({'at': time.time(), 'ip': _client_address(self), 'method': method,
+                                  'path': parse.unquote(url.path), 'status': status})
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
@@ -175,7 +198,7 @@ class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
     def __init__(self, relay, host='127.0.0.1', port=0, *, transfers=None, access_log=None):
-        """`access_log` is an open text file; each request is appended to it as one JSON line."""
+        """Each request is recorded in `access_log`, an `AccessLog`, when one is given."""
         self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, access_log))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -229,7 +252,21 @@ _ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnav
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
 log = logging.getLogger(__name__)
-_REMEMBERED_ACKS = 10_000
+
+
+def _verified_chunks(manifest, partial, whole):
+    """How many leading chunks of `partial` match the manifest; those chunks are fed to `whole`."""
+    if not partial.exists():
+        return 0
+    count = 0
+    with open(partial, 'rb') as source:
+        while count < manifest.chunk_count:
+            data = source.read(manifest.chunk_length(count))
+            if not manifest.check_chunk(count, data):
+                break
+            whole.update(data)
+            count += 1
+    return count
 
 
 class PortalClient:
@@ -237,16 +274,18 @@ class PortalClient:
 
     Sends and acknowledgements are retried with the same message id, so a retry never creates a
     second message. Messages this client already acknowledged are dropped if the portal hands them
-    out again, which happens when an acknowledgement was lost on the way.
+    out again, which happens when an acknowledgement was lost on the way. With `acked_file`, that
+    memory survives a restart of the client.
     """
 
-    def __init__(self, base_url, name, *, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS, sleep=time.sleep):
+    def __init__(self, base_url, name, *, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS, sleep=time.sleep,
+                 acked_file=None):
         self._base = base_url.rstrip('/')
         self.name = name
         self._timeout = timeout
         self._retry_delays = tuple(retry_delays)
         self._sleep = sleep
-        self._acked = OrderedDict()
+        self.acked = AckedIds(acked_file)
         self.connectivity = Connectivity(mode=Mode.ONLINE)
         self.keep_receipts = False
 
@@ -283,16 +322,14 @@ class PortalClient:
             envelope = Envelope.from_json(item)
             if envelope.kind is Kind.RECEIPT and not self.keep_receipts:
                 self.ack(envelope)
-            elif envelope.id in self._acked:
+            elif envelope.id in self.acked:
                 self._ack_remote(envelope.id)
             else:
                 fresh.append(envelope)
         return fresh
 
     def ack(self, envelope):
-        self._acked[envelope.id] = None
-        while len(self._acked) > _REMEMBERED_ACKS:
-            self._acked.popitem(last=False)
+        self.acked.add(envelope.id)
         return self._ack_remote(envelope.id)
 
     def status(self, message_id, *, until=None, wait=0.0):
@@ -337,14 +374,22 @@ class PortalClient:
         return self._call('GET', f'/v1/transfers/{transfer_id}')
 
     def fetch(self, envelope, destination, *, attempts=3):
-        """Download a file transfer to `destination`, checking every chunk and the whole file."""
+        """Download a file transfer to `destination`, checking every chunk and the whole file.
+
+        Chunks are written to `<destination>.part`. If the portal becomes unreachable, that file is
+        kept and the next fetch of the same transfer continues after the chunks it already holds,
+        once each of them is checked again against the manifest. Any other failure discards it.
+        """
         manifest = Manifest.from_envelope(envelope)
         destination = Path(destination)
         partial = destination.with_name(destination.name + '.part')
         whole = hashlib.sha256()
         try:
-            with open(partial, 'wb') as target:
-                for index in range(manifest.chunk_count):
+            start = _verified_chunks(manifest, partial, whole)
+            with open(partial, 'r+b' if start else 'wb') as target:
+                target.seek(start * manifest.chunk_size)
+                target.truncate()
+                for index in range(start, manifest.chunk_count):
                     for _ in range(attempts):
                         data = self._download_chunk(manifest.id, index)
                         if manifest.check_chunk(index, data):
@@ -356,8 +401,11 @@ class PortalClient:
             if whole.hexdigest() != manifest.sha256:
                 raise FileCorrupted('the reassembled file does not match its sha256')
             partial.replace(destination)
-        finally:
+        except PortalUnreachable:
+            raise
+        except BaseException:
             partial.unlink(missing_ok=True)
+            raise
         return manifest
 
     def listen(self, handler, *, stop=None, until=None, wait=20.0, backoff=(0.5, 1.0, 2.0, 5.0, 10.0)):

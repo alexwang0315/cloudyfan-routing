@@ -59,6 +59,7 @@ claude mcp remove cloudyfami-portal -s user
 | `--url` | 平台位址 | 依序找環境變數 `CLOUDYFAMI_PORTAL_URL`、設定檔 |
 | `--name` | 這個代理在平台上的名稱 | 依序找 `CLOUDYFAMI_PORTAL_NAME`、設定檔 |
 | `--save-dir` | 收到的檔案存放處 | `~/Downloads/cloudyfami-portal` |
+| `--state-dir` | 回條過的訊息代號存放處，重開後不重複 | 依序找 `CLOUDYFAMI_PORTAL_STATE_DIR`、`~/.local/state/cloudyfami-portal` |
 
 設定檔的格式與位置見[使用說明](usage.md)的「設定檔」一節。
 

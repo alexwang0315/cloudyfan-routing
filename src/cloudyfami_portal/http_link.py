@@ -1,6 +1,7 @@
 """The internet link: an HTTP adapter in front of the relay, and the client that dials out to it."""
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -442,10 +443,8 @@ class PortalClient:
         """
         original_id = original.message_id if isinstance(original, Envelope) else bytes.fromhex(original)
         envelope = Envelope.reply_to(original_id, self.name, recipient, body, kind)
-        try:
+        with contextlib.suppress(ConflictError):
             self.resend(self.seal(envelope))
-        except ConflictError:
-            pass
         return envelope
 
     def receive(self, *, wait=0.0, limit=10, only=None):

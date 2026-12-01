@@ -31,8 +31,12 @@ class Net:
     """Bases, an optional cloud and a LoRa mesh, all advanced one tick (one second) at a time."""
 
     def __init__(self, tmp_path, *, bases, edges, homes, uplinks=(), max_hops=3, policy=None, air=None,
-                 serve_bases=False):
-        """With `serve_bases`, each base also serves its own clients over HTTP, as `serve --role base` does."""
+                 serve_bases=False, households=None):
+        """With `serve_bases`, each base also serves its own clients over HTTP, as `serve --role base` does.
+
+        `households` gives some clients a household other than the tests' shared one, at the cloud and
+        at their base alike."""
+        households = households or {}
         self.clock = Clock()
         self.policy = policy or DeliveryPolicy(ack_timeout=30, max_attempts=50)
         self.cloud = None
@@ -44,7 +48,8 @@ class Net:
             for name in uplinks:
                 self.accounts.token(name, Role.BASE)
             for client, home in homes.items():
-                self.accounts.token(client, Role.CLIENT, None if home == 'cloud' else home)
+                self.accounts.token(client, Role.CLIENT, None if home == 'cloud' else home,
+                                    **_household(households, client))
             self.cloud_link = self._serve_cloud()
         neighbors = {name: set() for name in bases}
         for a, b in edges:
@@ -55,16 +60,16 @@ class Net:
             relay = Relay(tmp_path / f'{name}.sqlite3', clock=self.clock, policy=self.policy)
             transfers = Transfers(relay, tmp_path / f'{name}.spool')
             uplink = HttpUplink(self.accounts.url, self.accounts.token(name), timeout=2) if name in uplinks else None
-            directory = None
+            registry = None
             if serve_bases:
-                accounts = self.at_base[name] = Accounts(tmp_path / f'{name}.sqlite3')
+                accounts = self.at_base[name] = Accounts(tmp_path / f'{name}.sqlite3', at_base=True)
                 self.base_links[name] = HttpLink(relay, registry=accounts.registry, transfers=transfers).start()
-                accounts.url, directory = self.base_links[name].url, accounts.registry.keys
+                accounts.url, registry = self.base_links[name].url, accounts.registry
                 for client, home in homes.items():
                     if home == name:
-                        accounts.token(client)
+                        accounts.token(client, **_household(households, client))
             self.bases[name] = Base(BaseConfig(name, homes, max_hops), relay, transfers, uplink=uplink,
-                                    lora=LoRaLink(name), directory=directory)
+                                    lora=LoRaLink(name), registry=registry)
         self.channel = Channel([base.lora for base in self.bases.values()],
                                air or LossyAir(random.Random(0)), neighbors)
 
@@ -128,6 +133,10 @@ class Net:
             accounts.close()
         for base in self.bases.values():
             base.relay.close()
+
+
+def _household(households, client):
+    return {'customer': households[client]} if client in households else {}
 
 
 @pytest.fixture
@@ -441,3 +450,37 @@ def test_a_malformed_file_manifest_does_not_hold_up_the_rest_of_the_round(nets, 
     good = net.send('A', 'alice', 'dave', '照常送出')
     net.run_until(lambda: net.cloud.exists(good.message_id), limit=20)
     assert any(event == 'held' and 'malformed' in detail for _, event, detail in net.events(bad))
+
+
+def test_consents_given_and_withdrawn_at_a_base_reach_the_cloud_and_the_other_base(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[], uplinks=['甲基地', '丙基地'], serve_bases=True,
+               homes={'alice': '甲基地', 'bob': '丙基地'}, households={'alice': '艾家', 'bob': '鮑家'})
+    alice, bob = net.at_base['甲基地'].client('alice'), net.at_base['丙基地'].client('bob')
+    cloud = net.accounts.registry
+    net.run_until(lambda: net.at_base['甲基地'].registry.party('bob'))
+    assert alice.add_contact('bob')['relation'] == 'i_asked'
+    net.run_until(lambda: ('alice', 'bob') in cloud.own_consents())
+    net.run_until(lambda: bob.contacts()['asked_me'] == ['alice'])
+    assert bob.add_contact('alice')['relation'] == 'mutual'
+    net.run_until(lambda: cloud.permission('alice', 'bob').allowed)
+    net.run_until(lambda: {'name': 'bob', 'reason': 'mutual'} in alice.contacts()['contacts'])
+
+    assert alice.remove_contact('bob')['relation'] == 'asked_me'
+    net.run_until(lambda: not cloud.permission('alice', 'bob').allowed)
+    assert cloud.own_consents() == {('bob', 'alice')}
+    net.run_until(lambda: bob.contacts()['i_asked'] == ['alice'])
+
+
+def test_a_consent_the_cloud_refuses_is_logged_once_and_the_others_still_sync(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地'], edges=[], uplinks=['甲基地'], serve_bases=True,
+               homes={'alice': '甲基地', 'carol': '甲基地', 'dave': 'cloud'},
+               households={'alice': '艾家', 'carol': '卡家', 'dave': '戴家'})
+    net.accounts.registry.disable('alice')
+    net.run_until(lambda: net.at_base['甲基地'].registry.party('dave'))
+    net.at_base['甲基地'].client('alice').add_contact('dave')
+    net.at_base['甲基地'].client('carol').add_contact('dave')
+    net.run_until(lambda: ('carol', 'dave') in net.accounts.registry.own_consents())
+    net.run(5)
+    failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'directory sync failed']
+    assert len(failures) == 1 and 'alice' in failures[0] and '403' in failures[0]
+    assert ('alice', 'dave') not in net.accounts.registry.own_consents()

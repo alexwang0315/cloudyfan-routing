@@ -11,6 +11,8 @@ them in. Research mode (#104) plugs in here.
 """
 from dataclasses import dataclass
 
+from .envelope import check_name
+
 SERVICE = 'service'
 SAME_HOUSEHOLD = 'same_household'
 MUTUAL = 'mutual'
@@ -31,6 +33,17 @@ class Party:
 
     def to_json(self):
         return {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service}
+
+    @classmethod
+    def from_json(cls, data):
+        """A Party from `to_json`'s shape, as another portal sent it. Raises KeyError, TypeError or
+        ValueError if it is not one."""
+        check_name('name', data['name'])
+        if data['customer'] is not None:
+            check_name('customer', data['customer'])
+        if not isinstance(data['external'], bool) or not isinstance(data['service'], bool):
+            raise TypeError('external and service must be true or false')
+        return cls(data['name'], data['customer'], data['external'], data['service'])
 
 
 @dataclass(frozen=True)

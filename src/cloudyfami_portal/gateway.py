@@ -17,13 +17,18 @@ Messages are sealed end to end (#97), and a base relays them as they are. Client
 other's public keys at their own home, so while the cloud is reachable a base keeps its key directory
 in step with the cloud's: it pushes the keys of its own clients and takes everyone else's. Offline, it
 serves the keys it already has.
+
+Who may message whom (#98) is decided where a message is submitted, so a base decides for its own
+clients. While the cloud is reachable it copies the cloud's clients and consents, and makes the cloud's
+record of its own clients' consents match its own. Offline, it decides with the last copy it took.
 """
 from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
-from .envelope import Envelope, Kind
-from .http_link import Forbidden, PortalClient, PortalError, PortalUnreachable, Unauthorized
+from .envelope import Envelope, Kind, check_name
+from .http_link import Forbidden, NotPermitted, PortalClient, PortalError, PortalUnreachable, Unauthorized
 from .lora_link import RefusedOnLink
+from .permission import Party
 from .relay import Conflict, DeliveryPolicy, NotFound, State
 from .transfer import Manifest, TransferError
 
@@ -84,6 +89,21 @@ class HttpUplink:
     def keys(self):
         return self.client('directory').directory()
 
+    def messaging_directory(self):
+        """The cloud's clients, as Parties, and its consents, as (granter, peer) pairs."""
+        data = self.client('directory').messaging_directory()
+        consents = {(item['granter'], item['peer']) for item in data['consents']}
+        for granter, peer in consents:
+            check_name('granter', granter)
+            check_name('peer', peer)
+        return [Party.from_json(item) for item in data['clients']], consents
+
+    def add_contact(self, client, peer):
+        self.client(client).add_contact(peer)
+
+    def remove_contact(self, client, peer):
+        self.client(client).remove_contact(peer)
+
     def publish_key(self, name, public_key):
         self.client(name).publish_key(public_key)
 
@@ -101,23 +121,26 @@ class HttpUplink:
 
 
 class Base:
-    """Runs one base. Call `step(now)` regularly; it probes the cloud, syncs keys, pulls, and forwards.
+    """Runs one base. Call `step(now)` regularly; it probes the cloud, syncs the directory and keys,
+    pulls, and forwards.
 
-    `directory` is the base's `KeyDirectory`, the one its own clients publish to and look keys up in.
+    `registry` is the base's `Registry`, made with `at_base=True`: its own clients publish keys and give
+    consents there, and its HTTP link decides with it who may message whom.
     """
 
-    def __init__(self, config, relay, transfers, *, uplink=None, lora=None, directory=None):
+    def __init__(self, config, relay, transfers, *, uplink=None, lora=None, registry=None):
         self.config = config
         self.relay = relay
         self.transfers = transfers
         self.uplink = uplink
         self.lora = lora
-        self.directory = directory
+        self.registry = registry
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = []
         self.now = 0
         self._refused = set()
         self._key_problems = set()
+        self._directory_problems = set()
         with relay.transaction() as db:
             db.execute(_HOPS_TABLE)
         relay.settle_listeners.append(self._settled)
@@ -142,11 +165,40 @@ class Base:
             self.connectivity = self.connectivity.observe(self.uplink.probe())
             if self.connectivity.mode is not before:
                 self._record(None, 'online' if self.online else 'offline', 'cloud')
-        if self.online and self.directory is not None:
+        if self.online and self.registry is not None:
+            self._sync_directory()
+        if self.online and self.registry is not None:
             self._sync_keys()
         if self.online:
             self._pull()
         self._forward()
+
+    def _sync_directory(self):
+        try:
+            parties, consents = self.uplink.messaging_directory()
+        except PortalUnreachable:
+            self.connectivity = self.connectivity.observe(False)
+            return
+        except (PortalError, ValueError, KeyError, TypeError) as error:
+            self._directory_problems.add(self._problem(self._directory_problems, 'directory sync failed',
+                                                       f'cannot read the cloud directory: {error}'))
+            return
+        self.registry.replace_cloud_copy(parties, consents)
+        mine = {pair for pair in self.registry.own_consents() if self.is_local(pair[0])}
+        mirrored = {pair for pair in consents if self.is_local(pair[0])}
+        problems = set()
+        for granter, peer in sorted(mine - mirrored) + sorted(mirrored - mine):
+            change, verb = (self.uplink.add_contact, 'consent') if (granter, peer) in mine else \
+                (self.uplink.remove_contact, 'withdrawal')
+            try:
+                change(granter, peer)
+            except PortalUnreachable:
+                self.connectivity = self.connectivity.observe(False)
+                return
+            except PortalError as error:
+                problems.add(self._problem(self._directory_problems, 'directory sync failed',
+                                           f'cloud refused the {verb} of {granter} for {peer}: {error}'))
+        self._directory_problems = problems
 
     def _sync_keys(self):
         try:
@@ -158,7 +210,7 @@ class Base:
             self._key_problem(f'cannot read the cloud key directory: {error}')
             return
         problems = set()
-        for published in self.directory.list():
+        for published in self.registry.keys.list():
             if self.is_local(published.name) and cloud.get(published.name) != published.public_key:
                 try:
                     self.uplink.publish_key(published.name, published.public_key)
@@ -170,19 +222,22 @@ class Base:
         for name, public_key in cloud.items():
             if self.is_local(name):
                 continue
-            mine = self.directory.get(name)
+            mine = self.registry.keys.get(name)
             if mine is None or mine.public_key != public_key:
                 try:
-                    self.directory.put(name, public_key)
+                    self.registry.keys.put(name, public_key)
                 except ValueError as error:
                     problems.add(self._key_problem(f'cloud gave an unusable key for {name}: {error}'))
         self._key_problems = problems
 
     def _key_problem(self, detail):
-        """Log a key sync failure once, not on every step while it lasts."""
-        if detail not in self._key_problems:
-            self._key_problems.add(detail)
-            self._record(None, 'key sync failed', detail)
+        self._key_problems.add(self._problem(self._key_problems, 'key sync failed', detail))
+        return detail
+
+    def _problem(self, seen, event, detail):
+        """Log a sync failure once, not on every step while it lasts."""
+        if detail not in seen:
+            self._record(None, event, detail)
         return detail
 
     def _forward(self):
@@ -215,7 +270,7 @@ class Base:
                 # A malformed manifest must not stop the rest of this round; the relay fails it after its attempts.
                 self._record(envelope, 'held', f'malformed file manifest: {error}')
                 return
-            except (Unauthorized, Forbidden) as error:
+            except (Unauthorized, Forbidden, NotPermitted) as error:
                 self._record(envelope, 'held', f'cloud refused: {error}')
                 return
             self._record(envelope, 'forwarded', 'cloud')

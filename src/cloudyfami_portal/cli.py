@@ -440,7 +440,7 @@ def cmd_serve(args):
     if retention and retention < policy.ttl:
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
                             f'({policy.ttl / 86400:g} days)')
-    relay, registry = Relay(args.db, policy=policy), Registry(args.db)
+    relay, registry = Relay(args.db, policy=policy), Registry(args.db, at_base=args.role == 'base')
     if not registry.list():
         print(f'warning: no one is registered in {args.db}, so every request except /health and the console '
               f'will be refused. Register with: cloudyfami-portal admin add NAME --role client --db {args.db}',
@@ -459,7 +459,7 @@ def cmd_serve(args):
 
         config, cloud, tick, cloud_token = _base_config(args.base_config)
         base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None,
-                    directory=registry.keys)
+                    registry=registry)
 
         def run_base():
             ticks = 0

@@ -56,6 +56,7 @@ class Net:
             neighbors[a].add(b)
             neighbors[b].add(a)
         self.bases, self.at_base, self.base_links = {}, {}, {}
+        self.history = []
         for name in bases:
             relay = Relay(tmp_path / f'{name}.sqlite3', clock=self.clock, policy=self.policy)
             transfers = Transfers(relay, tmp_path / f'{name}.spool')
@@ -70,6 +71,7 @@ class Net:
                         accounts.token(client, **_household(households, client))
             self.bases[name] = Base(BaseConfig(name, homes, max_hops), relay, transfers, uplink=uplink,
                                     lora=LoRaLink(name), registry=registry)
+            self.bases[name].log_listeners.append(self.history.append)
         self.channel = Channel([base.lora for base in self.bases.values()],
                                air or LossyAir(random.Random(0)), neighbors)
 
@@ -109,8 +111,10 @@ class Net:
         return [frame for _, _, frame in self.channel.on_air if frame[0] == 1 and frame[1:7] == envelope.message_id[:6]]
 
     def events(self, envelope):
-        return [(entry['base'], entry['event'], entry['detail']) for base in self.bases.values()
-                for entry in base.log if entry['id'] == envelope.id]
+        """Every event any base logged about `envelope`, as the test saw them happen: a base itself
+        forgets those about other households' messages once they settle."""
+        return [(entry['base'], entry['event'], entry['detail']) for entry in self.history
+                if entry['id'] == envelope.id]
 
     def cut(self):
         self.cloud_link.stop()
@@ -365,6 +369,9 @@ class RecordingLoRa:
     def send(self, envelope, now=0, *, hops=0):
         self.sent.append((envelope.id, hops))
 
+    def forget(self, message_id):
+        pass
+
 
 def test_a_restarted_base_keeps_the_hop_count_of_a_message_it_relays(tmp_path):
     relay = Relay(tmp_path / '乙基地.sqlite3', policy=DeliveryPolicy(ack_timeout=30))
@@ -547,3 +554,23 @@ def test_edge_case_6_a_neighbours_message_crosses_my_base_sealed(tmp_path, nets)
     assert held['sender'] == 'alice' and held['recipient'] == 'carol'
     stored = b''.join(path.read_bytes() for path in tmp_path.glob('*.sqlite3*'))
     assert sent.message_id in stored and sent.body not in stored
+
+
+def test_a_base_keeps_no_trace_of_another_households_message_once_it_is_delivered(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               homes={'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'})
+    passing = net.send('甲基地', 'alice', 'carol', '經過乙家')
+    own = net.send('乙基地', 'bob', 'carol', '乙家自己的')
+    arrived = []
+    net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or len(arrived) == 2)
+    net.run_until(lambda: net.state('甲基地', passing) == 'acked' and net.state('乙基地', own) == 'acked')
+    middle = net.bases['乙基地']
+    assert ('乙基地', 'relaying', 'lora') in net.events(passing)
+    assert not middle.relay.exists(passing.message_id)
+    assert all(item['id'] != passing.id for item in middle.relay.transmissions())
+    assert all(entry['id'] != passing.id for entry in middle.log)
+    assert all(entry['id'] != passing.id for entry in middle.lora.log)
+    with middle.relay.transaction() as db:
+        assert db.execute('SELECT COUNT(*) FROM base_hops').fetchone()[0] == 0
+    assert middle.relay.status(own.message_id)['state'] == 'acked'
+    assert net.bases['甲基地'].relay.status(passing.message_id)['state'] == 'acked'

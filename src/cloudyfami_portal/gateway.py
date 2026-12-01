@@ -21,7 +21,14 @@ serves the keys it already has.
 Who may message whom (#98) is decided where a message is submitted, so a base decides for its own
 clients. While the cloud is reachable it copies the cloud's clients and consents, and makes the cloud's
 record of its own clients' consents match its own. Offline, it decides with the last copy it took.
+
+A base keeps nothing about other households' messages once they settle (#101, ADR 0039 decision 2,
+rule 10): a message neither sent nor received by one of its own clients is forgotten as soon as it is
+acknowledged, expires or fails, metadata, history, hop count and log entries included. Should a copy
+arrive again later by another path, the base carries it again; the recipient's home keeps only one.
+The base's own event log and its LoRa link's are kept in memory, the latest LOG_LIMIT entries each.
 """
+from collections import deque
 from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
@@ -39,6 +46,8 @@ DEFAULT_MAX_HOPS = 3
 BASE_POLICY = DeliveryPolicy(ack_timeout=120.0, max_attempts=50)
 _HOPS_TABLE = 'CREATE TABLE IF NOT EXISTS base_hops (message_id BLOB PRIMARY KEY, hops INTEGER NOT NULL)'
 
+
+LOG_LIMIT = 1000
 
 @dataclass(frozen=True)
 class BaseConfig:
@@ -136,7 +145,8 @@ class Base:
         self.lora = lora
         self.registry = registry
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
-        self.log = []
+        self.log = deque(maxlen=LOG_LIMIT)
+        self.log_listeners = []
         self.now = 0
         self._refused = set()
         self._key_problems = set()
@@ -389,12 +399,23 @@ class Base:
         # A settled message is never forwarded again, so its hop count is no longer needed.
         with self.relay.transaction() as db:
             db.execute('DELETE FROM base_hops WHERE message_id = ?', (message_id,))
-        if state is not State.ACKED:
-            return
         record = self.relay.status(message_id)
-        if record['kind'] != Kind.RECEIPT.name.lower() and self.is_local(record['recipient']) \
-                and not self.is_local(record['sender']):
+        if not self.is_local(record['sender']) and not self.is_local(record['recipient']):
+            self._forget(message_id)
+            return
+        if state is State.ACKED and record['kind'] != Kind.RECEIPT.name.lower() \
+                and self.is_local(record['recipient']) and not self.is_local(record['sender']):
             self._send_receipt(record)
+
+    def _forget(self, message_id):
+        """Forget a message carried for other households: relay, log and LoRa link keep no trace."""
+        self.relay.forget(message_id)
+        gone = message_id.hex()
+        kept = [entry for entry in self.log if entry['id'] != gone]
+        self.log.clear()
+        self.log.extend(kept)
+        if self.lora is not None:
+            self.lora.forget(gone)
 
     def _send_receipt(self, record):
         receipt = Envelope.new(record['recipient'], record['sender'], bytes.fromhex(record['id']), Kind.RECEIPT)
@@ -402,5 +423,8 @@ class Base:
         self._record(receipt, 'receipt sent', f'for {record["id"][:8]}')
 
     def _record(self, envelope, event, detail):
-        self.log.append({'tick': self.now, 'base': self.name, 'id': envelope.id if envelope else None,
-                         'event': event, 'detail': detail})
+        entry = {'tick': self.now, 'base': self.name, 'id': envelope.id if envelope else None,
+                 'event': event, 'detail': detail}
+        self.log.append(entry)
+        for listener in self.log_listeners:
+            listener(entry)

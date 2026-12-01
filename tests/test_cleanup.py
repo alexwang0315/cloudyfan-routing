@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -97,3 +98,64 @@ def test_serve_refuses_a_retention_shorter_than_the_time_to_live(tmp_path):
         [sys.executable, '-B', '-m', 'cloudyfami_portal', 'serve', '--db', str(tmp_path / 'p.sqlite3'),
          '--retention-days', '1'], env=clean_env(), capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode != 0 and 'retention-days' in result.stderr
+
+
+def test_content_is_gone_once_a_message_settles_and_its_metadata_stays(tmp_path, relay, clock):
+    acked, expired = Envelope.new('甲', '乙', '收到就刪'), Envelope.new('甲', '丙', '沒人來領')
+    for envelope in (acked, expired):
+        relay.submit(envelope, 'test')
+    relay.claim('乙', 'test')
+    relay.ack('乙', acked.message_id, 'test')
+    clock.now += HOUR + 1
+    relay.sweep()
+    for envelope, state in ((acked, 'acked'), (expired, 'expired')):
+        record = relay.status(envelope.message_id)
+        assert (record['state'], record['sender'], record['size'], record['sha256']) == (
+            state, '甲', envelope.size, envelope.sha256)
+    assert relay.submit(acked, 'test').value == 'acked'
+    with sqlite3.connect(tmp_path / 'portal.sqlite3') as db:
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        assert db.execute('SELECT COUNT(*) FROM messages WHERE length(body) > 0').fetchone()[0] == 0
+    stored = b''.join(path.read_bytes() for path in tmp_path.glob('portal.sqlite3*'))
+    assert acked.message_id in stored and acked.body not in stored and expired.body not in stored
+
+
+def test_metadata_is_kept_for_365_days_by_default_and_then_forgotten(relay, clock):
+    from cloudyfami_portal.cli import build_parser
+
+    days = build_parser().parse_args(['serve', '--db', 'x']).retention_days
+    assert days == 365
+    acked = Envelope.new('甲', '乙', '一年後就忘')
+    relay.submit(acked, 'test')
+    relay.claim('乙', 'test')
+    relay.ack('乙', acked.message_id, 'test')
+    clock.now += days * 86400 - 60
+    assert relay.prune(days * 86400) == 0
+    clock.now += 120
+    assert relay.prune(days * 86400) == 1
+    with pytest.raises(NotFound):
+        relay.status(acked.message_id)
+
+
+def test_the_access_log_holds_neither_tokens_nor_content(tmp_path):
+    from support import Accounts
+
+    from cloudyfami_portal.http_link import HttpLink
+
+    db = tmp_path / 'portal.sqlite3'
+    relay, accounts, log = Relay(db), Accounts(db), AccessLog(tmp_path / 'access.log')
+    link = HttpLink(relay, registry=accounts.registry, access_log=log).start()
+    accounts.url = link.url
+    try:
+        accounts.client('甲').send('乙', '不該出現在紀錄裡的內容')
+        accounts.client('乙').receive(wait=2)
+    finally:
+        link.stop()
+        log.close()
+        relay.close()
+    written = (tmp_path / 'access.log').read_text(encoding='utf-8')
+    assert '/v1/messages' in written
+    for name in ('甲', '乙'):
+        assert accounts.token(name) not in written
+    assert 'cfp_' not in written and '不該出現' not in written
+    accounts.close()

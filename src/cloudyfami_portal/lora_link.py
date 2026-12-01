@@ -16,7 +16,7 @@ Nothing here transmits; a radio driver or `lora_sim` carries the frames.
 """
 import heapq
 import itertools
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -28,6 +28,7 @@ DATA, STATUS, DONE = 0x01, 0x02, 0x03
 _DATA_HEADER = 1 + TAG_BYTES + 2
 SEGMENT_BYTES = FRAME_MAX_BYTES - _DATA_HEADER
 MAX_SEGMENTS = 255
+LOG_LIMIT = 1000
 DEFAULT_MAX_MESSAGE_BYTES = 1024
 
 
@@ -104,13 +105,19 @@ class LoRaLink:
         self.on_message = on_message or (lambda envelope, hops: None)
         self.on_delivered = on_delivered or (lambda envelope: None)
         self.on_failed = on_failed or (lambda envelope, reason: None)
-        self.log = []
+        self.log = deque(maxlen=LOG_LIMIT)
         self._order = itertools.count()
         self._outgoing = {}
         self._queue = []
         self._control = []
         self._incoming = {}
         self._finished = OrderedDict()
+
+    def forget(self, message_id):
+        """Drop the log entries of one message (hex id), for a base that keeps no trace of it (#101)."""
+        kept = [entry for entry in self.log if entry['id'] != message_id]
+        self.log.clear()
+        self.log.extend(kept)
 
     def accepts(self, envelope):
         return self._refusal(envelope) is None

@@ -608,9 +608,10 @@ def build_parser():
     serving.add_argument('--spool', help='folder for file chunks (default: next to --db)')
     serving.add_argument('--access-log', help='append one JSON line per request: time, caller address, '
                                               'method, path and status')
-    serving.add_argument('--retention-days', type=float, default=30.0,
-                         help='forget messages and file transfers this many days after they settled; '
-                              '0 keeps everything (default: 30, at least the time to live)')
+    serving.add_argument('--retention-days', type=float, default=365.0,
+                         help="forget a settled message's metadata (who, to whom, when, size, state) and "
+                              'finished file transfers this many days after they settled; content is gone at '
+                              'once. 0 keeps the metadata (default: 365, at least the time to live)')
     serving.add_argument('--access-log-max-mb', type=float, default=10.0,
                          help='rotate the access log to <file>.1 past this size (default: 10)')
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,

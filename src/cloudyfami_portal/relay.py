@@ -1,4 +1,9 @@
-"""The relay service. It knows nothing about links: every link adapter drives it through this API."""
+"""The relay service. It knows nothing about links: every link adapter drives it through this API.
+
+What it keeps (ADR 0039 decision 2, rule 10; #101): a message's content, which is ciphertext, only until
+the message settles. Once acknowledged, expired or failed, the content is gone and only its metadata
+stays: who sent it to whom, when, its size and hash, and its history. `prune` forgets the metadata
+after the retention period, 365 days by default in `serve`."""
 import sqlite3
 import threading
 import time
@@ -121,6 +126,8 @@ class Relay:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute('PRAGMA journal_mode=WAL')
+        # Content cleared or forgotten is overwritten on disk, not just unlinked (#101).
+        self._db.execute('PRAGMA secure_delete = ON')
         version = self._db.execute('PRAGMA user_version').fetchone()[0]
         has_tables = self._db.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").fetchone()
@@ -171,7 +178,9 @@ class Relay:
             self._sweep()
             row = self._row(envelope.message_id)
             if row is not None:
-                if _envelope(row) != envelope:
+                # Compared by hash, since a settled message's content is gone.
+                if _metadata(row) != (envelope.sender, envelope.recipient, envelope.created_at,
+                                      envelope.kind.value, envelope.size, envelope.sha256):
                     raise Conflict(f'message {envelope.id} already exists with different content')
                 return State(row['state'])
             self._db.execute(
@@ -251,6 +260,17 @@ class Relay:
             db.executemany('DELETE FROM transmissions WHERE message_id = ?', ids)
             db.executemany('DELETE FROM messages WHERE message_id = ?', ids)
         return len(ids)
+
+    def forget(self, message_id):
+        """Forget one settled message entirely, metadata and history included. A base does this for the
+        messages it carried for other households (#101). Returns whether there was one to forget."""
+        with self.transaction() as db:
+            row = self._row(message_id)
+            if row is None or State(row['state']) not in TERMINAL:
+                return False
+            db.execute('DELETE FROM transmissions WHERE message_id = ?', (message_id,))
+            db.execute('DELETE FROM messages WHERE message_id = ?', (message_id,))
+        return True
 
     def due_recipients(self):
         """Recipients that have messages still on their way."""
@@ -335,6 +355,7 @@ class Relay:
         self._db.execute('UPDATE messages SET state = ? WHERE message_id = ?', (target.value, row['message_id']))
         self._log(row['message_id'], current, target, link)
         if target in TERMINAL:
+            self._db.execute("UPDATE messages SET body = x'' WHERE message_id = ?", (row['message_id'],))
             self._settled.append((bytes(row['message_id']), target))
 
     def _log(self, message_id, source, target, link):
@@ -352,6 +373,10 @@ class Relay:
             'kind': Kind(row['kind']).name.lower(),
             'history': [{'at': item['at'], 'state': item['to_state'], 'link': item['link']} for item in history],
         }
+
+
+def _metadata(row):
+    return row['sender'], row['recipient'], row['created_at'], row['kind'], row['size'], row['sha256']
 
 
 def _envelope(row):

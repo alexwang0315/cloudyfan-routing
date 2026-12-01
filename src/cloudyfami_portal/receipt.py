@@ -93,6 +93,7 @@ def signing_key(path):
     if not path.exists():
         # Written whole under a name of its own, then linked in place: never half a key, never two.
         staging = path.with_name(f'{path.name}.{os.getpid()}.new')
+        staging.unlink(missing_ok=True)  # left by a power cut during an earlier first start
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, 'wb') as handle:

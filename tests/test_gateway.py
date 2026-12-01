@@ -795,24 +795,30 @@ def test_a_copy_overheard_and_resent_as_a_file_cannot_get_the_real_hca_signal_re
     assert not any(entry['event'] == 'refused by recipient' for entry in net.history)
 
 
-def test_a_copy_slipped_to_a_base_on_the_way_does_not_block_the_real_signal(tmp_path, nets):
-    """#109 second review: the copy reaches 乙基地, which carries any kind for others. carol's base refuses
-    it, 乙基地 fails its copy on that refusal and takes the real signal when it comes."""
+@pytest.mark.parametrize('copy', ['a file in the hca\'s name', 'in the name of a client of 乙基地', 'with one hop left'])
+def test_a_copy_slipped_to_a_base_on_the_way_does_not_block_the_real_signal(tmp_path, nets, copy):
+    """#109 reviews: someone hears the signal's id and gets a copy of their own to 乙基地 first. Whether 乙基地
+    drops it or carries it until carol's base refuses it, the real signal still gets through. (A copy no
+    base refuses for certain can still hold the id until it gives up: see docs/base.md.)"""
     net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
-               homes={'hca': '甲基地', 'carol': '丙基地'}, serve_bases=True)
+               homes={'hca': '甲基地', 'eve': '乙基地', 'carol': '丙基地'}, serve_bases=True,
+               policy=DeliveryPolicy(ack_timeout=10, max_attempts=3))
     net.at_base['甲基地'].registry.set('hca', hca=True)
     net.bases['丙基地'].registry.replace_cloud_copy([Party('hca', HOUSEHOLD, hca=True)], set())
     signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
+    sender, kind, hops = {'a file in the hca\'s name': ('hca', Kind.FILE, 3),
+                          'in the name of a client of 乙基地': ('eve', Kind.SIGNAL, 3),
+                          'with one hop left': ('hca', Kind.SIGNAL, 1)}[copy]
     attacker = LoRaLink('mallory')
     net.channel.links.append(attacker)
     net.channel.neighbors['mallory'] = {'乙基地'}
-    attacker.send(Envelope(signal.message_id, 'hca', 'carol', signal.created_at, Kind.FILE, b'x'), 0, hops=3)
-    net.run_until(lambda: any(entry == ('乙基地', 'refused by recipient')
-                              for entry in ((item['base'], item['event']) for item in net.history)), limit=120)
     net.bases['甲基地'].relay.submit(signal, 'http')
-    net.run_until(lambda: net.bases['丙基地'].relay.exists(signal.message_id), limit=120)
-    net.take('丙基地', 'carol')
-    net.run_until(lambda: net.state('甲基地', signal) == 'acked', limit=120)
+    attacker.send(Envelope(signal.message_id, sender, 'carol', signal.created_at, kind, b'x'), 0, hops=hops)
+    net.run(1)
+    assert net.channel.on_air[0][1] == 'mallory'
+    net.run_until(lambda: net.bases['丙基地'].relay.exists(signal.message_id), limit=200)
+    assert [envelope.message_id for envelope in net.take('丙基地', 'carol')] == [signal.message_id]
+    net.run_until(lambda: net.state('甲基地', signal) == 'acked', limit=200)
 
 
 def test_a_base_whose_homes_leave_out_the_recipient_still_believes_and_carries_its_receipts(tmp_path):

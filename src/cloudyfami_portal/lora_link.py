@@ -10,7 +10,8 @@ The high four bits of the first byte name the network the frame belongs to: 0 fo
 1 for a research one (#104, #109). A link ignores every frame of another network, so a research base
 and a normal one within range of each other never take, acknowledge or answer each other's messages,
 even for clients of the same name. The tag is the first six bytes of the message id. `hops` is how many more LoRa transmissions the
-message may take; bases use it to stop forwarding (ADR 0040). The receiver answers DONE once it holds every
+message may take; bases use it to stop forwarding (ADR 0040). `on_message` returns False for a message
+the receiver did not keep; the link then looks at the next copy under that id as new (#109). The receiver answers DONE once it holds every
 segment, or STATUS with what it is missing when segments stop arriving. The sender resends only the
 missing segments, for a bounded number of rounds, then gives up and records why.
 
@@ -138,7 +139,7 @@ class LoRaLink:
 
     def take_again(self, message_id):
         """Accept the next copy of one message (hex id) as new, instead of as a repeat of one already
-        received: for a base that turned this copy away only for now (#103)."""
+        received: for a base that let go of the copy it kept (#109)."""
         self._finished.pop(bytes.fromhex(message_id)[:TAG_BYTES], None)
 
     def accepts(self, envelope):
@@ -233,12 +234,14 @@ class LoRaLink:
         if envelope.message_id[:TAG_BYTES] != tag:
             self._record(now, tag.hex(), 'discarded', 'reassembled message does not match its tag')
             return
+        self._queue_control(self._head(DONE) + tag)
+        self._record(now, envelope.id, 'received', f'{len(packed)} bytes in {total} segments')
+        if self.on_message(envelope, hops) is False:
+            # Not kept (#109): it may be someone else's copy under this id, so the next one is looked at too.
+            return
         self._finished[tag] = None
         while len(self._finished) > _REMEMBERED_FINISHED:
             self._finished.popitem(last=False)
-        self._queue_control(self._head(DONE) + tag)
-        self._record(now, envelope.id, 'received', f'{len(packed)} bytes in {total} segments')
-        self.on_message(envelope, hops)
 
     def _on_status(self, tag, total, bits, now):
         item = self._outgoing.get(tag)

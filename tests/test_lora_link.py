@@ -220,3 +220,19 @@ def test_a_link_ignores_every_frame_of_another_network():
 def test_a_network_is_one_of_sixteen():
     with pytest.raises(ValueError):
         LoRaLink('基地-甲', network=16)
+
+
+def test_a_message_the_receiver_does_not_keep_leaves_room_for_the_next_copy():
+    """#109: someone else's copy under a message's id, dropped by the base, must not stop the real one."""
+    a, b, channel = pair()
+    kept = []
+    b.link.on_message = lambda envelope, hops: kept.append(envelope) or envelope.body == b'real'
+    fake = Envelope.new('基地-甲', '乙', b'fake')
+    real = Envelope(fake.message_id, '基地-甲', '乙', fake.created_at, Kind.TEXT, b'real')
+    a.link.send(fake, 0)
+    channel.run_until_idle()
+    a.link.send(real, channel.now)
+    channel.run_until_idle()
+    a.link.send(real, channel.now)
+    channel.run_until_idle()
+    assert [envelope.body for envelope in kept] == [b'fake', b'real']

@@ -430,15 +430,24 @@ class Base:
                     return
 
     def _from_lora(self, envelope, hops):
-        self._arrived(envelope, 'lora', hops)
+        """True when this base keeps the message; otherwise its link takes the next copy under that id."""
+        return self._arrived(envelope, 'lora', hops)
 
     def _arrived(self, envelope, via, hops):
-        """Take in a message from the cloud or LoRa. False when it is refused and must not be acknowledged."""
+        """Take in a message from the cloud or LoRa. False when it is not kept: refused, so not to be
+        acknowledged at the cloud, and over LoRa, a later copy under the same id is looked at afresh (#109).
+        Anyone on the air can send a copy under an id they overheard; one that is not kept must not stop
+        the real message."""
         if envelope.kind is Kind.RECEIPT:
             self._receipt(envelope, via, hops)
             return True
         if self.relay.exists(envelope.message_id):
             record = self.relay.status(envelope.message_id)
+            if via == 'lora' and ((record['sender'], record['recipient']) != (envelope.sender, envelope.recipient)
+                                  or _digest(record) != receipts.digest(envelope.kind, envelope.sha256)):
+                # Another message under an id this base holds: one of the two is someone else's copy.
+                self._record(None, 'discarded', 'a different message under an id this base already holds')
+                return False
             if record['state'] == State.ACKED.value and self.is_local(envelope.recipient):
                 self._send_receipt(record)
             return True
@@ -452,23 +461,18 @@ class Base:
             verdict = self.registry.permission(envelope.sender, envelope.recipient, envelope.kind)
             if not verdict.allowed:
                 self._record(envelope, 'refused', f'{verdict.reason}: {verdict.explanation}')
-                if via == 'lora':
-                    # The copy refused may be someone else's under the real message's id: take the next.
-                    self.lora.take_again(envelope.id)
-                    if self._refusal_is_final(verdict, envelope):
-                        self._send_refusal(envelope)
+                if via == 'lora' and self._refusal_is_final(verdict, envelope):
+                    self._send_refusal(envelope)
                 return False
         if self._for_others(envelope) and (refusal := self._others_refusal(envelope)):
             # Nothing about another household's message is kept, not even this refusal's id.
             self._record(None, 'not relaying', refusal)
             if self.lora is not None:
                 self.lora.forget(envelope.id)
-                if self.config.relay_for_others:
-                    self.lora.take_again(envelope.id)  # full for now: a later copy may fit
             return False
         if not self.is_local(envelope.recipient) and via == 'lora' and hops <= 1:
             self._record(envelope, 'expired', f'hop limit reached at {self.name}; not forwarded')
-            return True
+            return False
         if envelope.kind is Kind.TRANSFER and via == CLOUD:
             try:
                 self._copy_transfer(envelope)

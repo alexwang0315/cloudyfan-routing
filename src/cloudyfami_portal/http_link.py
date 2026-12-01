@@ -218,6 +218,9 @@ def _handler(relay, transfers, registry, access_log):
                     allow(Action.RELAY_RECEIPT, sender, recipient)
                     return
                 allow(Action.SUBMIT, sender, recipient)
+                verdict = registry.permission(sender, recipient)
+                if not verdict.allowed:
+                    raise Refused(verdict)
 
             match method, parts:
                 case 'GET', ['health']:

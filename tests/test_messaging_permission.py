@@ -7,7 +7,7 @@ from support import Accounts
 
 from cloudyfami_portal import Envelope, Relay
 from cloudyfami_portal.envelope import Kind
-from cloudyfami_portal.http_link import AccessLog, HttpLink
+from cloudyfami_portal.http_link import AccessLog, HttpLink, NotPermitted
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.transfer import Transfers
 
@@ -107,3 +107,78 @@ def test_only_a_base_may_submit_a_receipt(portal):
     status, reply = call(portal, 'POST', '/v1/messages', '王二', receipt.to_json())
     assert (status, reply['code']) == (403, 'forbidden') and not portal.relay.exists(receipt.message_id)
     assert call(portal, 'POST', '/v1/messages', '甲基地', receipt.to_json())[0] == 200
+
+
+def refused_send(portal, sender, recipient):
+    """Send as `sender`, expecting a refusal; returns the NotPermitted raised."""
+    with pytest.raises(NotPermitted) as refused:
+        portal.client(sender).send(recipient, '試試看')
+    return refused.value
+
+
+def delivered(portal, sender, recipient, text):
+    sent = portal.client(sender).send(recipient, text)
+    received = portal.client(recipient).receive()
+    assert [envelope.id for envelope in received] == [sent.id]
+    portal.client(recipient).ack(received[0])
+    return received[0]
+
+
+def test_clients_of_one_household_message_each_other(portal):
+    assert delivered(portal, '王一', '王二', '同一戶').body == '同一戶'.encode()
+    delivered(portal, '王二', '王一', '回覆')
+    delivered(portal, '王家代理', '王一', '外部代理在自己家裡照常')
+
+
+def test_across_households_both_must_consent_and_either_can_end_it(portal, tmp_path):
+    attempt = Envelope.new('王一', '李一', 'x')
+    status, reply = call(portal, 'POST', '/v1/messages', '王一', attempt.to_json())
+    assert (status, reply['code'], reply['reason']) == (403, 'not_permitted', 'no_consent')
+    assert '還沒同意的是 王一、李一' in reply['error'] and not portal.relay.exists(attempt.message_id)
+    rows = [json.loads(line) for line in portal.log_path.read_text(encoding='utf-8').splitlines()]
+    assert rows[-1] == {**rows[-1], 'status': 403, 'principal': '王一', 'not_permitted': 'no_consent'}
+
+    consent(portal, '王一', '李一')
+    refused = refused_send(portal, '李一', '王一')
+    assert refused.reason == 'no_consent' and '還沒同意的是 李一' in str(refused)
+    source = tmp_path / '檔案.bin'
+    source.write_bytes(b'x' * 100)
+    with pytest.raises(NotPermitted):
+        portal.client('李一').send_file('王一', source)
+    assert portal.client('王一').receive() == []
+
+    consent(portal, '李一', '王一')
+    delivered(portal, '王一', '李一', '雙方都同意了')
+    delivered(portal, '李一', '王一', '回覆')
+    for withdrawing, other in (('李一', '王一'), ('王一', '李一')):
+        consent(portal, withdrawing, other, withdraw=True)
+        for sender, recipient in ((withdrawing, other), (other, withdrawing)):
+            assert refused_send(portal, sender, recipient).reason == 'no_consent'
+        consent(portal, withdrawing, other)
+        delivered(portal, withdrawing, other, '又同意了')
+
+
+def test_an_external_agent_cannot_reach_another_household(portal):
+    for sender, recipient in (('王家代理', '李一'), ('李一', '王家代理')):
+        assert refused_send(portal, sender, recipient).reason == 'external'
+    consent(portal, '李一', '陳一')
+    consent(portal, '陳一', '李一')
+    delivered(portal, '陳一', '李一', '還不是外部代理')
+    portal.registry.set('陳一', external=True)
+    assert refused_send(portal, '陳一', '李一').reason == 'external'
+
+
+def test_a_service_is_reachable_from_any_household_and_answers_any(portal):
+    portal.token('無家', customer=None)
+    for sender in ('王一', '李一', '陳一', '王家代理', '無家'):
+        question = delivered(portal, sender, 'mrc', f'{sender} 問')
+        portal.client('mrc').reply(question, sender, '答')
+        [answer] = portal.client(sender).receive()
+        assert answer.body == '答'.encode()
+
+
+def test_an_unknown_recipient_is_refused(portal):
+    attempt = Envelope.new('王一', 'nobody', 'x')
+    status, reply = call(portal, 'POST', '/v1/messages', '王一', attempt.to_json())
+    assert (status, reply['code'], reply['reason']) == (403, 'not_permitted', 'unknown')
+    assert 'nobody 沒有登記' in reply['error'] and not portal.relay.exists(attempt.message_id)

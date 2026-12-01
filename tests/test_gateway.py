@@ -12,7 +12,7 @@ from support import Accounts, clean_env, free_port, opaque_manifest, start_serve
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
-from cloudyfami_portal.http_link import HttpLink
+from cloudyfami_portal.http_link import HttpLink, NotPermitted
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.lora_link import LoRaLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
@@ -484,3 +484,34 @@ def test_a_consent_the_cloud_refuses_is_logged_once_and_the_others_still_sync(tm
     failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'directory sync failed']
     assert len(failures) == 1 and 'alice' in failures[0] and '403' in failures[0]
     assert ('alice', 'dave') not in net.accounts.registry.own_consents()
+
+
+def test_a_base_offline_decides_with_the_directory_it_last_synced(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[('甲基地', '丙基地')], uplinks=['甲基地', '丙基地'],
+               serve_bases=True, homes={'alice': '甲基地', 'bob': '丙基地', 'carol': '丙基地'},
+               households={'alice': '艾家', 'bob': '鮑家', 'carol': '卡家'})
+    alice, bob = net.at_base['甲基地'].client('alice'), net.at_base['丙基地'].client('bob')
+    at_alice = net.at_base['甲基地'].registry
+    net.run_until(lambda: at_alice.party('bob') and at_alice.keys.get('carol'))
+    alice.add_contact('bob')
+    bob.add_contact('alice')
+    net.run_until(lambda: at_alice.permission('alice', 'bob').allowed
+                  and net.at_base['丙基地'].registry.permission('bob', 'alice').allowed)
+
+    net.cut()
+    net.run_until(lambda: not net.bases['甲基地'].online and not net.bases['丙基地'].online)
+    received = []
+    over_lora = alice.send('bob', '斷網時雙方都同意')
+    net.run_until(lambda: received.extend(bob.receive()) or received)
+    assert received == [over_lora] and net.lora_frames(over_lora)
+    reply = bob.send('alice', '收到')
+    net.run_until(lambda: received.extend(alice.receive()) or len(received) == 2)
+    assert received[1] == reply
+
+    with pytest.raises(NotPermitted) as refused:
+        alice.send('carol', '沒有同意')
+    assert refused.value.reason == 'no_consent'
+    with pytest.raises(NotPermitted) as unknown:
+        alice.resend(Envelope.new('alice', 'erin', '名冊上沒有'))
+    assert unknown.value.reason == 'unknown' and '同步' in str(unknown.value)
+    assert {'carol', 'erin'}.isdisjoint(net.bases['甲基地'].relay.due_recipients())

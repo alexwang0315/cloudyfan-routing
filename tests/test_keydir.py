@@ -8,7 +8,7 @@ from support import Accounts
 from cloudyfami_portal import Relay
 from cloudyfami_portal.http_link import HttpLink
 from cloudyfami_portal.identity import Role
-from cloudyfami_portal.sealing import fingerprint
+from cloudyfami_portal.sealing import display_fingerprint
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def publish(portal, as_name, owner, key):
 def test_a_client_publishes_its_own_key_and_anyone_signed_in_can_read_it(portal):
     key = bytes(range(32))
     status, record = publish(portal, '甲', '甲', key)
-    assert status == 200 and record['fingerprint'] == fingerprint(key).hex()
+    assert status == 200 and record['fingerprint'] == display_fingerprint(key)
     status, record = call(portal, 'GET', f'/v1/keys/{parse.quote("甲")}', portal.token('乙'))
     assert status == 200 and base64.b64decode(record['public_key']) == key and record['name'] == '甲'
     status, record = call(portal, 'GET', f'/v1/keys/{parse.quote("丁")}', portal.token('乙'))

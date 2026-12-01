@@ -50,6 +50,13 @@ def fingerprint(public_key):
     return hashlib.sha256(public_key).digest()[:FINGERPRINT_BYTES]
 
 
+def display_fingerprint(public_key):
+    """What people compare by eye or read aloud: the first 16 bytes of the key's sha256 as hex, in
+    groups of four. Longer than `fingerprint`, which only feeds the key derivation."""
+    text = hashlib.sha256(public_key).hexdigest()[:32]
+    return ' '.join(text[at:at + 4] for at in range(0, len(text), 4))
+
+
 def public_bytes(private_key):
     return private_key.public_key().public_bytes_raw()
 

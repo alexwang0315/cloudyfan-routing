@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import check_name
-from .sealing import KEY_BYTES, fingerprint
+from .sealing import KEY_BYTES, display_fingerprint
 
 TOKEN_PREFIX = 'cfp_'
 
@@ -169,7 +169,7 @@ class PublishedKey:
 
     def to_json(self):
         return {'name': self.name, 'public_key': base64.b64encode(self.public_key).decode('ascii'),
-                'fingerprint': fingerprint(self.public_key).hex(), 'updated_at': self.updated_at}
+                'fingerprint': display_fingerprint(self.public_key), 'updated_at': self.updated_at}
 
 
 class KeyDirectory:

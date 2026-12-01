@@ -2,10 +2,14 @@
 
     <name>.key          the current private key, 32 raw bytes, readable only by this user
     <name>.old/         private keys retired by `rotate`, kept so messages sealed to them still open
-    <name>.peers.json   peer name -> fingerprint (hex), recorded the first time each peer key is used
+    <name>.peers.json   peer name -> that peer's whole public key (hex), recorded the first time it is used
 
 Pinning is trust on first use: the first key the directory returns for a peer is believed. If it
-later returns a different one, nothing more is sent to or accepted from that peer until `trust`.
+later returns a different one, nothing more is sent to or accepted from that peer until `trust`,
+which takes the fingerprint the peer gave in person or by phone and accepts only a key that has it.
+
+Files written before whole keys were kept hold the 8-byte `sealing.fingerprint` instead; a matching
+key replaces it on its next use.
 """
 import json
 import os
@@ -15,7 +19,7 @@ from urllib import parse
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .sealing import Pair, fingerprint, public_bytes
+from .sealing import KEY_BYTES, Pair, display_fingerprint, fingerprint, public_bytes
 
 # Messages live at most a week on a relay; a retired key is kept twice that before it is deleted.
 OLD_KEY_SECONDS = 14 * 24 * 3600
@@ -35,16 +39,24 @@ class UnknownPeer(KeyStoreError):
 
 class KeyChanged(KeyStoreError):
     def __init__(self, peer, old_fp, new_fp):
-        super().__init__(f'the key of {peer} changed: pinned {show(old_fp)}, the directory now gives '
-                         f'{show(new_fp)}. Compare fingerprints with {peer} another way, then run: '
-                         f'cloudyfami-portal keys trust {peer}')
+        super().__init__(f'the key of {peer} changed: pinned {old_fp}, the directory now gives {new_fp}. '
+                         f'Ask {peer} for their fingerprint another way, then run: '
+                         f'cloudyfami-portal keys trust {peer} \'FINGERPRINT\'')
         self.peer, self.old_fp, self.new_fp = peer, old_fp, new_fp
 
 
-def show(fp):
-    """A fingerprint as four groups of four hex digits, for reading aloud or comparing by eye."""
-    text = fp.hex() if isinstance(fp, bytes) else fp
-    return ' '.join(text[at:at + 4] for at in range(0, len(text), 4))
+class FingerprintMismatch(KeyStoreError):
+    """The key the directory gives a peer does not have the fingerprint the peer gave."""
+
+
+def _pinned_fingerprint(pinned):
+    if len(pinned) == 2 * KEY_BYTES:
+        return display_fingerprint(bytes.fromhex(pinned))
+    return ' '.join(pinned[at:at + 4] for at in range(0, len(pinned), 4))
+
+
+def _compact(fingerprint_text):
+    return ''.join(fingerprint_text.split()).lower()
 
 
 def _write_private(path, private_key):
@@ -97,7 +109,7 @@ class KeyStore:
 
     @property
     def fingerprint(self):
-        return fingerprint(self.public_key)
+        return display_fingerprint(self.public_key)
 
     def sending(self, peer_public):
         return Pair(self._current(), peer_public, True)
@@ -109,20 +121,30 @@ class KeyStore:
 
     def pin(self, peer, public_key):
         """Record `peer`'s key the first time; raise KeyChanged if it differs from the one recorded."""
-        new = fingerprint(public_key).hex()
-        peers = self.peers()
-        if peer not in peers:
-            self._save_peers({**peers, peer: new})
-        elif peers[peer] != new:
-            raise KeyChanged(peer, peers[peer], new)
+        pins = self._pins()
+        pinned = pins.get(peer)
+        if pinned == public_key.hex():
+            return
+        if pinned is not None and pinned != fingerprint(public_key).hex():
+            raise KeyChanged(peer, _pinned_fingerprint(pinned), display_fingerprint(public_key))
+        self._save_pins({**pins, peer: public_key.hex()})
 
-    def trust(self, peer, public_key):
-        """Accept `peer`'s key, replacing whatever was pinned. Returns the fingerprint it replaced."""
-        peers = self.peers()
-        self._save_peers({**peers, peer: fingerprint(public_key).hex()})
-        return peers.get(peer)
+    def trust(self, peer, public_key, expected):
+        """Accept `peer`'s key if its fingerprint is `expected`, the one `peer` gave, replacing whatever
+        was pinned. Returns the fingerprint it replaced, or None."""
+        actual = display_fingerprint(public_key)
+        if _compact(expected) != _compact(actual):
+            raise FingerprintMismatch(f'the directory gives {peer} a key with fingerprint {actual}, not '
+                                      f'{expected.strip()}; nothing was changed')
+        pins = self._pins()
+        self._save_pins({**pins, peer: public_key.hex()})
+        return _pinned_fingerprint(pins[peer]) if peer in pins else None
 
     def peers(self):
+        """The fingerprint of each pinned peer key."""
+        return {peer: _pinned_fingerprint(pinned) for peer, pinned in self._pins().items()}
+
+    def _pins(self):
         try:
             return json.loads(self._peers.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -139,7 +161,7 @@ class KeyStore:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         _write_private(self._key, X25519PrivateKey.generate())
 
-    def _save_peers(self, peers):
+    def _save_pins(self, peers):
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         staging = self._peers.with_name(self._peers.name + '.tmp')
         staging.write_text(json.dumps(peers, ensure_ascii=False, indent=1, sort_keys=True), encoding='utf-8')

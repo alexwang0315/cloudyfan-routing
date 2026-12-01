@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import os
 import stat
 
@@ -6,12 +7,13 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from cloudyfami_portal.envelope import Envelope, Kind
-from cloudyfami_portal.keys import KeyChanged, KeyStore, NoKey
+from cloudyfami_portal.keys import FingerprintMismatch, KeyChanged, KeyStore, NoKey
 from cloudyfami_portal.sealing import (
     CHUNK,
     OVERHEAD,
     Pair,
     SealError,
+    display_fingerprint,
     open_chunk,
     open_sealed,
     public_bytes,
@@ -114,15 +116,38 @@ def test_a_message_sealed_to_the_key_before_rotation_still_opens(tmp_path):
         assert open_sealed(bob.receiving(public_bytes(ALICE)), sealed)[0].body == VECTOR.body
 
 
-def test_a_peer_key_is_pinned_on_first_use_and_a_new_one_needs_trust(tmp_path):
+def test_the_fingerprint_people_compare_is_16_bytes_of_the_keys_sha256_in_groups_of_four():
+    assert display_fingerprint(public_bytes(ALICE)) == 'aaa8 fff7 03b5 0b22 97f4 f6e1 3508 f724'
+
+
+def test_a_peer_key_is_pinned_whole_on_first_use_and_a_new_one_needs_trust(tmp_path):
     bob = KeyStore(tmp_path, '乙')
     first, second = public_bytes(ALICE), public_bytes(X25519PrivateKey.generate())
     bob.pin('甲', first)
     bob.pin('甲', first)
+    assert json.loads((tmp_path / 'keys' / '%E4%B9%99.peers.json').read_text()) == {'甲': first.hex()}
     with pytest.raises(KeyChanged) as changed:
         bob.pin('甲', second)
-    assert (changed.value.peer, changed.value.old_fp) == ('甲', bob.peers()['甲'])
-    assert 'keys trust 甲' in str(changed.value)
-    assert bob.trust('甲', second) == changed.value.old_fp
+    assert (changed.value.peer, changed.value.old_fp, changed.value.new_fp) == \
+        ('甲', display_fingerprint(first), display_fingerprint(second))
+    assert 'keys trust 甲' in str(changed.value) and display_fingerprint(second) in str(changed.value)
+    with pytest.raises(FingerprintMismatch):
+        bob.trust('甲', second, display_fingerprint(first))
+    with pytest.raises(KeyChanged):
+        bob.pin('甲', second)
+    assert bob.trust('甲', second, display_fingerprint(second).replace(' ', '').upper()) == display_fingerprint(first)
     bob.pin('甲', second)
-    assert KeyStore(tmp_path, '乙').peers() == {'甲': changed.value.new_fp}
+    assert KeyStore(tmp_path, '乙').peers() == {'甲': display_fingerprint(second)}
+
+
+def test_a_short_pin_from_before_whole_keys_were_kept_is_upgraded_only_by_its_own_key(tmp_path):
+    bob = KeyStore(tmp_path, '乙')
+    first, other = public_bytes(ALICE), public_bytes(X25519PrivateKey.generate())
+    (tmp_path / 'keys').mkdir()
+    peers = tmp_path / 'keys' / '%E4%B9%99.peers.json'
+    peers.write_text(json.dumps({'甲': 'aaa8fff703b50b22', '丙': 'aaa8fff703b50b22'}))
+    bob.pin('甲', first)
+    with pytest.raises(KeyChanged) as changed:
+        bob.pin('丙', other)
+    assert changed.value.old_fp == 'aaa8 fff7 03b5 0b22'
+    assert json.loads(peers.read_text()) == {'甲': first.hex(), '丙': 'aaa8fff703b50b22'}

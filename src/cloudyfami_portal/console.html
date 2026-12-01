@@ -83,8 +83,9 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
     <div class="row">
       <span id="myKey" class="chip">金鑰：填了名稱後顯示</span>
       <input type="text" id="trustPeer" placeholder="對方名稱" style="max-width:180px" autocomplete="off">
+      <input type="text" id="trustFp" placeholder="對方唸給你的指紋" style="max-width:340px" autocomplete="off">
       <button id="trust" class="ghost">信任對方的新金鑰</button>
-      <span class="muted">對方換了金鑰時，先用電話或當面核對指紋，再按這個</span>
+      <span class="muted">對方換了金鑰時，請對方用電話或當面唸出指紋，填進來再按；指紋不符就不會接受</span>
     </div>
     <div id="sealingProblem" class="status-line bad" hidden></div>
   </section>
@@ -263,6 +264,9 @@ const TAG = 16;
 const INFO = encoder.encode('cloudyfami-portal/v1/');
 async function fingerprint(publicRaw) { return (await digest(publicRaw)).slice(0, 8); }
 const showFp = (fp) => fp.match(/.{4}/g).join(' ');
+// What people compare, same as sealing.display_fingerprint: 16 bytes of the key's sha256 in groups of four.
+async function displayFp(publicRaw) { return showFp((await sha256(publicRaw)).slice(0, 32)); }
+const compactFp = (text) => text.replace(/\s+/g, '').toLowerCase();
 function u64(n) { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n)); return out; }
 function headerAad(id, sender, recipient, createdAt, kind) {
   const fixed = new Uint8Array(22);
@@ -358,11 +362,13 @@ async function publishedIdentity(name) {
 async function showMyKey() {
   const name = $('#me').value.trim();
   if (!name || sealingProblem) return;
-  try { $('#myKey').textContent = `我的金鑰指紋：${showFp(hex(await fingerprint((await myIdentity(name)).publicRaw)))}`; }
+  try { $('#myKey').textContent = `我的金鑰指紋：${await displayFp((await myIdentity(name)).publicRaw)}`; }
   catch (error) { $('#myKey').textContent = `金鑰無法使用：${error.message}`; }
 }
 
-// Peer keys are pinned the first time they are used (trust on first use), per name on this device.
+// Peer keys are pinned whole the first time they are used (trust on first use), per name on this device,
+// as hex like keys.py. Pins saved before that hold the 8-byte fingerprint; their own key upgrades them.
+const pinnedFp = (pinned) => pinned.length === 64 ? displayFp(unhex(pinned)) : showFp(pinned);
 function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins:${me}`) || '{}'); } catch (_) { return {}; } }
 function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins:${me}`, JSON.stringify(value)); } catch (_) {} }
 const peerKeys = new Map();
@@ -378,14 +384,16 @@ async function peerKey(me, peer) {
   const cached = `${me}\n${peer}`;
   if (peerKeys.has(cached)) return peerKeys.get(cached);
   const raw = await directoryKey(peer);
-  const fp = hex(await fingerprint(raw));
   const pinned = pins(me);
-  if (!pinned[peer]) savePins(me, { ...pinned, [peer]: fp });
-  else if (pinned[peer] !== fp) {
-    const changed = new Error(`${peer} 的金鑰變了：記下的是 ${showFp(pinned[peer])}，現在是 ${showFp(fp)}。`
-      + `先另外跟對方核對指紋，確認是對方換的，再按「信任對方的新金鑰」`);
-    changed.keyChanged = true;
-    throw changed;
+  const known = pinned[peer];
+  if (known !== hex(raw)) {
+    if (known && known !== hex(await fingerprint(raw))) {
+      const changed = new Error(`${peer} 的金鑰變了：記下的是 ${await pinnedFp(known)}，現在是 ${await displayFp(raw)}。`
+        + `請對方用電話或當面唸出指紋，填進「信任對方的新金鑰」旁邊的欄位再按`);
+      changed.keyChanged = true;
+      throw changed;
+    }
+    savePins(me, { ...pinned, [peer]: hex(raw) });
   }
   peerKeys.set(cached, raw);
   return raw;
@@ -394,10 +402,17 @@ async function trustPeer() {
   const me = myName();
   const peer = $('#trustPeer').value.trim();
   if (!peer) throw new Error('請填要信任的對方名稱');
-  const fp = hex(await fingerprint(await directoryKey(peer)));
-  savePins(me, { ...pins(me), [peer]: fp });
+  const expected = $('#trustFp').value;
+  if (!compactFp(expected)) throw new Error('請填對方唸給你的指紋');
+  const raw = await directoryKey(peer);
+  const fp = await displayFp(raw);
+  if (compactFp(expected) !== compactFp(fp)) {
+    throw new Error(`平台給的 ${peer} 金鑰指紋是 ${fp}，和你填的不符，沒有接受。請再跟對方核對一次`);
+  }
+  savePins(me, { ...pins(me), [peer]: hex(raw) });
   peerKeys.delete(`${me}\n${peer}`);
-  say(`已信任 ${peer} 的金鑰 ${showFp(fp)}`);
+  $('#trustFp').value = '';
+  say(`已信任 ${peer} 的金鑰 ${fp}`);
 }
 async function pairWith(me, peer, sending) {
   const mine = await publishedIdentity(me);

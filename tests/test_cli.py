@@ -256,6 +256,10 @@ def test_keys_from_the_command_line_show_pin_rotate_and_trust(portal, tmp_path):
     assert rotated['fingerprint'] != made['fingerprint']
     refused = cli(portal, '乙', 'send', '甲', '金鑰換了嗎', '--wait-ack', '0', *here)
     assert refused.returncode == 2 and 'keys trust 甲' in refused.stderr
-    trusted = cli(portal, '乙', 'keys trust', '甲', *here)
+    assert cli(portal, '乙', 'keys trust', '甲', *here).returncode == 2
+    wrong = cli(portal, '乙', 'keys trust', '甲', made['fingerprint'], *here)
+    assert wrong.returncode == 2 and rotated['fingerprint'] in wrong.stderr
+    assert cli(portal, '乙', 'send', '甲', '還沒核對', '--wait-ack', '0', *here).returncode == 2
+    trusted = cli(portal, '乙', 'keys trust', '甲', rotated['fingerprint'], *here)
     assert trusted.returncode == 0 and '取代' in trusted.stdout, trusted.stderr
     assert cli(portal, '乙', 'send', '甲', '核對過了', '--wait-ack', '0', *here).returncode == 0

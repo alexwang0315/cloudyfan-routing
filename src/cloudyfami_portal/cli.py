@@ -16,7 +16,7 @@ from . import inbox
 from .envelope import EnvelopeError, Kind
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
-from .keys import KeyStore, KeyStoreError, show
+from .keys import KeyStore, KeyStoreError
 from .relay import DeliveryPolicy, Relay, State
 from .sealing import SealError
 from .transfer import DEFAULT_SPOOL_LIMIT, TransferError, Transfers
@@ -248,19 +248,17 @@ def cmd_keys(args):
             _print(args, {'peers': peers}, '')
         else:
             for peer, fp in sorted(peers.items()):
-                print(f'{peer} {show(fp)}')
+                print(f'{peer} {fp}')
         return 0
     if args.action == 'show':
-        _print(args, {'name': name, 'fingerprint': keys.fingerprint.hex()},
-               f'{name} 的金鑰指紋：{show(keys.fingerprint)}')
+        _print(args, {'name': name, 'fingerprint': keys.fingerprint}, f'{name} 的金鑰指紋：{keys.fingerprint}')
         return 0
     client = PortalClient(url, name, token=token, keys=keys)
     if args.action == 'trust':
-        new = client.directory_key(args.peer)
-        old = keys.trust(args.peer, new)
-        replaced = f'，取代原本記下的 {show(old)}' if old else ''
+        old = keys.trust(args.peer, client.directory_key(args.peer), args.fingerprint)
+        replaced = f'，取代原本記下的 {old}' if old else ''
         _print(args, {'peer': args.peer, 'fingerprint': keys.peers()[args.peer], 'replaced': old},
-               f'已接受 {args.peer} 的金鑰 {show(keys.peers()[args.peer])}{replaced}')
+               f'已接受 {args.peer} 的金鑰 {keys.peers()[args.peer]}{replaced}')
         return 0
     if args.action == 'init':
         made = keys.create()
@@ -270,8 +268,7 @@ def cmd_keys(args):
         keys.rotate()
         client.publish_key()
         done = '換了新金鑰並登記；舊金鑰留著，換之前寄來的訊息照樣打得開'
-    _print(args, {'name': name, 'fingerprint': keys.fingerprint.hex()},
-           f'{name} {done}。指紋：{show(keys.fingerprint)}')
+    _print(args, {'name': name, 'fingerprint': keys.fingerprint}, f'{name} {done}。指紋：{keys.fingerprint}')
     return 0
 
 
@@ -543,9 +540,10 @@ def build_parser():
                          ('rotate', 'make a new key and publish it; the old one still opens earlier messages'),
                          ('peers', 'list the peers whose keys this client has pinned')):
         _client_options(key_actions.add_parser(action, help=text))
-    trust = key_actions.add_parser('trust', help="accept a peer's new key after checking its fingerprint")
+    trust = key_actions.add_parser('trust', help="accept a peer's new key if it has the fingerprint the peer gave")
     _client_options(trust)
     trust.add_argument('peer')
+    trust.add_argument('fingerprint', help='the fingerprint the peer read out from `keys show`; spaces are optional')
 
     admin = commands.add_parser('admin', help='register who may use the portal; acts directly on its database')
     actions = admin.add_subparsers(dest='action', required=True)

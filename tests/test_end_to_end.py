@@ -106,7 +106,7 @@ def test_a_changed_key_is_refused_until_trusted(portal):
     assert bob.receive(wait=2) == [] and [item['id'] for item in bob.refused] == [before.id]
     assert 'changed' in bob.refused[0]['reason']
 
-    bob.keys.trust('甲', bob.directory_key('甲'))
+    bob.keys.trust('甲', bob.directory_key('甲'), new_phone.fingerprint)
     bob = portal.client('乙')
     bob.send('甲', '確認過指紋了')
     after = alice.send('乙', '這次是信任過的金鑰')

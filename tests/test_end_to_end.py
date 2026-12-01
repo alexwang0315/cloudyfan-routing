@@ -10,7 +10,7 @@ from support import Accounts
 from test_offline_redelivery import Clock
 
 from cloudyfami_portal import Envelope, Relay
-from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, PortalClient
+from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, PortalClient, PortalError
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.keys import KeyChanged, KeyStore
 from cloudyfami_portal.relay import DEFAULT_POLICY
@@ -225,9 +225,10 @@ def test_a_file_a_base_reposts_under_another_clients_name_is_refused(portal, tmp
     base = PortalClient(portal.url, '基地', token=portal.token('基地', Role.BASE))
     manifest, _ = portal.client('丙').prepare_file('乙', a_file(tmp_path), chunk_size=CHUNK_MIN)
     forged = dataclasses.replace(manifest.envelope(), sender='甲')
-    base.resend(forged)
+    with pytest.raises(PortalError, match='400'):
+        base.resend(forged)
     bob = portal.client('乙')
-    assert bob.receive(wait=2) == [] and [item['id'] for item in bob.refused] == [manifest.id]
+    assert bob.receive(wait=1) == []
     for read in (bob.file_info, lambda envelope: bob.fetch(envelope, tmp_path / 'received.bin')):
         with pytest.raises(TransferError, match='header'):
             read(forged)

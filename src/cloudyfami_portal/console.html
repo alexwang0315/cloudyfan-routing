@@ -57,6 +57,9 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
   padding: 8px; border-radius: 7px; margin: 8px 0 0; max-height: 300px; overflow: auto; }
 .status-line { min-height: 1.4em; font-size: 13px; margin-top: 6px; }
 .status-line.bad { color: var(--bad); }
+.ask-grid { display: grid; gap: 4px 16px; grid-template-columns: 1fr; }
+@media (min-width: 700px) { .ask-grid { grid-template-columns: 2fr 1fr; } }
+.answer .q { color: var(--muted); font-size: 13px; white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -76,6 +79,35 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
         <input type="checkbox" id="autoAck" checked> 收到後自動回條</label>
       <span id="listenState" class="chip">未收件</span>
     </div>
+  </section>
+
+  <section class="wide">
+    <h2>問 MRC／Scout <span class="hint">把問題交給算力端，回答會出現在下面；預設只用不花錢的模型</span></h2>
+    <div class="ask-grid">
+      <div>
+        <label for="askTo">問誰</label>
+        <select id="askTo">
+          <option value="mrc">MRC（由它挑模型）</option>
+          <option value="scout-compute">Scout 本機模型（直接問）</option>
+        </select>
+        <label for="askPrompt">問題</label>
+        <textarea id="askPrompt" placeholder="例如：今天適合出門散步嗎？"></textarea>
+      </div>
+      <div>
+        <label for="askPrefer">模型偏好</label>
+        <select id="askPrefer">
+          <option value="auto">由 MRC 決定</option>
+          <option value="local">只用家裡的模型</option>
+          <option value="cloud">偏好雲端模型</option>
+        </select>
+        <label for="askCost">這一題最多花多少美元（0 = 只用免費模型）</label>
+        <input type="text" id="askCost" value="0" inputmode="decimal" autocomplete="off">
+        <label style="display:flex;gap:6px;align-items:center;color:var(--ink);margin-top:10px">
+          <input type="checkbox" id="askCare"> 這是照護資料（只能在家裡算）</label>
+      </div>
+    </div>
+    <div class="row"><button id="askSend">提問</button><span id="askStatus" class="muted"></span></div>
+    <div id="answers" class="list" style="margin-top:10px"></div>
   </section>
 
   <section>
@@ -361,6 +393,77 @@ async function sendFile() {
   showSent(id, recipient, `檔案 ${file.name}`);
 }
 
+// ---- asking for compute (docs/compute.md) ----
+const pendingAnswers = new Map();  // reply id -> resolve; the inbox loop may pick the reply up first
+const ASK_TIMEOUT = 180;
+function settleAnswer(message) {
+  const resolve = pendingAnswers.get(message.id);
+  if (!resolve) return false;
+  pendingAnswers.delete(message.id);
+  resolve(message);
+  return true;
+}
+async function waitForAnswer(name, replyId) {
+  const arrived = new Promise((resolve) => pendingAnswers.set(replyId, resolve));
+  const deadline = Date.now() + ASK_TIMEOUT * 1000;
+  let message = null;
+  const poll = (async () => {
+    while (pendingAnswers.has(replyId) && Date.now() < deadline) {
+      try {
+        const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&only=${replyId}`);
+        if (data.messages.length) { settleAnswer(data.messages[0]); return; }
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) { pendingAnswers.delete(replyId); throw error; }
+        await sleep(3000);
+      }
+    }
+  })();
+  message = await Promise.race([arrived, poll.then(() => arrived), sleep(ASK_TIMEOUT * 1000).then(() => null)]);
+  pendingAnswers.delete(replyId);
+  return message;
+}
+async function askCompute() {
+  const me = myName();
+  const worker = $('#askTo').value;
+  const prompt = $('#askPrompt').value.trim();
+  if (!prompt) throw new Error('請先寫問題');
+  const maxCost = Number($('#askCost').value.trim() || '0');
+  if (!Number.isFinite(maxCost) || maxCost < 0) throw new Error('費用上限要是 0 或正數');
+  const request = { type: 'cloudyfami.compute.request', v: 1, prompt, system: '',
+    data_class: $('#askCare').checked ? 'care' : 'general', prefer: $('#askPrefer').value,
+    max_cost_usd: maxCost, max_output_tokens: 1024 };
+  const body = encoder.encode(JSON.stringify(request));
+  const id = randomId();
+  await api('POST', '/v1/messages', { id, sender: me, recipient: worker, created_at: Math.floor(Date.now() / 1000),
+    kind: 'text', body: toBase64(body), size: body.length, sha256: await sha256(body) });
+  const status = el('span', {}, chip('等待回答…', 'warn'));
+  const card = el('div', { class: 'msg answer' },
+    el('div', { class: 'meta' }, `問 ${worker}`, el('span', { class: 'mono' }, id.slice(0, 8)), status),
+    el('div', { class: 'q' }, prompt));
+  $('#answers').prepend(card);
+  $('#askPrompt').value = '';
+  const started = Date.now();
+  let message;
+  try { message = await waitForAnswer(me, await replyId(id, worker, me)); } catch (error) {
+    status.replaceChildren(chip(`等不到回答：${error.message}`, 'bad'));
+    return;
+  }
+  const seconds = ((Date.now() - started) / 1000).toFixed(1);
+  if (!message) { status.replaceChildren(chip(`${ASK_TIMEOUT} 秒內沒有回答`, 'bad')); return; }
+  await ack(me, message);
+  let reply;
+  try { reply = JSON.parse(new TextDecoder().decode(fromBase64(message.body))); } catch (_) { reply = {}; }
+  if (reply.status === 'ok') {
+    status.replaceChildren(chip('已回答', 'ok'));
+    card.append(el('div', { class: 'text' }, reply.text || ''),
+      el('div', { class: 'meta' }, chip(reply.model || '未註明模型'), el('span', {}, `花費 US$${Number(reply.cost_usd || 0).toFixed(4)}`),
+      el('span', {}, `${seconds} 秒`)));
+  } else {
+    status.replaceChildren(chip(reply.status === 'refused' ? '不能回答' : '出錯', 'bad'));
+    card.append(el('div', { class: 'text' }, reply.reason || '算力端沒有說明原因'));
+  }
+}
+
 // ---- receiving ----
 let listening = false;
 let generation = 0;
@@ -440,6 +543,7 @@ function render(name, message) {
 }
 async function handle(name, message) {
   if (message.kind === 'receipt') { await ack(name, message); return; }
+  if (settleAnswer(message)) return;  // an answer to a question asked above; that section shows it
   if (ackedSet(name).has(message.id)) { await ack(name, message); return; }  // receipt was lost; no repeat
   if (shown.has(message.id)) return;  // handed out again before we acknowledged it
   const { card, ready } = render(name, message);
@@ -547,6 +651,11 @@ guarded($('#sendFile'), sendFile);
 guarded($('#refreshClients'), refreshClients);
 guarded($('#refreshLog'), refreshLog);
 guarded($('#lookup'), lookup);
+$('#askSend').addEventListener('click', () => {
+  // Several questions may be waiting at once, so the button does not stay disabled.
+  $('#askStatus').textContent = '';
+  askCompute().catch((error) => { $('#askStatus').textContent = error.message; });
+});
 $('#listen').addEventListener('click', toggleListening);
 try { $('#me').value = localStorage.getItem('cloudyfami-me') || ''; } catch (_) {}
 $('#me').addEventListener('change', () => {

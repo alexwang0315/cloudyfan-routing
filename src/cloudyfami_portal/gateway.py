@@ -40,8 +40,9 @@ sends back a refusal, a receipt marked REFUSED, so the bases holding the message
 
 Receipts and refusals are signed (#109): the recipient's home base signs each with its own key, and
 every base takes the public keys of the others from its configuration (`base_keys`). A base drops a
-receipt that the recipient's home base did not sign, by whatever path it came, so nothing can mark a
-message delivered or refused but that base. Over LoRa, a research base and a normal one keep to
+receipt that the recipient's home base did not sign, by whatever path it came, so nothing on the air
+can mark a message delivered or refused. For a recipient its [homes] does not list, any base it has a
+key for may sign. Over LoRa, a research base and a normal one keep to
 networks of their own (see `lora_link`).
 
 Everything here is tried in the LoRa simulation only; no radio is used.
@@ -441,6 +442,10 @@ class Base:
             if record['state'] == State.ACKED.value and self.is_local(envelope.recipient):
                 self._send_receipt(record)
             return True
+        if via == 'lora' and self.is_local(envelope.sender):
+            # This base's own clients send through it, never over the air: such a copy is not theirs.
+            self._record(None, 'discarded', 'a message over LoRa in the name of a client of this base')
+            return False
         if self.registry is not None and self.is_local(envelope.recipient):
             # Decided again here, with this base's own record, before one of its clients gets it: a cloud
             # set up differently (one of this base's clients research there but not here) must not decide.
@@ -545,6 +550,9 @@ class Base:
         if verified.refused:
             if record and self.relay.fail(original, via):
                 self._record(receipt, 'refused by recipient', f'for {original.hex()[:8]} via {via}')
+                if self.lora is not None:
+                    # What this base held may have been someone else's copy under the real message's id.
+                    self.lora.take_again(original.hex())
         elif record and record['state'] == State.DELIVERED.value:
             try:
                 self.relay.ack(record['recipient'], original, via)

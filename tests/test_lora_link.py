@@ -88,7 +88,7 @@ def test_only_missing_segments_are_sent_again():
         def carry(self, packets):
             kept = []
             for packet in packets:
-                if packet[0] == 1 and packet[7] == 2 and not dropped:
+                if packet[0] & 0x0F == 1 and packet[7] == 2 and not dropped:
                     dropped.append(packet)
                     continue
                 kept.append(packet)

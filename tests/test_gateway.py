@@ -795,6 +795,26 @@ def test_a_copy_overheard_and_resent_as_a_file_cannot_get_the_real_hca_signal_re
     assert not any(entry['event'] == 'refused by recipient' for entry in net.history)
 
 
+def test_a_copy_slipped_to_a_base_on_the_way_does_not_block_the_real_signal(tmp_path, nets):
+    """#109 second review: the copy reaches 乙基地, which carries any kind for others. carol's base refuses
+    it, 乙基地 fails its copy on that refusal and takes the real signal when it comes."""
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               homes={'hca': '甲基地', 'carol': '丙基地'}, serve_bases=True)
+    net.at_base['甲基地'].registry.set('hca', hca=True)
+    net.bases['丙基地'].registry.replace_cloud_copy([Party('hca', HOUSEHOLD, hca=True)], set())
+    signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
+    attacker = LoRaLink('mallory')
+    net.channel.links.append(attacker)
+    net.channel.neighbors['mallory'] = {'乙基地'}
+    attacker.send(Envelope(signal.message_id, 'hca', 'carol', signal.created_at, Kind.FILE, b'x'), 0, hops=3)
+    net.run_until(lambda: any(entry == ('乙基地', 'refused by recipient')
+                              for entry in ((item['base'], item['event']) for item in net.history)), limit=120)
+    net.bases['甲基地'].relay.submit(signal, 'http')
+    net.run_until(lambda: net.bases['丙基地'].relay.exists(signal.message_id), limit=120)
+    net.take('丙基地', 'carol')
+    net.run_until(lambda: net.state('甲基地', signal) == 'acked', limit=120)
+
+
 def test_a_base_whose_homes_leave_out_the_recipient_still_believes_and_carries_its_receipts(tmp_path):
     """#109 review: a base passing messages on need not list every household under [homes]."""
     relay = Relay(tmp_path / '乙基地.sqlite3')

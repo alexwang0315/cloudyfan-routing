@@ -90,14 +90,21 @@ def public_bytes(key):
 def signing_key(path):
     """The base's signing key kept at `path` (32 raw bytes, readable only by this user), made on first use."""
     path = Path(path).expanduser()
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(new_key().private_bytes(
-                serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()))
-    if path.stat().st_mode & 0o077:
-        raise ValueError(f'{path} is readable by others; it holds the base\'s private key (chmod 600 it)')
-    return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
+    if not path.exists():
+        # Written whole under a name of its own, then linked in place: never half a key, never two.
+        staging = path.with_name(f'{path.name}.{os.getpid()}.new')
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(new_key().private_bytes(
+                    serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()))
+            os.link(staging, path)
+        except FileExistsError:
+            pass
+        finally:
+            staging.unlink()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as handle:
+        if os.fstat(handle.fileno()).st_mode & 0o077:
+            raise ValueError(f'{path} is readable by others; it holds the base\'s private key (chmod 600 it)')
+        return Ed25519PrivateKey.from_private_bytes(handle.read())

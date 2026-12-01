@@ -1,12 +1,14 @@
-"""Who is calling the portal, and what each caller may do (ADR 0039, decision 2, rule 1).
+"""Who is calling the portal, what each caller may do (ADR 0039, decision 2, rule 1), and each
+client's public key (#97).
 
 Every caller is a principal: a client, a base, or an operator. Principals that connect directly hold
 a token; the portal keeps only its sha256. A client homed at a base has no token of its own at the
 cloud: its base acts for it.
 
-The registry lives in the relay's database file, in a table of its own. The relay knows nothing
-about it.
+The registry and the key directory live in the relay's database file, each in a table of its own.
+The relay knows nothing about them.
 """
+import base64
 import hashlib
 import secrets
 import sqlite3
@@ -16,6 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import check_name
+from .sealing import KEY_BYTES, fingerprint
 
 TOKEN_PREFIX = 'cfp_'
 
@@ -28,6 +31,13 @@ CREATE TABLE IF NOT EXISTS principals (
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     rotated_at REAL
+)
+'''
+_KEYS_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS public_keys (
+    name TEXT PRIMARY KEY,
+    public_key BLOB NOT NULL,
+    updated_at REAL NOT NULL
 )
 '''
 
@@ -69,6 +79,7 @@ class Registry:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._db.execute(_SCHEMA)
+        self.keys = KeyDirectory(self._db, self._lock, clock)
 
     def close(self):
         with self._lock:
@@ -150,12 +161,60 @@ class Registry:
             self._db.execute('UPDATE principals SET disabled = ? WHERE name = ?', (int(disabled), name))
 
 
+@dataclass(frozen=True)
+class PublishedKey:
+    name: str
+    public_key: bytes
+    updated_at: float
+
+    def to_json(self):
+        return {'name': self.name, 'public_key': base64.b64encode(self.public_key).decode('ascii'),
+                'fingerprint': fingerprint(self.public_key).hex(), 'updated_at': self.updated_at}
+
+
+class KeyDirectory:
+    """The public key each client published, so others can seal messages to it."""
+
+    def __init__(self, db, lock, clock):
+        self._db, self._lock, self._clock = db, lock, clock
+        with lock:
+            db.execute(_KEYS_SCHEMA)
+
+    def put(self, name, public_key):
+        check_name('name', name)
+        if not isinstance(public_key, bytes) or len(public_key) != KEY_BYTES:
+            raise RegistryError(f'a public key is {KEY_BYTES} raw bytes')
+        with self._lock:
+            self._db.execute(
+                'INSERT INTO public_keys (name, public_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (name)'
+                ' DO UPDATE SET public_key = excluded.public_key, updated_at = excluded.updated_at'
+                ' WHERE public_key != excluded.public_key', (name, public_key, self._clock()))
+        return self.get(name)
+
+    def get(self, name):
+        with self._lock:
+            row = self._db.execute('SELECT * FROM public_keys WHERE name = ?', (name,)).fetchone()
+        return _published(row) if row else None
+
+    def list(self):
+        with self._lock:
+            rows = self._db.execute('SELECT * FROM public_keys ORDER BY name').fetchall()
+        return [_published(row) for row in rows]
+
+
+def _published(row):
+    return PublishedKey(row['name'], bytes(row['public_key']), row['updated_at'])
+
+
 class Action(Enum):
-    SUBMIT = 'submit'      # a message or a file transfer manifest
-    COLLECT = 'collect'    # claim from an inbox, and acknowledge
-    READ = 'read'          # message status, transfer record, download a chunk
-    UPLOAD = 'upload'      # upload a chunk
-    OPERATE = 'operate'    # the client list and the transmission log
+    SUBMIT = 'submit'            # a message or a file transfer manifest
+    COLLECT = 'collect'          # claim from an inbox, and acknowledge
+    READ = 'read'                # message status, transfer record, download a chunk
+    UPLOAD = 'upload'            # upload a chunk
+    OPERATE = 'operate'          # the client list and the transmission log
+    PUBLISH_KEY = 'publish_key'  # set a client's public key; `sender` names the client
+    READ_KEY = 'read_key'        # look up one client's public key
+    LIST_KEYS = 'list_keys'      # every public key, for a base to keep its copy of the directory
 
 
 def acts_for(principal, client, home_of):
@@ -188,7 +247,21 @@ def _operate(p, sender, recipient, home_of):
     return p.role is Role.OPERATOR
 
 
+def _publish_key(p, owner, recipient, home_of):
+    return acts_for(p, owner, home_of)
+
+
+def _read_key(p, sender, recipient, home_of):
+    return True
+
+
+def _list_keys(p, sender, recipient, home_of):
+    return p.role in (Role.BASE, Role.OPERATOR)
+
+
 # A base submits and uploads for any sender, because it relays messages from clients homed at other
-# bases. Until messages are signed (#97), a base can therefore claim any sender.
+# bases, so it can claim any sender. The recipient still refuses a message the named sender did not
+# seal (#97).
 RULES = {Action.SUBMIT: _submit, Action.COLLECT: _collect, Action.READ: _read, Action.UPLOAD: _upload,
-         Action.OPERATE: _operate}
+         Action.OPERATE: _operate, Action.PUBLISH_KEY: _publish_key, Action.READ_KEY: _read_key,
+         Action.LIST_KEYS: _list_keys}

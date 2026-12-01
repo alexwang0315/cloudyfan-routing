@@ -1,4 +1,6 @@
 """The internet link: an HTTP adapter in front of the relay, and the client that dials out to it."""
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -11,7 +13,7 @@ from urllib import error, parse, request
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, EnvelopeError, Kind
-from .identity import Action, NotAllowed
+from .identity import Action, NotAllowed, RegistryError
 from .relay import Conflict, NotFound, State
 from .transfer import CHUNK_MAX, DEFAULT_CHUNK, ChunkUnavailable, Manifest, StorageFull, TransferError
 
@@ -67,6 +69,13 @@ def _chunk_index(text):
         return int(text)
     except ValueError as exc:
         raise BadRequest('chunk index must be a whole number') from exc
+
+
+def _public_key(data):
+    try:
+        return base64.b64decode(data['public_key'], validate=True)
+    except (KeyError, TypeError, binascii.Error) as exc:
+        raise BadRequest('body must be {"public_key": "<base64 of the raw X25519 public key>"}') from exc
 
 
 def _bearer(header):
@@ -142,7 +151,7 @@ def _handler(relay, transfers, registry, access_log):
                 status, payload = 401, {'error': str(exc), 'code': 'unauthorized'}
             except NotAllowed as exc:
                 status, payload = 403, {'error': str(exc), 'code': 'forbidden'}
-            except (BadRequest, EnvelopeError, TransferError) as exc:
+            except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
             except ChunkUnavailable as exc:
@@ -208,6 +217,18 @@ def _handler(relay, transfers, registry, access_log):
                     allow(Action.OPERATE)
                     return 200, {'transmissions': relay.transmissions(),
                                  'transfers': transfers.list() if transfers else []}
+                case 'PUT', ['v1', 'keys', name]:
+                    allow(Action.PUBLISH_KEY, name)
+                    return 200, registry.keys.put(name, _public_key(self._json())).to_json()
+                case 'GET', ['v1', 'keys', name]:
+                    allow(Action.READ_KEY)
+                    published = registry.keys.get(name)
+                    if published is None:
+                        raise NotFound(f'{name} has not published a key here')
+                    return 200, published.to_json()
+                case 'GET', ['v1', 'keys']:
+                    allow(Action.LIST_KEYS)
+                    return 200, {'keys': [published.to_json() for published in registry.keys.list()]}
                 case 'POST', ['v1', 'transfers'] if transfers:
                     manifest = Manifest.from_json(self._json())
                     allow(Action.SUBMIT, manifest.sender, manifest.recipient)

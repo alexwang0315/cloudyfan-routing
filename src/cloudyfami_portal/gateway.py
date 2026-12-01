@@ -12,12 +12,17 @@ and forwarded again, so a copy lost anywhere on the way is retried.
 
 How many more bases a message relayed over LoRa may pass through is kept in the base's database next
 to its relay, so a base that restarts sends a retry with the same hop count, not a fresh one.
+
+Messages are sealed end to end (#97), and a base relays them as they are. Clients look up each
+other's public keys at their own home, so while the cloud is reachable a base keeps its key directory
+in step with the cloud's: it pushes the keys of its own clients and takes everyone else's. Offline, it
+serves the keys it already has.
 """
 from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, Kind
-from .http_link import Forbidden, PortalClient, PortalUnreachable, Unauthorized
+from .http_link import Forbidden, PortalClient, PortalError, PortalUnreachable, Unauthorized
 from .lora_link import RefusedOnLink
 from .relay import Conflict, DeliveryPolicy, NotFound, State
 from .transfer import Manifest
@@ -76,6 +81,12 @@ class HttpUplink:
     def push(self, envelope):
         self.client(envelope.sender).resend(envelope)
 
+    def keys(self):
+        return self.client('directory').directory()
+
+    def publish_key(self, name, public_key):
+        self.client(name).publish_key(public_key)
+
     def push_transfer(self, manifest, read_chunk):
         self.client(manifest.sender).upload_chunks(manifest, read_chunk)
 
@@ -90,18 +101,23 @@ class HttpUplink:
 
 
 class Base:
-    """Runs one base. Call `step(now)` regularly; it probes the cloud, pulls, and forwards."""
+    """Runs one base. Call `step(now)` regularly; it probes the cloud, syncs keys, pulls, and forwards.
 
-    def __init__(self, config, relay, transfers, *, uplink=None, lora=None):
+    `directory` is the base's `KeyDirectory`, the one its own clients publish to and look keys up in.
+    """
+
+    def __init__(self, config, relay, transfers, *, uplink=None, lora=None, directory=None):
         self.config = config
         self.relay = relay
         self.transfers = transfers
         self.uplink = uplink
         self.lora = lora
+        self.directory = directory
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = []
         self.now = 0
         self._refused = set()
+        self._key_problems = set()
         with relay.transaction() as db:
             db.execute(_HOPS_TABLE)
         relay.settle_listeners.append(self._settled)
@@ -126,9 +142,48 @@ class Base:
             self.connectivity = self.connectivity.observe(self.uplink.probe())
             if self.connectivity.mode is not before:
                 self._record(None, 'online' if self.online else 'offline', 'cloud')
+        if self.online and self.directory is not None:
+            self._sync_keys()
         if self.online:
             self._pull()
         self._forward()
+
+    def _sync_keys(self):
+        try:
+            cloud = self.uplink.keys()
+        except PortalUnreachable:
+            self.connectivity = self.connectivity.observe(False)
+            return
+        except (PortalError, ValueError) as error:
+            self._key_problem(f'cannot read the cloud key directory: {error}')
+            return
+        problems = set()
+        for published in self.directory.list():
+            if self.is_local(published.name) and cloud.get(published.name) != published.public_key:
+                try:
+                    self.uplink.publish_key(published.name, published.public_key)
+                except PortalUnreachable:
+                    self.connectivity = self.connectivity.observe(False)
+                    return
+                except PortalError as error:
+                    problems.add(self._key_problem(f'cloud refused the key of {published.name}: {error}'))
+        for name, public_key in cloud.items():
+            if self.is_local(name):
+                continue
+            mine = self.directory.get(name)
+            if mine is None or mine.public_key != public_key:
+                try:
+                    self.directory.put(name, public_key)
+                except ValueError as error:
+                    problems.add(self._key_problem(f'cloud gave an unusable key for {name}: {error}'))
+        self._key_problems = problems
+
+    def _key_problem(self, detail):
+        """Log a key sync failure once, not on every step while it lasts."""
+        if detail not in self._key_problems:
+            self._key_problems.add(detail)
+            self._record(None, 'key sync failed', detail)
+        return detail
 
     def _forward(self):
         for recipient in sorted(self.relay.due_recipients()):

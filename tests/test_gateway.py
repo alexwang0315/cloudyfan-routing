@@ -29,7 +29,9 @@ class Clock:
 class Net:
     """Bases, an optional cloud and a LoRa mesh, all advanced one tick (one second) at a time."""
 
-    def __init__(self, tmp_path, *, bases, edges, homes, uplinks=(), max_hops=3, policy=None, air=None):
+    def __init__(self, tmp_path, *, bases, edges, homes, uplinks=(), max_hops=3, policy=None, air=None,
+                 serve_bases=False):
+        """With `serve_bases`, each base also serves its own clients over HTTP, as `serve --role base` does."""
         self.clock = Clock()
         self.policy = policy or DeliveryPolicy(ack_timeout=30, max_attempts=50)
         self.cloud = None
@@ -47,13 +49,21 @@ class Net:
         for a, b in edges:
             neighbors[a].add(b)
             neighbors[b].add(a)
-        self.bases = {}
+        self.bases, self.at_base, self.base_links = {}, {}, {}
         for name in bases:
             relay = Relay(tmp_path / f'{name}.sqlite3', clock=self.clock, policy=self.policy)
             transfers = Transfers(relay, tmp_path / f'{name}.spool')
             uplink = HttpUplink(self.accounts.url, self.accounts.token(name), timeout=2) if name in uplinks else None
+            directory = None
+            if serve_bases:
+                accounts = self.at_base[name] = Accounts(tmp_path / f'{name}.sqlite3')
+                self.base_links[name] = HttpLink(relay, registry=accounts.registry, transfers=transfers).start()
+                accounts.url, directory = self.base_links[name].url, accounts.registry.keys
+                for client, home in homes.items():
+                    if home == name:
+                        accounts.token(client)
             self.bases[name] = Base(BaseConfig(name, homes, max_hops), relay, transfers, uplink=uplink,
-                                    lora=LoRaLink(name))
+                                    lora=LoRaLink(name), directory=directory)
         self.channel = Channel([base.lora for base in self.bases.values()],
                                air or LossyAir(random.Random(0)), neighbors)
 
@@ -111,6 +121,10 @@ class Net:
             self.cloud_link.stop()
             self.cloud.close()
             self.accounts.close()
+        for link in self.base_links.values():
+            link.stop()
+        for accounts in self.at_base.values():
+            accounts.close()
         for base in self.bases.values():
             base.relay.close()
 
@@ -304,8 +318,9 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
     try:
         assert '甲基地' in base.stdout.readline()
         alice, dave = at_base.client('alice'), at_cloud.client('dave')
-        at_base.registry.keys.put('dave', at_cloud.keys('dave').public_key)
-        at_cloud.publish('alice')
+        deadline = time.monotonic() + 10
+        while at_base.registry.keys.get('dave') is None and time.monotonic() < deadline:
+            time.sleep(0.1)
         sent = alice.send('dave', '從基地經雲端')
         [got] = dave.receive(wait=10)
         assert got == sent
@@ -379,3 +394,40 @@ def test_a_client_the_cloud_refuses_does_not_hold_up_the_others(tmp_path, nets):
     refusals = [entry for entry in net.bases['甲基地'].log if entry['event'] == 'refused']
     assert len(refusals) == 1 and 'alice' in refusals[0]['detail'] and '403' in refusals[0]['detail']
     assert net.take('甲基地', 'alice') == []
+
+
+def test_base_and_cloud_clients_exchange_sealed_messages_both_ways_and_over_lora(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[('甲基地', '丙基地')], uplinks=['甲基地', '丙基地'],
+               homes={'alice': '甲基地', 'bob': '丙基地', 'dave': 'cloud'}, serve_bases=True)
+    alice, bob = net.at_base['甲基地'].client('alice'), net.at_base['丙基地'].client('bob')
+    dave = net.accounts.client('dave')
+    net.run_until(lambda: net.accounts.registry.keys.get('alice') and net.at_base['丙基地'].registry.keys.get('alice')
+                  and net.at_base['甲基地'].registry.keys.get('dave'))
+    assert net.accounts.registry.keys.get('alice').public_key == alice.keys.public_key
+
+    received = []
+    to_cloud = alice.send('dave', '從基地到雲端')
+    net.run_until(lambda: received.extend(dave.receive()) or received)
+    to_base = dave.send('alice', '從雲端回基地')
+    net.run_until(lambda: received.extend(alice.receive()) or len(received) == 2)
+
+    net.cut()
+    net.run_until(lambda: not net.bases['甲基地'].online and not net.bases['丙基地'].online)
+    over_lora = alice.send('bob', '斷網時經 LoRa')
+    net.run_until(lambda: received.extend(bob.receive()) or len(received) == 3)
+    assert received == [to_cloud, to_base, over_lora] and net.lora_frames(over_lora)
+    assert not any(client.refused for client in (alice, bob, dave))
+    stored = b''.join(path.read_bytes() for path in tmp_path.glob('*.sqlite3*'))
+    for envelope in received:
+        assert envelope.message_id in stored and envelope.body not in stored
+
+
+def test_a_key_the_cloud_refuses_is_logged_once_and_the_others_still_sync(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地'], edges=[], uplinks=['甲基地'], serve_bases=True,
+               homes={'alice': '甲基地', 'carol': '甲基地'})
+    net.accounts.registry.disable('alice')
+    net.run_until(lambda: net.accounts.registry.keys.get('carol'))
+    net.run(5)
+    failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'key sync failed']
+    assert len(failures) == 1 and 'alice' in failures[0] and '403' in failures[0]
+    assert net.accounts.registry.keys.get('alice') is None

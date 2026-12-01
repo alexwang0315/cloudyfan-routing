@@ -403,7 +403,8 @@ def cmd_serve(args):
         from .gateway import Base, HttpUplink
 
         config, cloud, tick, cloud_token = _base_config(args.base_config)
-        base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None)
+        base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None,
+                    directory=registry.keys)
 
         def run_base():
             ticks = 0

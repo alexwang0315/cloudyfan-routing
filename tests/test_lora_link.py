@@ -1,10 +1,12 @@
 import random
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Kind, Relay
 from cloudyfami_portal.lora_link import FRAME_MAX_BYTES, SEGMENT_BYTES, LinkPolicy, LoRaLink, RefusedOnLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
+from cloudyfami_portal.sealing import Pair, open_sealed, public_bytes, seal
 from cloudyfami_portal.transfer import Manifest
 
 DEFAULT = LinkPolicy()
@@ -169,3 +171,27 @@ def test_link_policy_rejects_limits_that_cannot_work():
         LinkPolicy(max_message_bytes=SEGMENT_BYTES * 255 + 1)
     with pytest.raises(ValueError):
         LinkPolicy(max_rounds=0)
+
+
+@pytest.mark.parametrize('seed', range(10))
+def test_a_sealed_signal_crosses_lossy_air_at_most_once_and_opens(seed):
+    alice, bob = X25519PrivateKey.generate(), X25519PrivateKey.generate()
+    a, b, channel = pair(loss=0.3, duplicate=0.2, reorder=0.5, seed=seed)
+    written = Envelope.new('alice', 'bob', '跌倒，需要協助', Kind.SIGNAL)
+    a.link.send(seal(Pair(alice, public_bytes(bob), True), written))
+    channel.run_until_idle()
+    assert len(b.received) <= 1 and (b.received or a.failed)
+    for arrived in b.received:
+        assert open_sealed([Pair(bob, public_bytes(alice), False)], arrived)[0] == written
+
+
+def test_sealing_leaves_125_bytes_of_text_in_one_packet_between_alice_and_bob():
+    pairing = Pair(X25519PrivateKey.generate(), public_bytes(X25519PrivateKey.generate()), True)
+
+    def frames(size):
+        a, _, channel = pair()
+        a.link.send(seal(pairing, Envelope.new('alice', 'bob', b'x' * size, Kind.SIGNAL)))
+        channel.run_until_idle()
+        return len([frame for _, _, frame in channel.on_air if frame[0] == 1])
+
+    assert frames(125) == 1 and frames(126) == 2

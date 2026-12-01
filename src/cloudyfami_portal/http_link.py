@@ -459,10 +459,17 @@ class PortalClient:
                 fresh.append(opened)
         return fresh
 
-    def publish_key(self):
-        """Put this client's public key in the directory at its home, where others look it up."""
-        public_key = base64.b64encode(self._keys().public_key).decode('ascii')
+    def publish_key(self, public_key=None):
+        """Put this client's public key in the directory at its home, where others look it up.
+
+        A base passes `public_key` to publish the key a client homed at it published there."""
+        public_key = base64.b64encode(public_key or self._keys().public_key).decode('ascii')
         self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', {'public_key': public_key})
+
+    def directory(self):
+        """Every public key in the directory, by client name. Only bases and operators may ask."""
+        return {item['name']: base64.b64decode(item['public_key'], validate=True)
+                for item in self._call('GET', '/v1/keys')['keys']}
 
     def directory_key(self, peer):
         """The public key the directory at this client's home holds for `peer`, unchecked."""

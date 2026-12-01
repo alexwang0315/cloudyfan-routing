@@ -423,6 +423,19 @@ class Transfers:
             self._keep_only_a_hash_of_the_manifest(message_id)
             shutil.rmtree(self._spool / message_id.hex(), ignore_errors=True)
 
+    def accepted(self, transfer_id):
+        """Whether this transfer was registered before and not rejected for lack of space."""
+        with self._relay.transaction() as db:
+            return db.execute("SELECT 1 FROM transfers WHERE transfer_id = ? AND state != 'rejected'",
+                              (transfer_id,)).fetchone() is not None
+
+    def in_use(self, sender):
+        """Bytes of spool held by `sender`'s transfers still on their way."""
+        with self._relay.transaction() as db:
+            rows = db.execute(f'SELECT manifest, size FROM transfers WHERE state IN ({",".join("?" * len(_LIVE))})',
+                              _LIVE).fetchall()
+        return sum(row['size'] for row in rows if json.loads(row['manifest'])['sender'] == sender)
+
     def clear_finished_details(self):
         """Replace the sealed file details of every finished transfer, however it ended, by their hash."""
         self._keep_only_a_hash_of_the_manifest()

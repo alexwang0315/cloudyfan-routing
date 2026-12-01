@@ -18,6 +18,7 @@ from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError
 from .keys import KeyChanged, NoKey, UnknownPeer
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
+from .quota import QuotaExceeded, RateLimiter, check_message_size, check_spool
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, SealError, open_chunk, open_sealed, seal, seal_chunk
 from .transfer import (
@@ -139,7 +140,7 @@ class AccessLog:
             self._file.close()
 
 
-def _handler(relay, transfers, registry, access_log):
+def _handler(relay, transfers, registry, access_log, rate):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -162,7 +163,7 @@ def _handler(relay, transfers, registry, access_log):
             url = parse.urlsplit(self.path)
             parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
             query = parse.parse_qs(url.query)
-            principal = refused = None
+            principal = refused = over = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
@@ -179,6 +180,9 @@ def _handler(relay, transfers, registry, access_log):
             except Refused as exc:
                 refused = exc.verdict.reason
                 status, payload = 403, {'error': str(exc), 'code': 'not_permitted', 'reason': refused}
+            except QuotaExceeded as exc:
+                over = exc.code
+                status, payload = exc.status, {'error': str(exc), 'code': exc.code}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -201,6 +205,8 @@ def _handler(relay, transfers, registry, access_log):
                           'principal': principal.name if principal else None}
                 if refused:
                     record['not_permitted'] = refused
+                if over:
+                    record['quota'] = over
                 access_log.write(record)
             self.send_response(status)
             self.send_header('Content-Type', content_type)
@@ -212,7 +218,7 @@ def _handler(relay, transfers, registry, access_log):
             def allow(action, sender=None, recipient=None):
                 registry.check(principal, action, sender=sender, recipient=recipient)
 
-            def allow_submit(kind, sender, recipient):
+            def allow_submit(kind, sender, recipient, size, *, retry=False):
                 # Receipts are the platform's own bookkeeping about a message already let through.
                 if kind is Kind.RECEIPT:
                     allow(Action.RELAY_RECEIPT, sender, recipient)
@@ -221,6 +227,15 @@ def _handler(relay, transfers, registry, access_log):
                 verdict = registry.permission(sender, recipient, kind)
                 if not verdict.allowed:
                     raise Refused(verdict)
+                if retry:
+                    # The same message or transfer again, after a lost answer: it costs nothing more.
+                    return
+                quota = registry.quota(sender)
+                if kind is Kind.TRANSFER:
+                    check_spool(sender, transfers.in_use(sender), size, quota)
+                else:
+                    check_message_size(sender, size, quota)
+                rate.take(sender, quota.per_minute)
 
             match method, parts:
                 case 'GET', ['health']:
@@ -229,7 +244,8 @@ def _handler(relay, transfers, registry, access_log):
                     return 200, _Page(CONSOLE.read_bytes())
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
-                    allow_submit(envelope.kind, envelope.sender, envelope.recipient)
+                    allow_submit(envelope.kind, envelope.sender, envelope.recipient, envelope.size,
+                                 retry=relay.exists(envelope.message_id))
                     return 200, {'state': relay.submit(envelope, LINK).value}
                 case 'GET', ['v1', 'messages', message_id]:
                     message_id, wait = _message_id(message_id), _wait(query)
@@ -285,7 +301,8 @@ def _handler(relay, transfers, registry, access_log):
                     return 200, registry.directory()
                 case 'POST', ['v1', 'transfers'] if transfers:
                     manifest = Manifest.from_json(self._json())
-                    allow_submit(Kind.TRANSFER, manifest.sender, manifest.recipient)
+                    allow_submit(Kind.TRANSFER, manifest.sender, manifest.recipient, manifest.size,
+                                 retry=transfers.accepted(manifest.transfer_id))
                     return 200, transfers.create(manifest, LINK)
                 case 'GET', ['v1', 'transfers', transfer_id] if transfers:
                     transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)
@@ -336,10 +353,12 @@ def _handler(relay, transfers, registry, access_log):
 class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
-    def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None):
+    def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None, rate=None):
         """Callers are identified by their tokens in `registry`, a `Registry`. Each request is recorded
-        in `access_log`, an `AccessLog`, when one is given."""
-        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log))
+        in `access_log`, an `AccessLog`, when one is given. `rate` counts each sender's messages per
+        minute (#105); by default a fresh `RateLimiter`."""
+        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log,
+                                                                  rate or RateLimiter()))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -413,9 +432,19 @@ class NotPermitted(PortalError):
         self.reason = reason
 
 
+class OverQuota(PortalError):
+    """The sender is over one of its limits (#105): `rate_limited` (429; wait a minute), `too_large` or
+    `over_quota` (413). `code` says which. It is not retried."""
+
+    def __init__(self, explanation, code=None):
+        super().__init__(explanation)
+        self.code = code
+
+
 _ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
                 'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden,
-                'not_found': NotFoundError, 'not_permitted': NotPermitted}
+                'not_found': NotFoundError, 'not_permitted': NotPermitted,
+                'rate_limited': OverQuota, 'too_large': OverQuota, 'over_quota': OverQuota}
 
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
@@ -845,6 +874,8 @@ class PortalClient:
             kind = PortalUnreachable if server_side else _ERROR_CODES.get(code, PortalError)
             if kind is NotPermitted:
                 raise NotPermitted(problem.get('error') or detail, problem.get('reason')) from exc
+            if kind is OverQuota:
+                raise OverQuota(problem.get('error') or detail, code) from exc
             raise kind(f'{method} {path} failed with {exc.code}: {detail}') from exc
         except (error.URLError, OSError) as exc:
             self.connectivity = self.connectivity.observe(False)

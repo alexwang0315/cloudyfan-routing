@@ -471,6 +471,13 @@ def cmd_admin(args):
         elif args.action in ('disable', 'enable'):
             getattr(registry, args.action)(args.name)
             print(f'{args.name} 已{"停用" if args.action == "disable" else "啟用"}。', file=sys.stderr)
+        elif args.action == 'quota':
+            kilobytes, megabytes = args.max_message_kb, args.spool_mb
+            quota = registry.set_quota(args.name, per_minute=args.per_minute,
+                                       max_message_bytes=None if kilobytes is None else kilobytes * 1024,
+                                       spool_bytes=None if megabytes is None else megabytes * 1024 * 1024,
+                                       reset=args.reset)
+            print(json.dumps({'name': args.name, **quota.to_json()}, ensure_ascii=False))
         elif args.action == 'consents':
             consents = registry.own_consents()
             for granter, peer in sorted(consents):
@@ -807,6 +814,14 @@ def build_parser():
     change.add_argument('--service', action=argparse.BooleanOptionalAction, default=None,
                         help='a Cloudyfami platform service')
     change.add_argument('--hca', action=argparse.BooleanOptionalAction, default=None, help="a household's HCA")
+    quota = actions.add_parser('quota', parents=[on_db],
+                               help="show or change one client's limits: messages a minute, size of one message, "
+                                    'file spool it may hold (#105)')
+    quota.add_argument('name')
+    quota.add_argument('--per-minute', type=int, help='messages it may send a minute (default 60)')
+    quota.add_argument('--max-message-kb', type=int, help='largest single message, in KiB (default 1024)')
+    quota.add_argument('--spool-mb', type=int, help='file spool it may hold at once, in MiB (default 512)')
+    quota.add_argument('--reset', action='store_true', help='go back to the defaults first')
     for action, text in (('rotate', 'issue a new token; the old one stops working'),
                          ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')

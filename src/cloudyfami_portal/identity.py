@@ -32,6 +32,7 @@ from enum import Enum
 
 from .envelope import check_name
 from .permission import EXTERNAL, RESEARCH_BOUNDARY, UNKNOWN, Party, Refused, Verdict, permitted, relation
+from .quota import DEFAULT_QUOTA, Quota
 from .sealing import KEY_BYTES, display_fingerprint
 
 TOKEN_PREFIX = 'cfp_'
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS principals (
 # Added by #98 and #99. Databases made before them get them in place.
 _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 0',
                       'service': 'INTEGER NOT NULL DEFAULT 0', 'hca': 'INTEGER NOT NULL DEFAULT 0',
-                      'research': 'INTEGER NOT NULL DEFAULT 0'}
+                      'research': 'INTEGER NOT NULL DEFAULT 0',
+                      'quota_per_minute': 'INTEGER', 'quota_message_bytes': 'INTEGER', 'quota_spool_bytes': 'INTEGER'}
 _CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0'}
 _CONSENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS consents (
@@ -366,6 +368,36 @@ class Registry:
         with self._lock:
             self._db.execute('DELETE FROM consents WHERE granter = ? AND peer = ?', (client, peer))
         return relation(me, them, self.consents())
+
+    def quota(self, name):
+        """The limits for messages sent as `name` (#105): its own where the operator set them, the
+        defaults otherwise, and for clients not registered here."""
+        with self._lock:
+            row = self._db.execute('SELECT quota_per_minute, quota_message_bytes, quota_spool_bytes FROM principals'
+                                   ' WHERE name = ?', (name,)).fetchone()
+        if row is None:
+            return DEFAULT_QUOTA
+        return Quota(row['quota_per_minute'] or DEFAULT_QUOTA.per_minute,
+                     row['quota_message_bytes'] or DEFAULT_QUOTA.max_message_bytes,
+                     row['quota_spool_bytes'] or DEFAULT_QUOTA.spool_bytes)
+
+    def set_quota(self, name, *, per_minute=None, max_message_bytes=None, spool_bytes=None, reset=False):
+        """Change a client's limits. None leaves that one as it is; `reset` goes back to the defaults."""
+        principal = self._existing(name)
+        if principal.role is not Role.CLIENT:
+            raise RegistryError(f'{name} is a {principal.role.value}; only a client has limits')
+        values = (per_minute, max_message_bytes, spool_bytes)
+        if any(value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1)
+               for value in values):
+            raise RegistryError('a limit is a whole number of at least 1')
+        with self._lock:
+            if reset:
+                self._db.execute('UPDATE principals SET quota_per_minute = NULL, quota_message_bytes = NULL,'
+                                 ' quota_spool_bytes = NULL WHERE name = ?', (name,))
+            self._db.execute('UPDATE principals SET quota_per_minute = COALESCE(?, quota_per_minute),'
+                             ' quota_message_bytes = COALESCE(?, quota_message_bytes),'
+                             ' quota_spool_bytes = COALESCE(?, quota_spool_bytes) WHERE name = ?', (*values, name))
+        return self.quota(name)
 
     def directory(self):
         """This registry's clients and consents, for a base to keep its copy of the cloud's."""

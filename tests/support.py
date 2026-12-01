@@ -22,6 +22,7 @@ atexit.register(shutil.rmtree, STATE_DIR, ignore_errors=True)
 
 OPERATOR = '營運'
 CAST = ('甲', '乙', '丙')
+HOUSEHOLD = '測試戶'
 
 
 class Accounts:
@@ -29,6 +30,8 @@ class Accounts:
 
     A name is registered as a client unless a role is given on first use. '營運' is the operator, and
     the usual cast of clients, 甲, 乙 and 丙, is registered up front so anyone can write to them.
+    Clients share the household HOUSEHOLD unless another `customer` is given, so they may message each
+    other; tests of messaging permission (#98) put clients in households of their own.
 
     A client that talks to this portal directly gets a key in `state_dir`, published here at once;
     one homed at a base publishes at its base instead, so only `publish` puts it here. By default all
@@ -36,8 +39,8 @@ class Accounts:
     as on one device; a test that changes keys passes a folder of its own.
     """
 
-    def __init__(self, db, url=None, *, state_dir=None):
-        self.registry = Registry(db)
+    def __init__(self, db, url=None, *, state_dir=None, at_base=False):
+        self.registry = Registry(db, at_base=at_base)
         self.url = url
         self.state_dir = state_dir or STATE_DIR
         self._tokens = {}
@@ -45,9 +48,12 @@ class Accounts:
         for name in CAST:
             self.token(name)
 
-    def token(self, name, role=Role.CLIENT, home=None):
+    def token(self, name, role=Role.CLIENT, home=None, **flags):
+        """`flags` are `Registry.add`'s customer, external and service, used on first use only."""
         if name not in self._tokens:
-            self._tokens[name] = self.registry.add(name, role, home)
+            if Role(role) is Role.CLIENT:
+                flags.setdefault('customer', HOUSEHOLD)
+            self._tokens[name] = self.registry.add(name, role, home, **flags)
             if Role(role) is Role.CLIENT and home is None:
                 self.publish(name)
         return self._tokens[name]

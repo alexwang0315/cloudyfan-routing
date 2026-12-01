@@ -1,9 +1,14 @@
-"""Who is calling the portal, what each caller may do (ADR 0039, decision 2, rule 1), and each
-client's public key (#97).
+"""Who is calling the portal, what each caller may do (ADR 0039, decision 2, rule 1), each client's
+public key (#97), and who may message whom (#98).
 
 Every caller is a principal: a client, a base, or an operator. Principals that connect directly hold
 a token; the portal keeps only its sha256. A client homed at a base has no token of its own at the
 cloud: its base acts for it.
+
+Every client belongs to one household (`customer`) and may be flagged external (an agent Cloudyfami
+does not run) or service (a platform service such as `mrc`). Consents across households are kept here;
+`permission.permitted` decides with them. A base also keeps a copy of the cloud's clients and consents,
+so it can decide offline for clients homed elsewhere.
 
 The registry and the key directory live in the relay's database file, each in a table of its own.
 The relay knows nothing about them.
@@ -18,6 +23,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import check_name
+from .permission import EXTERNAL, UNKNOWN, Party, Refused, Verdict, permitted, relation
 from .sealing import KEY_BYTES, display_fingerprint
 
 TOKEN_PREFIX = 'cfp_'
@@ -33,6 +39,31 @@ CREATE TABLE IF NOT EXISTS principals (
     rotated_at REAL
 )
 '''
+# Added by #98. Databases made before it get them in place.
+_PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 0',
+                      'service': 'INTEGER NOT NULL DEFAULT 0'}
+_CONSENTS_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS consents (
+    granter TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (granter, peer)
+)
+'''
+_CLOUD_COPY_SCHEMA = ('''
+CREATE TABLE IF NOT EXISTS cloud_clients (
+    name TEXT PRIMARY KEY,
+    customer TEXT,
+    external INTEGER NOT NULL,
+    service INTEGER NOT NULL
+)
+''', '''
+CREATE TABLE IF NOT EXISTS cloud_consents (
+    granter TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    PRIMARY KEY (granter, peer)
+)
+''')
 _KEYS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS public_keys (
     name TEXT PRIMARY KEY,
@@ -54,6 +85,13 @@ class Principal:
     role: Role
     home: str | None
     disabled: bool
+    customer: str | None = None
+    external: bool = False
+    service: bool = False
+
+    @property
+    def party(self):
+        return Party(self.name, self.customer, self.external, self.service)
 
 
 class RegistryError(ValueError):
@@ -69,23 +107,47 @@ def _digest(token):
 
 
 def _principal(row):
-    return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']))
+    return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
+                     bool(row['external']), bool(row['service']))
+
+
+def _check_flags(role, external, service):
+    if (external or service) and role is not Role.CLIENT:
+        raise RegistryError('only a client can be external or a service')
+    if external and service:
+        raise RegistryError('a service is run by Cloudyfami, so it cannot be external')
 
 
 class Registry:
-    def __init__(self, path, *, clock=time.time):
+    def __init__(self, path, *, clock=time.time, at_base=False):
+        """`at_base`: this registry is a base's. Besides its own clients it keeps the copy of the cloud's
+        clients and consents that `replace_cloud_copy` writes, and decides with it for everyone else."""
         self._clock = clock
         self._lock = threading.Lock()
+        self.at_base = at_base
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._db.execute(_SCHEMA)
+        present = {row['name'] for row in self._db.execute('PRAGMA table_info(principals)')}
+        for column, declaration in _PRINCIPAL_COLUMNS.items():
+            if column not in present:
+                try:
+                    self._db.execute(f'ALTER TABLE principals ADD COLUMN {column} {declaration}')
+                except sqlite3.OperationalError as error:
+                    # Another process opening the same old database added it first.
+                    if 'duplicate column' not in str(error):
+                        raise
+        self._db.execute(_CONSENTS_SCHEMA)
+        if at_base:
+            for statement in _CLOUD_COPY_SCHEMA:
+                self._db.execute(statement)
         self.keys = KeyDirectory(self._db, self._lock, clock)
 
     def close(self):
         with self._lock:
             self._db.close()
 
-    def add(self, name, role, home=None):
+    def add(self, name, role, home=None, *, customer=None, external=False, service=False):
         """Register a principal. Returns its token, or None for a client its base acts for."""
         check_name('name', name)
         role = Role(role)
@@ -93,15 +155,38 @@ class Registry:
             check_name('home', home)
             if role is not Role.CLIENT:
                 raise RegistryError('only a client can be homed at a base')
+        if customer is not None:
+            check_name('customer', customer)
+            if role is not Role.CLIENT:
+                raise RegistryError('only a client belongs to a household')
+        _check_flags(role, external, service)
         token = None if home else TOKEN_PREFIX + secrets.token_urlsafe(32)
         try:
             with self._lock:
                 self._db.execute(
-                    'INSERT INTO principals (name, role, home, token_sha256, created_at) VALUES (?, ?, ?, ?, ?)',
-                    (name, role.value, home, token and _digest(token), self._clock()))
+                    'INSERT INTO principals (name, role, home, token_sha256, created_at, customer, external, service)'
+                    ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (name, role.value, home, token and _digest(token), self._clock(), customer, int(external),
+                     int(service)))
         except sqlite3.IntegrityError as error:
             raise RegistryError(f'{name} is already registered') from error
         return token
+
+    def set(self, name, *, customer=None, external=None, service=None):
+        """Change a client's household or flags. None leaves that one as it is."""
+        principal = self._existing(name)
+        if principal.role is not Role.CLIENT:
+            raise RegistryError(f'{name} is a {principal.role.value}; only a client has a household and flags')
+        if customer is not None:
+            check_name('customer', customer)
+        customer = principal.customer if customer is None else customer
+        external = principal.external if external is None else external
+        service = principal.service if service is None else service
+        _check_flags(principal.role, external, service)
+        with self._lock:
+            self._db.execute('UPDATE principals SET customer = ?, external = ?, service = ? WHERE name = ?',
+                             (customer, int(external), int(service), name))
+        return self.get(name)
 
     def rotate(self, name):
         """Replace the principal's token. Its name, and so its messages and history, stay the same."""
@@ -148,6 +233,125 @@ class Registry:
         """Raise NotAllowed unless `principal` may take `action` on a message between these parties."""
         if not RULES[action](principal, sender, recipient, self.home_of):
             raise NotAllowed(f'{principal.name} ({principal.role.value}) may not {action.value}')
+
+    def party(self, name):
+        """The client called `name` as the permission rule sees it, or None if it is not known here.
+
+        A base knows its own clients from its registry and everyone else from its copy of the cloud's."""
+        principal = self.get(name)
+        if principal is not None:
+            return principal.party if principal.role is Role.CLIENT else None
+        if not self.at_base:
+            return None
+        with self._lock:
+            row = self._db.execute('SELECT * FROM cloud_clients WHERE name = ?', (name,)).fetchone()
+        return _cloud_party(row) if row else None
+
+    def parties(self):
+        """Every client known here, by name."""
+        with self._lock:
+            rows = self._db.execute('SELECT * FROM cloud_clients').fetchall() if self.at_base else []
+        known = {row['name']: _cloud_party(row) for row in rows}
+        known.update((principal.name, principal.party) for principal in self.list() if principal.role is Role.CLIENT)
+        return known
+
+    def consents(self):
+        """Every (granter, peer) consent known here. Its own clients' come from this registry, the rest
+        from the copy of the cloud's."""
+        query = 'SELECT granter, peer FROM consents'
+        if self.at_base:
+            query += (" UNION SELECT granter, peer FROM cloud_consents WHERE granter NOT IN"
+                      " (SELECT name FROM principals WHERE role = 'client')")
+        with self._lock:
+            return {(row['granter'], row['peer']) for row in self._db.execute(query)}
+
+    def own_consents(self):
+        """The consents this registry's own clients gave, the ones a base pushes to the cloud."""
+        with self._lock:
+            return {(row['granter'], row['peer']) for row in self._db.execute('SELECT granter, peer FROM consents')}
+
+    def permission(self, sender, recipient):
+        """The Verdict on `sender` messaging `recipient`."""
+        parties = {}
+        for name in (recipient, sender):
+            parties[name] = self.party(name)
+            if parties[name] is None:
+                return Verdict(False, UNKNOWN, self._unknown(name))
+        return permitted(parties[sender], parties[recipient], self.consents())
+
+    def contacts(self, client):
+        """Whom `client` may message and why, and the consents waiting on one side."""
+        me = self._party(client)
+        consents = self.consents()
+        listing = {'client': client, 'household': me.customer, 'contacts': [], 'asked_me': [], 'i_asked': []}
+        for name, peer in sorted(self.parties().items()):
+            if name == client:
+                continue
+            match relation(me, peer, consents):
+                case None:
+                    pass
+                case 'asked_me' | 'i_asked' as pending:
+                    listing[pending].append(name)
+                case reason:
+                    listing['contacts'].append({'name': name, 'reason': reason})
+        return listing
+
+    def consent(self, client, peer):
+        """Record `client`'s consent to message `peer`. Returns how the two stand now."""
+        me, them = self._pair(client, peer)
+        verdict = permitted(me, them, set())
+        if verdict.reason == EXTERNAL:
+            raise Refused(verdict)
+        with self._lock:
+            self._db.execute('INSERT OR IGNORE INTO consents (granter, peer, created_at) VALUES (?, ?, ?)',
+                             (client, peer, self._clock()))
+        return relation(me, them, self.consents())
+
+    def withdraw(self, client, peer):
+        """Withdraw `client`'s consent to message `peer`. Returns how the two stand now."""
+        me, them = self._pair(client, peer)
+        with self._lock:
+            self._db.execute('DELETE FROM consents WHERE granter = ? AND peer = ?', (client, peer))
+        return relation(me, them, self.consents())
+
+    def directory(self):
+        """This registry's clients and consents, for a base to keep its copy of the cloud's."""
+        return {'clients': [{**principal.party.to_json(), 'home': principal.home} for principal in self.list()
+                            if principal.role is Role.CLIENT],
+                'consents': [{'granter': granter, 'peer': peer} for granter, peer in sorted(self.own_consents())]}
+
+    def replace_cloud_copy(self, parties, consents):
+        """Replace a base's copy of the cloud's clients (Parties) and consents ((granter, peer) pairs)."""
+        if not self.at_base:
+            raise RegistryError('only a base keeps a copy of the cloud\'s directory')
+        with self._lock:
+            self._db.execute('BEGIN IMMEDIATE')
+            try:
+                self._db.execute('DELETE FROM cloud_clients')
+                self._db.execute('DELETE FROM cloud_consents')
+                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service) VALUES (?, ?, ?, ?)',
+                                     [(p.name, p.customer, int(p.external), int(p.service)) for p in parties])
+                self._db.executemany('INSERT INTO cloud_consents (granter, peer) VALUES (?, ?)', sorted(consents))
+            except BaseException:
+                self._db.execute('ROLLBACK')
+                raise
+            self._db.execute('COMMIT')
+
+    def _unknown(self, name):
+        if self.at_base:
+            return f'{name} 不在這個基地的名冊上；基地的名冊副本可能還沒從雲端同步過來'
+        return f'{name} 沒有登記在平台上'
+
+    def _party(self, name):
+        party = self.party(name)
+        if party is None:
+            raise RegistryError(self._unknown(name))
+        return party
+
+    def _pair(self, client, peer):
+        if client == peer:
+            raise RegistryError('a client always reaches itself; it needs no consent')
+        return self._party(client), self._party(peer)
 
     def _existing(self, name):
         principal = self.get(name)
@@ -202,6 +406,10 @@ class KeyDirectory:
         return [_published(row) for row in rows]
 
 
+def _cloud_party(row):
+    return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']))
+
+
 def _published(row):
     return PublishedKey(row['name'], bytes(row['public_key']), row['updated_at'])
 
@@ -215,6 +423,9 @@ class Action(Enum):
     PUBLISH_KEY = 'publish_key'  # set a client's public key; `sender` names the client
     READ_KEY = 'read_key'        # look up one client's public key
     LIST_KEYS = 'list_keys'      # every public key, for a base to keep its copy of the directory
+    RELAY_RECEIPT = 'relay_receipt'  # submit a RECEIPT, which only relays and gateways make
+    CONTACTS = 'contacts'        # list a client's contacts, give or withdraw its consents; `sender` names it
+    DIRECTORY = 'directory'      # every client and consent, for a base to keep its copy
 
 
 def acts_for(principal, client, home_of):
@@ -255,8 +466,16 @@ def _read_key(p, sender, recipient, home_of):
     return True
 
 
-def _list_keys(p, sender, recipient, home_of):
+def _bases_and_operators(p, sender, recipient, home_of):
     return p.role in (Role.BASE, Role.OPERATOR)
+
+
+def _relay_receipt(p, sender, recipient, home_of):
+    return p.role is Role.BASE
+
+
+def _contacts(p, client, recipient, home_of):
+    return acts_for(p, client, home_of)
 
 
 # A base submits and uploads for any sender, because it relays messages from clients homed at other
@@ -264,4 +483,5 @@ def _list_keys(p, sender, recipient, home_of):
 # seal (#97).
 RULES = {Action.SUBMIT: _submit, Action.COLLECT: _collect, Action.READ: _read, Action.UPLOAD: _upload,
          Action.OPERATE: _operate, Action.PUBLISH_KEY: _publish_key, Action.READ_KEY: _read_key,
-         Action.LIST_KEYS: _list_keys}
+         Action.LIST_KEYS: _bases_and_operators, Action.RELAY_RECEIPT: _relay_receipt, Action.CONTACTS: _contacts,
+         Action.DIRECTORY: _bases_and_operators}

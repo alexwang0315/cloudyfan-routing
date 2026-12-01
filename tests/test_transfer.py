@@ -264,3 +264,18 @@ def test_a_leftover_part_file_that_does_not_match_is_downloaded_again_from_the_s
     bob.fetch(envelope, target)
     assert sha256_of(target) == info.sha256
     assert portal.transfers.record(manifest.transfer_id)['downloads'] == 3
+
+
+@pytest.mark.parametrize('field', ['sender', 'recipient', 'created_at'])
+def test_a_manifest_under_a_message_header_that_does_not_match_it_is_refused(tmp_path, field):
+    import dataclasses
+
+    from support import opaque_manifest
+
+    source = tmp_path / 'f.bin'
+    source.write_bytes(b'x' * 100)
+    manifest = opaque_manifest(source, '甲', '乙', created_at=1000)
+    changed = {'sender': '丙', 'recipient': '丙', 'created_at': 2000}[field]
+    moved = dataclasses.replace(manifest.envelope(), **{field: changed})
+    with pytest.raises(TransferError, match='header'):
+        Manifest.from_envelope(moved)

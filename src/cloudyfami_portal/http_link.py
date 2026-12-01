@@ -17,6 +17,7 @@ from .connectivity import Connectivity, Mode
 from .envelope import Envelope, EnvelopeError, Kind
 from .identity import Action, NotAllowed, RegistryError
 from .keys import KeyChanged, NoKey, UnknownPeer
+from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, SealError, open_chunk, open_sealed, seal, seal_chunk
 from .transfer import (
@@ -92,6 +93,13 @@ def _public_key(data):
         raise BadRequest('body must be {"public_key": "<base64 of the raw X25519 public key>"}') from exc
 
 
+def _consent_reply(client, peer, consented, relation):
+    note = RELATION_TEXT[relation]
+    if consented and relation in (SAME_HOUSEHOLD, SERVICE):
+        note += '；這個同意目前沒有作用'
+    return {'client': client, 'peer': peer, 'consented': consented, 'relation': relation, 'note': note}
+
+
 def _bearer(header):
     scheme, _, token = (header or '').partition(' ')
     return token.strip() if scheme.lower() == 'bearer' else None
@@ -147,11 +155,14 @@ def _handler(relay, transfers, registry, access_log):
         def do_PUT(self):
             self._dispatch('PUT')
 
+        def do_DELETE(self):
+            self._dispatch('DELETE')
+
         def _dispatch(self, method):
             url = parse.urlsplit(self.path)
             parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
             query = parse.parse_qs(url.query)
-            principal = None
+            principal = refused = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
@@ -165,6 +176,9 @@ def _handler(relay, transfers, registry, access_log):
                 status, payload = 401, {'error': str(exc), 'code': 'unauthorized'}
             except NotAllowed as exc:
                 status, payload = 403, {'error': str(exc), 'code': 'forbidden'}
+            except Refused as exc:
+                refused = exc.verdict.reason
+                status, payload = 403, {'error': str(exc), 'code': 'not_permitted', 'reason': refused}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -182,9 +196,12 @@ def _handler(relay, transfers, registry, access_log):
                 body, content_type = json.dumps(payload, ensure_ascii=False).encode('utf-8'), \
                     'application/json; charset=utf-8'
             if access_log is not None:
-                access_log.write({'at': time.time(), 'ip': _client_address(self), 'method': method,
-                                  'path': parse.unquote(url.path), 'status': status,
-                                  'principal': principal.name if principal else None})
+                record = {'at': time.time(), 'ip': _client_address(self), 'method': method,
+                          'path': parse.unquote(url.path), 'status': status,
+                          'principal': principal.name if principal else None}
+                if refused:
+                    record['not_permitted'] = refused
+                access_log.write(record)
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
@@ -195,6 +212,13 @@ def _handler(relay, transfers, registry, access_log):
             def allow(action, sender=None, recipient=None):
                 registry.check(principal, action, sender=sender, recipient=recipient)
 
+            def allow_submit(kind, sender, recipient):
+                # Receipts are the platform's own bookkeeping about a message already let through.
+                if kind is Kind.RECEIPT:
+                    allow(Action.RELAY_RECEIPT, sender, recipient)
+                    return
+                allow(Action.SUBMIT, sender, recipient)
+
             match method, parts:
                 case 'GET', ['health']:
                     return 200, {'ok': True}
@@ -202,7 +226,7 @@ def _handler(relay, transfers, registry, access_log):
                     return 200, _Page(CONSOLE.read_bytes())
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
-                    allow(Action.SUBMIT, envelope.sender, envelope.recipient)
+                    allow_submit(envelope.kind, envelope.sender, envelope.recipient)
                     return 200, {'state': relay.submit(envelope, LINK).value}
                 case 'GET', ['v1', 'messages', message_id]:
                     message_id, wait = _message_id(message_id), _wait(query)
@@ -243,9 +267,21 @@ def _handler(relay, transfers, registry, access_log):
                 case 'GET', ['v1', 'keys']:
                     allow(Action.LIST_KEYS)
                     return 200, {'keys': [published.to_json() for published in registry.keys.list()]}
+                case 'GET', ['v1', 'contacts', client]:
+                    allow(Action.CONTACTS, client)
+                    return 200, registry.contacts(client)
+                case 'PUT', ['v1', 'contacts', client, peer]:
+                    allow(Action.CONTACTS, client)
+                    return 200, _consent_reply(client, peer, True, registry.consent(client, peer))
+                case 'DELETE', ['v1', 'contacts', client, peer]:
+                    allow(Action.CONTACTS, client)
+                    return 200, _consent_reply(client, peer, False, registry.withdraw(client, peer))
+                case 'GET', ['v1', 'directory']:
+                    allow(Action.DIRECTORY)
+                    return 200, registry.directory()
                 case 'POST', ['v1', 'transfers'] if transfers:
                     manifest = Manifest.from_json(self._json())
-                    allow(Action.SUBMIT, manifest.sender, manifest.recipient)
+                    allow_submit(Kind.TRANSFER, manifest.sender, manifest.recipient)
                     return 200, transfers.create(manifest, LINK)
                 case 'GET', ['v1', 'transfers', transfer_id] if transfers:
                     transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)

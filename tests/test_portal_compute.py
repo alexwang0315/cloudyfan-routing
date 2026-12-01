@@ -76,7 +76,8 @@ def no_real_network(monkeypatch):
 @pytest.fixture
 def link(tmp_path):
     """本機平台；``link.client(名稱)`` 第一次用到某個名稱時先登記成客戶端、拿到憑證，並產生金鑰、
-    把公鑰登記到平台（端對端加密，#97），之後送出的訊息都封裝、收到的都拆封。"""
+    把公鑰登記到平台（端對端加密，#97），之後送出的訊息都封裝、收到的都拆封。
+    ``mrc`` 登記成平台服務，其他客戶端都放在同一戶，才能互傳（通訊許可，#98）。"""
     relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
     registry = Registry(tmp_path / 'portal.sqlite3')
     server = HttpLink(relay, registry=registry).start()
@@ -84,7 +85,8 @@ def link(tmp_path):
 
     def client(name):
         if name not in tokens:
-            tokens[name] = registry.add(name, Role.CLIENT)
+            household = {'service': True} if name == 'mrc' else {'customer': '測試戶'}
+            tokens[name] = registry.add(name, Role.CLIENT, **household)
             stores[name] = KeyStore(tmp_path / 'state', name)
             stores[name].create()
             registry.keys.put(name, stores[name].public_key)

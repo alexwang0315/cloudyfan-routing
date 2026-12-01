@@ -120,6 +120,9 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 
 - 平台要憑證（#96）：營運者先用平台的 `admin add` 登記 `mrc`（以及 `scout-compute` 等算力端）並發憑證；
   憑證用 `--token-file` 或環境變數 `CLOUDYFAMI_PORTAL_TOKEN` 給，不接受寫在指令列上（會出現在 `ps`）。
+- 平台有通訊許可（#98）之後，不同戶的客戶端要雙方同意才能互傳。`mrc` 要登記成平台服務（`admin add mrc --service`，
+  已登記的用 `admin set mrc --service`），誰都能問它、它也能轉給任何一戶的本機算力端；沒標成服務時，
+  提問者和算力端都會被平台擋下。`scout-compute` 算住戶自己那一戶（`--customer <戶名>`），不標成服務。
 
 - 預設 `--spend-cap 0`：設定檔裡的付費模型永遠不會被選上，不花錢；但設定檔有 Anthropic／OpenRouter 模型時，
   啟動仍要給金鑰（`--anthropic-key-file`、`--anthropic-env-file`＋`--anthropic-env-name`，OpenRouter 同理）。

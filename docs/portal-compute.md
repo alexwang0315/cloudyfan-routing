@@ -92,7 +92,7 @@ launchctl bootout gui/$(id -u)/com.cloudyfan.mrc-portal
 
 平台程式的路徑由平台那條線管理（目前固定在 `~/.local/share/cloudyfami-portal/app/9bb5194`），
 正式平台換版時一起改 `PYTHONPATH`。第一行是重開、第二行是停用（要恢復就 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`）。
-第一次啟動約要 1 分鐘。目前程式取自工作副本 `.scratch/mrc-portal-compute/cloudyfan-mrc`；合併進 `core/main` 後要改指向主工作目錄。
+第一次啟動約要 1 分鐘。程式取自主工作目錄 `/Volumes/MacData/CloudyFan/cloudyfan-mrc`（`main`），MRC 更新後在那裡快轉再重開即可。
 平台（8790）與 Cloudflare 通道本身不是 launchd，Mac 重開後要它們先起來，`mrc` 才連得上（`mrc` 會自己重試）。
 
 ## 本機算力端廠商（`PortalWorkerVendor`）

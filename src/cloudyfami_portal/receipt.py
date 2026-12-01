@@ -99,6 +99,8 @@ def signing_key(path):
             with os.fdopen(fd, 'wb') as handle:
                 handle.write(new_key().private_bytes(
                     serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()))
+                handle.flush()
+                os.fsync(handle.fileno())
             os.link(staging, path)
         except FileExistsError:
             pass

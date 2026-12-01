@@ -439,8 +439,7 @@ class Base:
         Anyone on the air can send a copy under an id they overheard; one that is not kept must not stop
         the real message."""
         if envelope.kind is Kind.RECEIPT:
-            self._receipt(envelope, via, hops)
-            return True
+            return self._receipt(envelope, via, hops)
         if self.relay.exists(envelope.message_id):
             record = self.relay.status(envelope.message_id)
             if via == 'lora' and ((record['sender'], record['recipient']) != (envelope.sender, envelope.recipient)
@@ -535,13 +534,14 @@ class Base:
         return 'any base', list(keys.values())
 
     def _receipt(self, receipt, via, hops):
+        """False for a receipt that does not verify, so a forged one does not take the real one's id."""
         signer, keys = self._signers(receipt.sender)
         verified = receipts.read(receipt, keys, research=self.research)
         if verified is None:
             # Not acted on and not carried on. Nothing in the entry says which message it named.
             why = f'{signer} did not sign it' if keys else f'no key for {signer} under base_keys'
             self._record(None, 'discarded', f'a receipt via {via}: {why}')
-            return
+            return False
         original = verified.original
         try:
             record = self.relay.status(original)
@@ -564,13 +564,14 @@ class Base:
                 pass
             self._record(receipt, 'receipt', f'for {original.hex()[:8]} via {via}')
         if self.is_local(receipt.recipient) or self.relay.exists(receipt.message_id):
-            return
+            return True
         if via == 'lora' and hops <= 1:
-            return
+            return True
         if self._for_others(receipt) and not self.config.relay_for_others:
-            return
+            return True
         self.relay.submit(receipt, via)
         self._remember_hops(receipt.message_id, hops - 1 if via == 'lora' else self.config.max_hops)
+        return True
 
     def _remember_hops(self, message_id, hops):
         with self.relay.transaction() as db:

@@ -848,12 +848,39 @@ def test_a_signed_receipt_between_the_longest_names_fits_one_lora_packet():
     assert 1 + len(receipt.to_compact(limit=None)) <= SEGMENT_BYTES
 
 
+def test_a_forged_receipt_does_not_take_the_id_of_the_real_one(tmp_path):
+    """#109 final review: a forged receipt sent first under the real receipt's id must not stop it."""
+    relay = Relay(tmp_path / '甲基地.sqlite3')
+    carols_base, mallory = receipts.new_key(), receipts.new_key()
+    try:
+        base = Base(BaseConfig('甲基地', {'alice': '甲基地', 'carol': '丙基地'},
+                               base_keys={'丙基地': receipts.public_bytes(carols_base)}),
+                    relay, Transfers(relay, tmp_path / 'spool'), lora=LoRaLink('甲基地'))
+        sent = Envelope.new('alice', 'carol', '給 carol')
+        relay.submit(sent, 'http')
+        relay.claim('carol', 'forward')
+        real = _receipt(carols_base, sent)
+        forged = _receipt(mallory, sent)
+        forged = Envelope(real.message_id, forged.sender, forged.recipient, forged.created_at, Kind.RECEIPT,
+                          forged.body)
+        air = LoRaLink('空中')
+        channel = Channel([air, base.lora], LossyAir(random.Random(0)))
+        for envelope in (forged, real):
+            air.send(envelope, channel.now, hops=3)
+            channel.run_until_idle()
+        assert relay.status(sent.message_id)['state'] == 'acked'
+    finally:
+        relay.close()
+
+
 def test_receipts_forged_over_the_air_are_neither_believed_nor_carried(tmp_path, nets):
     net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地')],
                homes={'alice': '甲基地', 'carol': '丙基地'})
     attacker = LoRaLink('mallory')
     net.channel.links.append(attacker)
     net.channel.neighbors['mallory'] = {'甲基地', '乙基地'}
+    for name in ('甲基地', '乙基地'):
+        net.channel.neighbors[name].add('mallory')
     sent = net.send('甲基地', 'alice', 'carol', '丙基地收不到，但有人假冒它')
     net.run_until(lambda: net.bases['乙基地'].relay.exists(sent.message_id))
     mallory = receipts.new_key()

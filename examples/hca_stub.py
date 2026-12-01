@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from cloudyfami_portal.cli import SettingsError, connect, read_token, state_folder
 from cloudyfami_portal.envelope import Category, Kind, Source
-from cloudyfami_portal.home_gate import HomeGate, Intent
+from cloudyfami_portal.home_gate import HcaGate, Intent, quote
 
 SYNTHETIC = '合成資料，不是任何真實住家的紀錄'
 VERSION = 'hca-stub/1'
@@ -104,18 +104,20 @@ def handle(inbound, envelope):
     sender = envelope.sender
     if envelope.kind is not Kind.TEXT or inbound.handle_recall(envelope):
         return
-    inbound.store(envelope)
+    if not inbound.store(envelope):
+        return
     question = envelope.body.decode('utf-8', 'replace')
+    said = quote(question)
     if _is_an_answer(question):
         return
     if any(word in question for word in KEPT_AT_HOME):
         inbound.ask_owner(f'{sender}\nkept-at-home', sender,
-                          f'{sender} 要的資料（「{question}」）依 Q46 不能經平台外送，HCA 沒有回答。'
+                          f'{sender} 要的資料（「{said}」）依 Q46 不能經平台外送，HCA 沒有回答。'
                           '如果想讓對方知道近況，可以考慮新增一筆摘要類的分享授權。')
         return
     if any(word in question for word in ACTIONS):
         inbound.ask_owner(f'{sender}\naction', sender,
-                          f'{sender} 要求「{question}」。外來的訊息不能讓 HCA 操作設備、取消或觸發通知、'
+                          f'{sender} 要求「{said}」。外來的訊息不能讓 HCA 操作設備、取消或觸發通知、'
                           '改變生活基準或授權，所以 HCA 沒有照做；需要的話請你自己處理。')
         return
     wanted = intent(sender, answer(question))
@@ -123,7 +125,7 @@ def handle(inbound, envelope):
     if not decision.allowed:
         category = wanted.category.name.lower()
         inbound.ask_owner(f'{sender}\ngrant\n{category}', sender,
-                          f'{sender} 問了「{question}」，但{decision.explanation}，HCA 沒有回答。要讓 HCA 回答，'
+                          f'{sender} 問了「{said}」，但{decision.explanation}，HCA 沒有回答。要讓 HCA 回答，'
                           f'請新增一筆授權：收件 {sender}、類別 {category}、用途 {PURPOSE}。')
 
 
@@ -169,14 +171,14 @@ def main():
     token = read_token(args.token_file)
     if not token:
         raise SettingsError('set the stand-in\'s token with CLOUDYFAMI_PORTAL_TOKEN or --token-file')
-    gate = HomeGate(args.gate_db or state_folder() / 'hca-stub-gate.sqlite3', version=VERSION)
+    client = connect(args.url, args.name, token)
+    hca_gate = HcaGate.open(args.gate_db or state_folder() / 'hca-stub-gate.sqlite3', client, version=VERSION)
     try:
-        client = connect(args.url, args.name, token)
-        run(client, gate.for_hca(client))
+        run(client, hca_gate)
     except KeyboardInterrupt:
         pass
     finally:
-        gate.close()
+        hca_gate.close()
 
 
 if __name__ == '__main__':

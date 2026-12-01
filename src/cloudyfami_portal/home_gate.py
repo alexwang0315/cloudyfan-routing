@@ -43,13 +43,14 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import Category, EnvelopeError, Label, Provenance, Source, check_name
-from .http_link import NotPermitted, PortalError, PortalUnreachable
-from .keys import KeyStoreError
+from .http_link import NotPermitted, PortalUnreachable
 
 RECALL_REQUEST = 'cloudyfami.recall.request'
 RECALL_REPORT = 'cloudyfami.recall.report'
 MAX_GRANT_DAYS = 3650
-MAX_QUESTION_CHARS = 500
+MAX_QUESTION_CHARS = 1000
+MAX_QUOTE_CHARS = 200
+SCHEMA_VERSION = 1
 MAX_REPORTED_DELETIONS = 10**9
 
 _SCHEMA = ('''
@@ -116,8 +117,7 @@ CREATE TABLE IF NOT EXISTS owner_questions (
 ''')
 
 # Recall states of a revoked grant.
-PENDING, REQUESTED, CONFIRMED, CANNOT_RECALL, NOT_PERMITTED = (
-    'pending', 'requested', 'confirmed', 'cannot_recall', 'not_permitted')
+PENDING, REQUESTED, CONFIRMED, CANNOT_RECALL = 'pending', 'requested', 'confirmed', 'cannot_recall'
 
 
 class GateError(ValueError):
@@ -218,9 +218,10 @@ def decide(intent, grants, members, now):
     return Decision(True, None, candidates[0].id)
 
 
-def _plain(text, limit=MAX_QUESTION_CHARS):
-    """Text from someone else, safe to show the owner: no control characters, at most `limit` characters."""
-    text = ''.join(ch if ch.isprintable() or ch == '\n' else ' ' for ch in text)
+def quote(text, limit=MAX_QUOTE_CHARS):
+    """Someone else's words, safe to put in a question for the owner: on one line, without control
+    characters, at most `limit` characters."""
+    text = ''.join(ch if ch.isprintable() else ' ' for ch in text)
     return text if len(text) <= limit else text[:limit] + '…'
 
 
@@ -233,8 +234,15 @@ class _Store:
         self.lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
+        version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        has_tables = self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'grants'").fetchone()
+        if has_tables and version != SCHEMA_VERSION:
+            self.db.close()
+            raise GateError(f'{path} 是舊版權限閘的資料庫（版本 {version}，需要 {SCHEMA_VERSION}）；'
+                            '研究階段的資料請改用新的檔案')
         for statement in _SCHEMA:
             self.db.execute(statement)
+        self.db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
 
     @contextmanager
     def transaction(self):
@@ -243,7 +251,8 @@ class _Store:
             try:
                 yield self.db
             except BaseException:
-                self.db.execute('ROLLBACK')
+                if self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
                 raise
             self.db.execute('COMMIT')
 
@@ -279,6 +288,17 @@ class _Store:
 
     def label(self, source):
         return Label(Category.GENERAL, Provenance(source, int(self.clock()), self.version))
+
+    def ask_owner(self, db, key, sender, text):
+        """Queue a question for the owner inside the caller's transaction, unless the same request
+        (`key`) is still waiting for them. Returns whether it was queued."""
+        if db.execute('SELECT 1 FROM owner_questions WHERE key = ? AND answered_at IS NULL', (key,)).fetchone():
+            return False
+        text = quote(text, MAX_QUESTION_CHARS)
+        db.execute('INSERT INTO owner_questions (key, asked_at, sender, text) VALUES (?, ?, ?, ?)',
+                   (key, self.clock(), sender, text))
+        self.audit(db, 'asked_owner', recipient=sender, detail=key.split('\n')[-1])
+        return True
 
 
 class HomeGate:
@@ -391,6 +411,15 @@ class HcaGate:
         self._store, self._client = store, client
         self._reported = set()
 
+    @classmethod
+    def open(cls, path, client, *, version, clock=time.time):
+        """The HCA side alone, for the HCA program, which never holds a `HomeGate`."""
+        return cls(_Store(path, version, clock), client)
+
+    def close(self):
+        with self._store.lock:
+            self._store.db.close()
+
     @property
     def inbound(self):
         return Inbound(self)
@@ -431,9 +460,10 @@ class HcaGate:
         """For each revoked grant whose recall is pending: ask the recipient to delete what it got if it
         is another household's HCA, otherwise record that nothing can be recalled.
 
-        An unreachable portal ends the round; the rest wait for the next call. A portal that refuses
-        because the two no longer may message each other ends that recall. Any other failure leaves it
-        pending. Each failure is audited once per grant, not on every round."""
+        An unreachable portal ends the round; the rest wait for the next call. Any other failure leaves
+        that recall pending and goes on to the next. A portal that refuses because the two no longer may
+        message each other also leaves it pending, and asks the owner once: the recall goes out by
+        itself if messaging is allowed again. Each failure is audited once per grant, not every round."""
         store = self._store
         for grant in store.grants():
             if grant.recall != PENDING:
@@ -445,25 +475,32 @@ class HcaGate:
                     body = json.dumps({'type': RECALL_REQUEST, 'v': 1, 'category': grant.category.name.lower()})
                     sent = self._client.send(grant.recipient, body, label=store.label(Source.STATED))
             except PortalUnreachable as error:
-                self._report_once(grant, 'recall_pending', f'portal unreachable: {error}')
+                self._report_once(grant, 'recall_pending', error)
                 return
             except NotPermitted as error:
-                self._settle_recall(grant, NOT_PERMITTED, None, 'recall_not_permitted',
-                                    f'刪除要求送不出去：平台不讓兩邊互傳了（{error.reason}）')
+                if self._report_once(grant, 'recall_not_permitted', error):
+                    with store.transaction() as db:
+                        store.ask_owner(db, f'{grant.recipient}\nrecall-not-permitted\n{grant.id}', grant.recipient,
+                                        f'授權 #{grant.id} 撤銷了，但平台現在不讓你家和 {grant.recipient} 互傳'
+                                        f'（{error.reason}），要求對方刪除資料的訊息送不出去，對方存的還在。'
+                                        '如果要對方刪，請暫時恢復互傳，等這筆的狀態變成已要求或已確認後再收回。')
                 continue
-            except (PortalError, KeyStoreError) as error:
-                self._report_once(grant, 'recall_pending', f'{type(error).__name__}: {error}')
+            except Exception as error:  # noqa: BLE001 - one bad recall must not hold up the others
+                self._report_once(grant, 'recall_pending', error)
                 continue
             if is_hca:
                 self._settle_recall(grant, REQUESTED, sent.id, 'recall_requested', None)
             else:
                 self._settle_recall(grant, CANNOT_RECALL, None, 'cannot_recall', '收件者不是 HCA，送出的資料收不回來')
 
-    def _report_once(self, grant, event, detail):
-        if (grant.id, detail) not in self._reported:
-            self._reported.add((grant.id, detail))
-            self._store.record(event, recipient=grant.recipient, category=grant.category, grant_id=grant.id,
-                               detail=detail)
+    def _report_once(self, grant, event, error):
+        """Audit a failure of this grant's recall the first time this kind of failure happens."""
+        if (grant.id, event, type(error)) in self._reported:
+            return False
+        self._reported.add((grant.id, event, type(error)))
+        self._store.record(event, recipient=grant.recipient, category=grant.category, grant_id=grant.id,
+                           detail=f'{type(error).__name__}: {error}')
+        return True
 
     def _settle_recall(self, grant, state, request_id, event, detail):
         with self._store.transaction() as db:
@@ -481,13 +518,16 @@ class Inbound:
 
     def store(self, envelope):
         """Keep the message apart from the household's manual, baseline and long-term memory. One the
-        sender already recalled (sent before its recall) is not kept. Returns whether it was kept."""
+        sender already recalled (written no later than its recall, by the sender's own clock) is dropped
+        and audited. Returns whether it was kept; a handler must not use one that was not."""
         label = envelope.label
         category = label and label.category.name.lower()
         with self._store.transaction() as db:
             recalled = db.execute('SELECT 1 FROM recalls_honoured WHERE sender = ? AND category = ? AND before >= ?',
                                   (envelope.sender, category, envelope.created_at)).fetchone()
             if recalled:
+                self._store.audit(db, 'foreign_dropped', recipient=envelope.sender, message_id=envelope.id,
+                                  detail='寄件者已要求刪除這個類別、在這之前寫的訊息')
                 return False
             db.execute(
                 'INSERT OR IGNORE INTO foreign_messages (id, sender, received_at, created_at, category, source, body)'
@@ -498,14 +538,9 @@ class Inbound:
 
     def ask_owner(self, key, sender, text):
         """Queue one question for the owner, unless the same request (`key`) is still waiting for them.
-        `text` is shown as plain text, without control characters and cut short."""
+        Put anyone else's words in `text` through `quote` first."""
         with self._store.transaction() as db:
-            if db.execute('SELECT 1 FROM owner_questions WHERE key = ? AND answered_at IS NULL', (key,)).fetchone():
-                return False
-            db.execute('INSERT INTO owner_questions (key, asked_at, sender, text) VALUES (?, ?, ?, ?)',
-                       (key, self._store.clock(), sender, _plain(text)))
-            self._store.audit(db, 'asked_owner', recipient=sender, detail=key.split('\n')[-1])
-        return True
+            return self._store.ask_owner(db, key, sender, text)
 
     def answer(self, original, intent):
         """Answer `original` with `intent`, through the gate. Returns the Decision."""

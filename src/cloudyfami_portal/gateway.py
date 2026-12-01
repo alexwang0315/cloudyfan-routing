@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, Kind
-from .http_link import PortalClient, PortalUnreachable
+from .http_link import Forbidden, PortalClient, PortalUnreachable, Unauthorized
 from .lora_link import RefusedOnLink
 from .relay import Conflict, DeliveryPolicy, NotFound, State
 from .transfer import Manifest
@@ -101,6 +101,7 @@ class Base:
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = []
         self.now = 0
+        self._refused = set()
         with relay.transaction() as db:
             db.execute(_HOPS_TABLE)
         relay.settle_listeners.append(self._settled)
@@ -155,6 +156,9 @@ class Base:
                 self.connectivity = self.connectivity.observe(False)
                 self._record(envelope, 'held', f'cloud unreachable: {error}')
                 return
+            except (Unauthorized, Forbidden) as error:
+                self._record(envelope, 'held', f'cloud refused: {error}')
+                return
             self._record(envelope, 'forwarded', 'cloud')
             if envelope.kind is Kind.RECEIPT or self.config.home_of(recipient) == CLOUD:
                 self.relay.ack(recipient, envelope.message_id, CLOUD)
@@ -177,6 +181,13 @@ class Base:
             except PortalUnreachable:
                 self.connectivity = self.connectivity.observe(False)
                 return
+            except (Unauthorized, Forbidden) as error:
+                # One client the cloud will not let this base collect for must not hold up the others.
+                if client not in self._refused:
+                    self._refused.add(client)
+                    self._record(None, 'refused', f'cloud refused collecting for {client}: {error}')
+                continue
+            self._refused.discard(client)
             for envelope in incoming:
                 self._arrived(envelope, CLOUD, self.config.max_hops)
                 try:

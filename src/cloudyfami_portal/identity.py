@@ -129,8 +129,9 @@ class Registry:
         return [_principal(row) for row in rows]
 
     def home_of(self, client):
+        """The base acting for `client`. A disabled client has none, so its base is refused too."""
         principal = self.get(client)
-        return principal.home if principal else None
+        return principal.home if principal and not principal.disabled else None
 
     def check(self, principal, action, *, sender=None, recipient=None):
         """Raise NotAllowed unless `principal` may take `action` on a message between these parties."""

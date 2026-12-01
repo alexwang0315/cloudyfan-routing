@@ -359,3 +359,19 @@ def test_a_restarted_base_keeps_the_hop_count_of_a_message_it_relays(tmp_path):
             assert db.execute('SELECT COUNT(*) FROM base_hops').fetchone()[0] == 0
     finally:
         relay.close()
+
+
+def test_a_client_the_cloud_refuses_does_not_hold_up_the_others(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地'], edges=[], homes={'alice': '甲基地', 'carol': '甲基地', 'dave': 'cloud'},
+               uplinks=['甲基地'])
+    net.accounts.registry.disable('alice')
+    dave = net.accounts.client('dave')
+    dave.send('alice', '給已停用的 alice')
+    to_carol = dave.send('carol', '給 carol')
+    received = []
+    net.run_until(lambda: received.extend(net.take('甲基地', 'carol')) or received)
+    net.run(5)
+    assert received == [to_carol] and net.bases['甲基地'].online
+    refusals = [entry for entry in net.bases['甲基地'].log if entry['event'] == 'refused']
+    assert len(refusals) == 1 and 'alice' in refusals[0]['detail'] and '403' in refusals[0]['detail']
+    assert net.take('甲基地', 'alice') == []

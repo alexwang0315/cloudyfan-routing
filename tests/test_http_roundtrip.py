@@ -113,3 +113,13 @@ def test_requests_sharing_one_connection_do_not_leak_into_each_other(portal):
         assert json.loads(response.read())['state'] == 'acked'
     finally:
         connection.close()
+
+
+def test_the_web_console_is_served_at_the_root(portal):
+    from urllib import request
+
+    for path in ('/', '/console'):
+        with request.urlopen(portal + path) as response:
+            assert response.headers['Content-Type'] == 'text/html; charset=utf-8'
+            page = response.read().decode('utf-8')
+        assert '<title>Cloudyfami 平台主控台</title>' in page and "fetch(url, options)" in page

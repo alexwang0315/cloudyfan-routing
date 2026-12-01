@@ -20,8 +20,15 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, CHUNK_MAX)
 
 
+CONSOLE = Path(__file__).with_name('console.html')
+
+
 class BadRequest(ValueError):
     pass
+
+
+class _Page(bytes):
+    """An HTML page, as opposed to raw chunk bytes."""
 
 
 def _message_id(text):
@@ -116,7 +123,9 @@ def _handler(relay, transfers, access_log):
                 status, payload = 404, {'error': str(exc), 'code': 'not_found'}
             except Conflict as exc:
                 status, payload = 409, {'error': str(exc), 'code': 'conflict'}
-            if isinstance(payload, bytes):
+            if isinstance(payload, _Page):
+                body, content_type = payload, 'text/html; charset=utf-8'
+            elif isinstance(payload, bytes):
                 body, content_type = payload, 'application/octet-stream'
             else:
                 body, content_type = json.dumps(payload, ensure_ascii=False).encode('utf-8'), \
@@ -134,6 +143,8 @@ def _handler(relay, transfers, access_log):
             match method, parts:
                 case 'GET', ['health']:
                     return 200, {'ok': True}
+                case 'GET', [''] | ['console']:
+                    return 200, _Page(CONSOLE.read_bytes())
                 case 'POST', ['v1', 'messages']:
                     state = relay.submit(Envelope.from_json(self._json()), LINK)
                     return 200, {'state': state.value}

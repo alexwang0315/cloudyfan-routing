@@ -47,6 +47,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`status`、`log`、`clients`、`mcp` |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
 | `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
+| `console.html` | 網頁主控台：在瀏覽器當一個客戶端，只用上面的 HTTP 介面 |
 | `lora_link.py` | LoRa 這條鏈路：分段、重組、只補傳缺的段、優先順序、拒送過大的內容 |
 | `lora_sim.py` | 模擬的空中通道，會故意掉包、重複、亂序，可設定誰聽得到誰。不發射任何無線電 |
 | `gateway.py` | 基地角色：探測雲端、上下傳、斷網時經 LoRa 轉送、跳數上限、端對端回條 |
@@ -100,6 +101,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 
 | 方法與路徑 | 作用 |
 |---|---|
+| `GET /`、`GET /console` | 網頁主控台（見[使用說明](docs/usage.md)的「網頁主控台」） |
 | `GET /health` | 健康檢查 |
 | `POST /v1/messages` | 送出一則訊息 |
 | `GET /v1/messages/{id}?until=acked&wait=秒` | 查一則訊息的狀態與歷程；可等到指定狀態 |

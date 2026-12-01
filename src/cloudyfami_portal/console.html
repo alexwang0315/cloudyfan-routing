@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloudyfami 平台主控台</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --ink: #1d2430; --muted: #5f6b7a; --line: #dde2e8;
+  --accent: #2f6fdb; --accent-ink: #ffffff; --ok: #1f8a4c; --warn: #b26a00; --bad: #c23934;
+  --chip: #eef2f7; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161c; --card: #1b2028; --ink: #e6e9ee; --muted: #9aa5b3; --line: #2c333d;
+    --accent: #6b9cf0; --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f07070; --chip: #252c36;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+header { padding: 16px; border-bottom: 1px solid var(--line); background: var(--card); }
+header h1 { margin: 0; font-size: 19px; }
+header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+main { max-width: 1180px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; grid-template-columns: 1fr; }
+@media (min-width: 900px) { main { grid-template-columns: 1fr 1fr; } .wide { grid-column: 1 / -1; } }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+h2 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+h2 .hint { font-weight: normal; color: var(--muted); font-size: 13px; }
+label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 3px; }
+input[type=text], textarea, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--bg); color: var(--ink); font: inherit; }
+textarea { min-height: 80px; resize: vertical; }
+button { font: inherit; padding: 7px 14px; border-radius: 7px; border: 1px solid var(--accent); background: var(--accent);
+  color: var(--accent-ink); cursor: pointer; }
+button.ghost { background: transparent; color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--chip); font-size: 12px; color: var(--muted); }
+.chip.ok { color: var(--ok); } .chip.bad { color: var(--bad); } .chip.warn { color: var(--warn); }
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); font-size: 13px; }
+.tabs { display: flex; gap: 6px; margin-bottom: 4px; }
+.tabs button { padding: 4px 12px; }
+.list { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow: auto; }
+.msg { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.msg .meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }
+.msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
+.msg .row { margin-top: 4px; }
+.msg .row button { padding: 3px 10px; font-size: 13px; }
+.table-wrap { overflow-x: auto; max-height: 360px; overflow-y: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: normal; position: sticky; top: 0; background: var(--card); }
+progress { width: 100%; }
+pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 12px; background: var(--bg);
+  padding: 8px; border-radius: 7px; margin: 8px 0 0; max-height: 300px; overflow: auto; }
+.status-line { min-height: 1.4em; font-size: 13px; margin-top: 6px; }
+.status-line.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cloudyfami 平台主控台</h1>
+  <p>直接在瀏覽器當一個平台客戶端：傳訊息、傳檔案、收件、回覆，並查看誰在線上與傳送紀錄。
+     <span id="conn" class="chip">連線中…</span></p>
+</header>
+<main>
+  <section class="wide">
+    <h2>我的名稱 <span class="hint">在平台上代表你的客戶端名稱，例如「家人」或「甲」</span></h2>
+    <div class="row" style="margin-top:0">
+      <input type="text" id="me" placeholder="輸入名稱" style="max-width:260px" autocomplete="off">
+      <button id="listen">開始收件</button>
+      <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--ink)">
+        <input type="checkbox" id="autoAck" checked> 收到後自動回條</label>
+      <span id="listenState" class="chip">未收件</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>送出</h2>
+    <div class="tabs">
+      <button id="tabText">文字</button>
+      <button id="tabFile" class="ghost">檔案</button>
+    </div>
+    <label for="to">收件者</label>
+    <input type="text" id="to" list="clientNames" placeholder="對方的客戶端名稱" autocomplete="off">
+    <datalist id="clientNames"></datalist>
+    <div id="textPane">
+      <label for="text">內容</label>
+      <textarea id="text" placeholder="要傳的文字"></textarea>
+      <label for="kind">類型</label>
+      <select id="kind"><option value="text">文字訊息</option><option value="signal">短訊號（例如求助、平安）</option></select>
+      <label for="replyTo">回覆哪一則（選填，填了同一則只會回一次）</label>
+      <input type="text" id="replyTo" placeholder="原訊息代號" class="mono" autocomplete="off">
+      <div class="row"><button id="sendText">送出</button></div>
+    </div>
+    <div id="filePane" hidden>
+      <label for="file">檔案（每塊 1 MiB，逐塊核對雜湊值；瀏覽器端上限 200 MB）</label>
+      <input type="file" id="file">
+      <progress id="fileProgress" value="0" max="1" hidden></progress>
+      <div class="row"><button id="sendFile">上傳並送出</button></div>
+    </div>
+    <div id="sendStatus" class="status-line"></div>
+  </section>
+
+  <section>
+    <h2>收件匣 <span class="hint" id="inboxHint">按「開始收件」後，新訊息會出現在這裡</span></h2>
+    <div id="inbox" class="list"></div>
+  </section>
+
+  <section>
+    <h2>我送出的 <span class="hint">狀態：已排隊 → 已送達 → 已回條</span></h2>
+    <div id="outbox" class="list"></div>
+  </section>
+
+  <section>
+    <h2>誰在線上 <span class="hint">60 秒內有動靜算在線</span>
+      <button id="refreshClients" class="ghost" style="padding:2px 10px">重新整理</button></h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>名稱</th><th>狀態</th><th>最後出現</th><th>鏈路</th></tr></thead>
+      <tbody id="clients"></tbody></table></div>
+  </section>
+
+  <section class="wide">
+    <h2>傳送紀錄 <span class="hint">最近 100 筆狀態變化，新的在上面</span>
+      <button id="refreshLog" class="ghost" style="padding:2px 10px">重新整理</button></h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>時間</th><th>訊息</th><th>寄件 → 收件</th><th>類型</th><th>大小</th><th>狀態變化</th><th>鏈路</th></tr></thead>
+      <tbody id="log"></tbody></table></div>
+    <h2 style="margin-top:14px">檔案傳輸</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>開始</th><th>代號</th><th>狀態</th><th>大小</th><th>塊數</th><th>重傳</th><th>原因</th></tr></thead>
+      <tbody id="transfers"></tbody></table></div>
+  </section>
+
+  <section class="wide">
+    <h2>查一則訊息</h2>
+    <div class="row" style="margin-top:0">
+      <input type="text" id="lookupId" class="mono" placeholder="訊息代號（32 個十六進位字元）" style="max-width:420px" autocomplete="off">
+      <button id="lookup">查詢</button>
+    </div>
+    <pre id="lookupResult" hidden></pre>
+  </section>
+</main>
+
+<script>
+'use strict';
+const $ = (selector) => document.querySelector(selector);
+const encoder = new TextEncoder();
+const CHUNK = 1024 * 1024;
+const MAX_FILE = 200 * 1024 * 1024;
+const KIND_NAMES = { text: '文字', signal: '訊號', file: '小檔案', transfer: '檔案', receipt: '回條' };
+const STATE_NAMES = { queued: '已排隊', delivered: '已送達', acked: '已回條', expired: '已過期', failed: '失敗' };
+const TRANSFER_STATES = { uploading: '上傳中', queued: '待領取', done: '完成', expired: '已過期', failed: '失敗', rejected: '拒收' };
+
+// ---- bytes, hashes, ids ----
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const unhex = (text) => Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
+function toBase64(bytes) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+function fromBase64(text) {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+function randomId() { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return hex(bytes); }
+
+// Browsers only offer crypto.subtle on https or localhost; on a plain-http address use this instead.
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+function sha256Fallback(data) {
+  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const padded = new Uint8Array(Math.ceil((data.length + 9) / 64) * 64);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padded.length - 8, Math.floor(data.length / 0x20000000));
+  view.setUint32(padded.length - 4, (data.length * 8) >>> 0);
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = h;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  h.forEach((word, i) => outView.setUint32(i * 4, word));
+  return hex(out);
+}
+async function sha256(bytes) {
+  if (window.crypto && crypto.subtle) return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  return sha256Fallback(bytes);
+}
+// Same rule as Envelope.reply_to: the reply id depends only on what it answers.
+async function replyId(originalId, sender, recipient) {
+  const parts = [encoder.encode('cloudyfami-reply'), unhex(originalId), encoder.encode(sender), encoder.encode(recipient)];
+  const length = parts.reduce((sum, part) => sum + part.length, 0) + parts.length - 1;
+  const key = new Uint8Array(length);
+  let at = 0;
+  parts.forEach((part, i) => { if (i) at += 1; key.set(part, at); at += part.length; });
+  return (await sha256(key)).slice(0, 32);
+}
+
+// ---- small helpers ----
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString('zh-TW', { hour12: false });
+const sizeText = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) if (child != null) node.append(child);
+  return node;
+}
+function chip(text, tone = '') { return el('span', { class: `chip ${tone}` }, text); }
+function stateChip(state) {
+  const tone = state === 'acked' ? 'ok' : (state === 'expired' || state === 'failed') ? 'bad' : 'warn';
+  return chip(STATE_NAMES[state] || state, tone);
+}
+function say(text, bad = false) { const line = $('#sendStatus'); line.textContent = text; line.className = `status-line${bad ? ' bad' : ''}`; }
+function myName() {
+  const name = $('#me').value.trim();
+  if (!name) { $('#me').focus(); throw new Error('請先在上面填「我的名稱」'); }
+  if (name.includes('/') || encoder.encode(name).length > 64) throw new Error('名稱不能有「/」，也不能太長');
+  return name;
+}
+const path = (name) => encodeURIComponent(name);
+
+async function api(method, url, body) {
+  const options = { method, headers: {} };
+  if (body instanceof Uint8Array) { options.body = body; options.headers['Content-Type'] = 'application/octet-stream'; }
+  else if (body !== undefined) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
+  let response;
+  try { response = await fetch(url, options); }
+  catch (error) { setConnection(false); throw new Error('連不上平台'); }
+  setConnection(true);
+  if (!response.ok) {
+    let detail = response.statusText;
+    try { const data = await response.json(); detail = data.error || detail; if (data.code) detail = `${data.code}: ${detail}`; } catch (_) {}
+    const error = new Error(`${response.status} ${detail}`);
+    error.status = response.status;
+    throw error;
+  }
+  const type = response.headers.get('Content-Type') || '';
+  return type.includes('json') ? response.json() : new Uint8Array(await response.arrayBuffer());
+}
+function setConnection(ok) {
+  const conn = $('#conn');
+  conn.textContent = ok ? `已連上平台 ${location.host}` : '連不上平台';
+  conn.className = `chip ${ok ? 'ok' : 'bad'}`;
+}
+
+// ---- sending ----
+const outbox = new Map();
+function showSent(id, recipient, label) {
+  const state = el('span', {}, stateChip('queued'));
+  const card = el('div', { class: 'msg' },
+    el('div', { class: 'meta' }, `→ ${recipient}`, chip(label), el('span', { class: 'mono' }, id.slice(0, 8)), state),
+  );
+  $('#outbox').prepend(card);
+  outbox.set(id, state);
+  follow(id);
+}
+async function follow(id) {
+  for (let round = 0; round < 40; round++) {
+    try {
+      const record = await api('GET', `/v1/messages/${id}?until=acked&wait=25`);
+      outbox.get(id).replaceChildren(stateChip(record.state));
+      if (['acked', 'expired', 'failed'].includes(record.state)) return;
+    } catch (error) { await sleep(3000); }
+  }
+}
+async function sendText() {
+  const sender = myName();
+  const recipient = $('#to').value.trim();
+  if (!recipient) throw new Error('請填收件者');
+  const text = $('#text').value;
+  if (!text) throw new Error('內容是空的');
+  const original = $('#replyTo').value.trim().toLowerCase();
+  if (original && !/^[0-9a-f]{32}$/.test(original)) throw new Error('原訊息代號要是 32 個十六進位字元');
+  const body = encoder.encode(text);
+  const id = original ? await replyId(original, sender, recipient) : randomId();
+  const envelope = { id, sender, recipient, created_at: Math.floor(Date.now() / 1000), kind: $('#kind').value,
+    body: toBase64(body), size: body.length, sha256: await sha256(body) };
+  try {
+    await api('POST', '/v1/messages', envelope);
+  } catch (error) {
+    if (original && error.status === 409) { say('這一則已經回覆過了，平台只保留第一份回覆。'); return; }
+    throw error;
+  }
+  say(`已送出 ${id.slice(0, 8)}，等待對方回條。`);
+  showSent(id, recipient, KIND_NAMES[$('#kind').value]);
+  $('#text').value = '';
+  $('#replyTo').value = '';
+}
+async function sendFile() {
+  const sender = myName();
+  const recipient = $('#to').value.trim();
+  if (!recipient) throw new Error('請填收件者');
+  const file = $('#file').files[0];
+  if (!file) throw new Error('請選一個檔案');
+  if (file.size < 1) throw new Error('檔案是空的');
+  if (file.size > MAX_FILE) throw new Error('瀏覽器端一次最多 200 MB；更大的檔案請用命令列 send-file');
+  const progress = $('#fileProgress');
+  progress.hidden = false;
+  const data = new Uint8Array(await file.arrayBuffer());
+  const count = Math.ceil(data.length / CHUNK);
+  progress.max = count * 2;
+  progress.value = 0;
+  const chunks = [];
+  for (let i = 0; i < count; i++) {
+    say(`核對雜湊值 ${i + 1}/${count}`);
+    chunks.push(await sha256(data.subarray(i * CHUNK, (i + 1) * CHUNK)));
+    progress.value = i + 1;
+  }
+  const id = randomId();
+  const manifest = { id, sender, recipient, created_at: Math.floor(Date.now() / 1000), size: data.length,
+    sha256: await sha256(data), chunk_size: CHUNK, chunks, name: file.name };
+  const record = await api('POST', '/v1/transfers', manifest);
+  for (const [n, index] of record.missing.entries()) {
+    say(`上傳 ${n + 1}/${record.missing.length}`);
+    await api('PUT', `/v1/transfers/${id}/chunks/${index}`, data.slice(index * CHUNK, (index + 1) * CHUNK));
+    progress.value = count + n + 1;
+  }
+  progress.hidden = true;
+  say(`已送出檔案 ${file.name}（${sizeText(data.length)}），等待對方回條。`);
+  showSent(id, recipient, `檔案 ${file.name}`);
+}
+
+// ---- receiving ----
+let listening = false;
+let generation = 0;
+const shown = new Map();
+function ackedSet(name) {
+  try { return new Set(JSON.parse(localStorage.getItem(`cloudyfami-acked:${name}`) || '[]')); } catch (_) { return new Set(); }
+}
+function remember(name, id) {
+  const ids = [...ackedSet(name), id].slice(-500);
+  try { localStorage.setItem(`cloudyfami-acked:${name}`, JSON.stringify(ids)); } catch (_) {}
+}
+async function ack(name, message, card) {
+  await api('POST', `/v1/inbox/${path(name)}/${message.id}/ack`, {});
+  remember(name, message.id);
+  if (card) card.querySelector('.ackState').replaceChildren(chip('已回條', 'ok'));
+}
+function download(bytes, name) {
+  const url = URL.createObjectURL(new Blob([bytes]));
+  const link = el('a', { href: url, download: name }, `儲存 ${name}`);
+  return link;
+}
+async function fetchTransfer(manifest, status) {
+  const parts = [];
+  for (let index = 0; index < manifest.chunks.length; index++) {
+    let data;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      status.textContent = `下載 ${index + 1}/${manifest.chunks.length}`;
+      data = await api('GET', `/v1/transfers/${manifest.id}/chunks/${index}`);
+      if (await sha256(data) === manifest.chunks[index]) break;
+      data = null;
+    }
+    if (!data) throw new Error(`第 ${index + 1} 塊三次核對都不符`);
+    parts.push(data);
+  }
+  const whole = new Uint8Array(manifest.size);
+  let at = 0;
+  for (const part of parts) { whole.set(part, at); at += part.length; }
+  if (await sha256(whole) !== manifest.sha256) throw new Error('整個檔案的雜湊值不符');
+  return whole;
+}
+function render(name, message) {
+  const body = fromBase64(message.body);
+  const ackState = el('span', { class: 'ackState' }, chip('未回條', 'warn'));
+  const actions = el('div', { class: 'row' });
+  const card = el('div', { class: 'msg' },
+    el('div', { class: 'meta' }, `${message.sender} →`, chip(KIND_NAMES[message.kind] || message.kind),
+      clock(message.created_at), el('span', { class: 'mono' }, message.id.slice(0, 8)), ackState),
+  );
+  let ready = true;
+  if (message.kind === 'transfer') {
+    const manifest = JSON.parse(new TextDecoder().decode(body));
+    const status = el('span', { class: 'muted' });
+    card.append(el('div', { class: 'text' }, `檔案：${manifest.name || manifest.id}（${sizeText(manifest.size)}，${manifest.chunks.length} 塊）`));
+    ready = false;
+    actions.append(el('button', { onclick: async (event) => {
+      event.target.disabled = true;
+      try {
+        const bytes = await fetchTransfer(manifest, status);
+        status.replaceChildren('雜湊值一致 ', download(bytes, manifest.name || manifest.id));
+        if ($('#autoAck').checked) await ack(name, message, card);
+      } catch (error) { status.textContent = `下載失敗：${error.message}`; event.target.disabled = false; }
+    } }, '下載'), status);
+  } else if (message.kind === 'file') {
+    card.append(el('div', { class: 'text' }, '小檔案 '), download(body, `${message.id.slice(0, 8)}.bin`));
+  } else {
+    card.append(el('div', { class: 'text' }, new TextDecoder().decode(body)));
+  }
+  actions.append(
+    el('button', { class: 'ghost', onclick: () => {
+      $('#to').value = message.sender; $('#replyTo').value = message.id; showTab('text'); $('#text').focus();
+    } }, '回覆'),
+    el('button', { class: 'ghost', onclick: () => ack(name, message, card).catch((e) => say(e.message, true)) }, '回條'),
+  );
+  card.append(actions);
+  $('#inbox').prepend(card);
+  return { card, ready };
+}
+async function handle(name, message) {
+  if (message.kind === 'receipt') { await ack(name, message); return; }
+  if (ackedSet(name).has(message.id)) { await ack(name, message); return; }  // receipt was lost; no repeat
+  if (shown.has(message.id)) return;  // handed out again before we acknowledged it
+  const { card, ready } = render(name, message);
+  shown.set(message.id, card);
+  if (ready && $('#autoAck').checked) await ack(name, message, card);
+}
+async function listenLoop() {
+  const mine = ++generation;
+  const name = myName();
+  $('#listenState').textContent = `以「${name}」收件中`;
+  $('#listenState').className = 'chip ok';
+  $('#inboxHint').textContent = `收件者「${name}」`;
+  while (listening && mine === generation) {
+    try {
+      const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&limit=10`);
+      for (const message of data.messages) await handle(name, message);
+    } catch (error) {
+      $('#listenState').textContent = `收件中斷：${error.message}，3 秒後重試`;
+      $('#listenState').className = 'chip bad';
+      await sleep(3000);
+      if (listening && mine === generation) { $('#listenState').textContent = `以「${name}」收件中`; $('#listenState').className = 'chip ok'; }
+    }
+  }
+}
+function toggleListening() {
+  try {
+    if (listening) {
+      listening = false; generation++;
+      $('#listen').textContent = '開始收件';
+      $('#listenState').textContent = '未收件'; $('#listenState').className = 'chip';
+      return;
+    }
+    myName();
+    listening = true;
+    $('#listen').textContent = '停止收件';
+    listenLoop();
+  } catch (error) { say(error.message, true); }
+}
+
+// ---- overview ----
+async function refreshClients() {
+  const data = await api('GET', '/v1/clients');
+  $('#clients').replaceChildren(...data.clients.map((item) => el('tr', {},
+    el('td', {}, item.name), el('td', {}, chip(item.online ? '在線' : '離線', item.online ? 'ok' : '')),
+    el('td', {}, clock(item.last_seen)), el('td', {}, item.link))));
+  $('#clientNames').replaceChildren(...data.clients.map((item) => el('option', { value: item.name })));
+}
+async function refreshLog() {
+  const data = await api('GET', '/v1/transmissions');
+  $('#log').replaceChildren(...data.transmissions.slice().reverse().map((item) => el('tr', {},
+    el('td', {}, clock(item.at)), el('td', { class: 'mono' }, item.id.slice(0, 8)),
+    el('td', {}, `${item.sender} → ${item.recipient}`), el('td', {}, KIND_NAMES[item.kind] || item.kind),
+    el('td', {}, sizeText(item.size)),
+    el('td', {}, `${STATE_NAMES[item.from] || '—'} → ${STATE_NAMES[item.to] || item.to}`), el('td', {}, item.link))));
+  $('#transfers').replaceChildren(...data.transfers.slice().reverse().map((item) => el('tr', {},
+    el('td', {}, clock(item.started_at)), el('td', { class: 'mono' }, item.id.slice(0, 8)),
+    el('td', {}, TRANSFER_STATES[item.state] || item.state), el('td', {}, sizeText(item.size)),
+    el('td', {}, String(item.chunks)), el('td', {}, String(item.retransmissions)), el('td', {}, item.reason || ''))));
+}
+async function lookup() {
+  const id = $('#lookupId').value.trim().toLowerCase();
+  const out = $('#lookupResult');
+  out.hidden = false;
+  try {
+    const record = await api('GET', `/v1/messages/${id}`);
+    const lines = [`${record.sender} → ${record.recipient}，${KIND_NAMES[record.kind] || record.kind}，${sizeText(record.size)}`,
+      `目前：${STATE_NAMES[record.state] || record.state}（交付 ${record.attempts} 次）`, `sha256 ${record.sha256}`, '歷程：',
+      ...record.history.map((step) => `  ${clock(step.at)}  ${STATE_NAMES[step.state] || step.state}  [${step.link}]`)];
+    out.textContent = lines.join('\n');
+  } catch (error) { out.textContent = `查不到：${error.message}`; }
+}
+
+// ---- wiring ----
+function showTab(which) {
+  $('#textPane').hidden = which !== 'text';
+  $('#filePane').hidden = which !== 'file';
+  $('#tabText').className = which === 'text' ? '' : 'ghost';
+  $('#tabFile').className = which === 'file' ? '' : 'ghost';
+}
+function guarded(button, action) {
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await action(); } catch (error) { say(error.message, true); } finally { button.disabled = false; }
+  });
+}
+$('#tabText').addEventListener('click', () => showTab('text'));
+$('#tabFile').addEventListener('click', () => showTab('file'));
+guarded($('#sendText'), sendText);
+guarded($('#sendFile'), sendFile);
+guarded($('#refreshClients'), refreshClients);
+guarded($('#refreshLog'), refreshLog);
+guarded($('#lookup'), lookup);
+$('#listen').addEventListener('click', toggleListening);
+try { $('#me').value = localStorage.getItem('cloudyfami-me') || ''; } catch (_) {}
+$('#me').addEventListener('change', () => {
+  try { localStorage.setItem('cloudyfami-me', $('#me').value.trim()); } catch (_) {}
+  if (listening) { generation++; listenLoop(); }
+});
+api('GET', '/health').catch(() => {});
+refreshClients().catch(() => {});
+refreshLog().catch(() => {});
+setInterval(() => { refreshClients().catch(() => {}); refreshLog().catch(() => {}); }, 10000);
+</script>
+</body>
+</html>

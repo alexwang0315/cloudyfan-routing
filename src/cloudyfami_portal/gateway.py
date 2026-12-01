@@ -29,6 +29,15 @@ the base's next step (on its own thread, since a message may settle on an HTTP r
 settled before the base last stopped are forgotten when it starts. Should a copy arrive again later by
 another path, the base carries it again; the recipient's home keeps only one. The base's own event log
 and its LoRa link's are kept in memory, the latest LOG_LIMIT entries each.
+
+Relaying for other households (#103, ADR 0039 decision 2, rule 12): on by default, and the owner may
+switch it off (`relay_for_others`). A base carries only ciphertext for them, holds at most
+`others_max_messages` of their messages and `others_max_bytes` of their content at once, and puts them
+last on the air: its own short signals first, then the rest of its own, then everyone else's. Over LoRa,
+its own HCA still sends only structured short signals (Q52): anything else from it waits for the
+internet. When the base a message is for refuses it (one of its clients may not get it), that base
+sends back a refusal, a receipt marked REFUSED, so the bases holding the message stop sending it.
+Everything here is tried in the LoRa simulation only; no radio is used.
 """
 import threading
 from collections import deque
@@ -45,8 +54,8 @@ from .http_link import (
     PortalUnreachable,
     Unauthorized,
 )
-from .lora_link import RefusedOnLink
-from .permission import Party
+from .lora_link import Priority, RefusedOnLink
+from .permission import DISABLED, EXTERNAL, HCA_FILE, NO_CONSENT, Party
 from .relay import Conflict, DeliveryPolicy, NotFound, State
 from .transfer import Manifest, TransferError
 
@@ -57,6 +66,13 @@ DEFAULT_MAX_HOPS = 3
 BASE_POLICY = DeliveryPolicy(ack_timeout=120.0, max_attempts=50)
 # How long, in steps (about seconds), a sender the cloud rate limited waits before its next message goes.
 SLOWED_TICKS = 60
+REFUSED = b'R'
+# Refusals the recipient's base is sure of. Others (a name it has not synced yet, a research mismatch
+# that may be a setup mistake) may clear up, so the message is left to its usual retries instead.
+# A missing consent is sure only when it is the recipient's own: see `_refusal_is_final`.
+FINAL_REFUSALS = frozenset({EXTERNAL, HCA_FILE, DISABLED})
+DEFAULT_OTHERS_MAX_MESSAGES = 100
+DEFAULT_OTHERS_MAX_BYTES = 128 * 1024
 _HOPS_TABLE = 'CREATE TABLE IF NOT EXISTS base_hops (message_id BLOB PRIMARY KEY, hops INTEGER NOT NULL)'
 
 
@@ -67,12 +83,19 @@ class BaseConfig:
     name: str
     homes: dict = field(default_factory=dict)
     max_hops: int = DEFAULT_MAX_HOPS
+    relay_for_others: bool = True
+    others_max_messages: int = DEFAULT_OTHERS_MAX_MESSAGES
+    others_max_bytes: int = DEFAULT_OTHERS_MAX_BYTES
 
     def __post_init__(self):
         if self.name == CLOUD:
             raise ValueError(f'a base cannot be called {CLOUD!r}')
         if not 1 <= self.max_hops <= 255:
             raise ValueError('max_hops must be 1..255')
+        if not isinstance(self.relay_for_others, bool):
+            raise TypeError('relay_for_others must be true or false')
+        if self.others_max_messages < 1 or self.others_max_bytes < 1:
+            raise ValueError('others_max_messages and others_max_bytes must be at least 1')
 
     def home_of(self, client):
         return self.homes.get(client, CLOUD)
@@ -172,8 +195,8 @@ class Base:
         relay.settle_listeners.append(self._settled)
         if lora is not None:
             lora.on_message = self._from_lora
-        self._to_forget.extend(message_id for message_id, sender, recipient in relay.settled()
-                               if not self.is_local(sender) and not self.is_local(recipient))
+        self._to_forget.extend(item for item in relay.settled()
+                               if not self.is_local(item[1]) and not self.is_local(item[2]))
 
     @property
     def name(self):
@@ -189,7 +212,7 @@ class Base:
     def step(self, now):
         self.now = now
         while self._to_forget:
-            self._forget(self._to_forget.popleft())
+            self._forget(*self._to_forget.popleft())
         if self.uplink is not None:
             before = self.connectivity.mode
             self.connectivity = self.connectivity.observe(self.uplink.probe())
@@ -295,7 +318,23 @@ class Base:
     def _can_send_now(self, envelope):
         if self.online:
             return self._slowed.get(envelope.sender, 0) <= self.now
+        if self._hca_waits_for_internet(envelope):
+            return False
         return self.lora is not None and self.lora.accepts(envelope)
+
+    def _hca_waits_for_internet(self, envelope):
+        """Q52: over LoRa, this base's own HCA sends structured short signals and nothing else."""
+        if envelope.kind in (Kind.SIGNAL, Kind.RECEIPT) or not self.is_local(envelope.sender) or self.registry is None:
+            return False
+        party = self.registry.party(envelope.sender)
+        return bool(party and party.hca)
+
+    def _for_others(self, envelope):
+        return not self.is_local(envelope.sender) and not self.is_local(envelope.recipient)
+
+    def _lora_priority(self, envelope):
+        """Others' messages go last; this household's keep their order by kind."""
+        return Priority.OTHERS if self._for_others(envelope) else None
 
     def _send_on(self, envelope):
         recipient = envelope.recipient
@@ -334,9 +373,13 @@ class Base:
             if envelope.kind is Kind.RECEIPT or self.config.home_of(recipient) == CLOUD:
                 self.relay.ack(recipient, envelope.message_id, CLOUD)
             return
+        if self.lora is None or self._hca_waits_for_internet(envelope):
+            # Went offline partway through this round: what may not go over LoRa waits for the internet.
+            self._record(envelope, 'held', 'waits for the internet')
+            return
         hops = self._hops_left(envelope.message_id)
         try:
-            self.lora.send(envelope, self.now, hops=hops)
+            self.lora.send(envelope, self.now, hops=hops, priority=self._lora_priority(envelope))
         except RefusedOnLink as error:
             self._record(envelope, 'held', str(error))
             return
@@ -387,7 +430,17 @@ class Base:
             verdict = self.registry.permission(envelope.sender, envelope.recipient, envelope.kind)
             if not verdict.allowed:
                 self._record(envelope, 'refused', f'{verdict.reason}: {verdict.explanation}')
+                if via == 'lora' and self._refusal_is_final(verdict, envelope):
+                    self._send_refusal(envelope)
                 return False
+        if self._for_others(envelope) and (refusal := self._others_refusal(envelope)):
+            # Nothing about another household's message is kept, not even this refusal's id.
+            self._record(None, 'not relaying', refusal)
+            if self.lora is not None:
+                self.lora.forget(envelope.id)
+                if self.config.relay_for_others:
+                    self.lora.take_again(envelope.id)  # full for now: a later copy may fit
+            return False
         if not self.is_local(envelope.recipient) and via == 'lora' and hops <= 1:
             self._record(envelope, 'expired', f'hop limit reached at {self.name}; not forwarded')
             return True
@@ -406,6 +459,30 @@ class Base:
             self._record(envelope, 'received', via)
         return True
 
+    def _others_refusal(self, envelope):
+        if not self.config.relay_for_others:
+            return 'a message for another household: relaying for others is switched off here'
+        carried = [size for sender, recipient, size, kind in self.relay.live()
+                   if kind is not Kind.RECEIPT and not self.is_local(sender) and not self.is_local(recipient)]
+        if len(carried) >= self.config.others_max_messages:
+            return f'a message for another household: already carrying {len(carried)} for others'
+        if sum(carried) + envelope.size > self.config.others_max_bytes:
+            return f'a message for another household: over {self.config.others_max_bytes} bytes carried for others'
+        return None
+
+    def _refusal_is_final(self, verdict, envelope):
+        if verdict.reason == NO_CONSENT:
+            # The recipient's own consent is known here for certain; the sender's comes from the copy of
+            # the cloud's, which may be behind (consents given during an outage).
+            return (envelope.recipient, envelope.sender) not in self.registry.own_consents()
+        return verdict.reason in FINAL_REFUSALS
+
+    def _send_refusal(self, envelope):
+        """Tell the bases holding `envelope` that its recipient's home refused it, so they stop sending it."""
+        refusal = Envelope.new(envelope.recipient, envelope.sender, envelope.message_id + REFUSED, Kind.RECEIPT)
+        self.relay.submit(refusal, FORWARD)
+        self._record(refusal, 'refusal sent', f'for {envelope.id[:8]}')
+
     def _copy_transfer(self, envelope):
         manifest = Manifest.from_envelope(envelope)
         record = self.transfers.create(manifest, CLOUD)
@@ -414,12 +491,20 @@ class Base:
             self.transfers.put_chunk(manifest.transfer_id, index, data, CLOUD)
 
     def _receipt(self, receipt, via, hops):
-        original = receipt.body
+        if len(receipt.body) == 16:
+            original, refused = receipt.body, False
+        elif len(receipt.body) == 17 and receipt.body[16:] == REFUSED:
+            original, refused = receipt.body[:16], True
+        else:
+            return
         try:
             record = self.relay.status(original)
         except NotFound:
             record = None
-        if record and record['state'] == State.DELIVERED.value:
+        if refused:
+            if record and record['recipient'] == receipt.sender and self.relay.fail(original, via):
+                self._record(receipt, 'refused by recipient', f'for {original.hex()[:8]} via {via}')
+        elif record and record['state'] == State.DELIVERED.value:
             try:
                 self.relay.ack(record['recipient'], original, via)
             except Conflict:
@@ -428,6 +513,8 @@ class Base:
         if self.is_local(receipt.recipient) or self.relay.exists(receipt.message_id):
             return
         if via == 'lora' and hops <= 1:
+            return
+        if self._for_others(receipt) and not self.config.relay_for_others:
             return
         self.relay.submit(receipt, via)
         self._remember_hops(receipt.message_id, hops - 1 if via == 'lora' else self.config.max_hops)
@@ -448,15 +535,16 @@ class Base:
             db.execute('DELETE FROM base_hops WHERE message_id = ?', (message_id,))
         record = self.relay.status(message_id)
         if not self.is_local(record['sender']) and not self.is_local(record['recipient']):
-            self._to_forget.append(message_id)
+            self._to_forget.append((message_id, record['sender'], record['recipient']))
             return
         if state is State.ACKED and record['kind'] != Kind.RECEIPT.name.lower() \
                 and self.is_local(record['recipient']) and not self.is_local(record['sender']):
             self._send_receipt(record)
 
-    def _forget(self, message_id):
+    def _forget(self, message_id, sender, recipient):
         """Forget a message carried for other households: relay, log and LoRa link keep no trace."""
         self.relay.forget(message_id)
+        self.relay.forget_clients([name for name in (sender, recipient) if not self.is_local(name)])
         gone = message_id.hex()
         with self._log_lock:
             kept = [entry for entry in self.log if entry['id'] != gone]

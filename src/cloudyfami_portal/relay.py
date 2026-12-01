@@ -241,13 +241,26 @@ class Relay:
             return State.ACKED
 
     def fail(self, message_id, link):
-        """Give up on a message on its way, as the next hop refused it for good. True if it was on its way."""
+        """Give up on a message on its way, as the next hop or its recipient's home refused it for good. True
+        if it was on its way."""
         with self.transaction():
             row = self._row(message_id)
             if row is None or State(row['state']) in TERMINAL:
                 return False
             self._move(row, State.FAILED, link)
             return True
+
+    def live(self):
+        """(sender, recipient, size, kind) of every message still on its way."""
+        with self._changed:
+            rows = self._db.execute(f'SELECT sender, recipient, size, kind FROM messages'
+                                    f' WHERE state IN ({",".join("?" * len(_LIVE))})', _LIVE).fetchall()
+        return [(row['sender'], row['recipient'], row['size'], Kind(row['kind'])) for row in rows]
+
+    def forget_clients(self, names):
+        """Forget when these clients were last seen here, for a base that keeps no trace of them."""
+        with self.transaction() as db:
+            db.executemany('DELETE FROM clients WHERE name = ?', [(name,) for name in names])
 
     def sweep(self):
         """Expire messages past their time to live and fail those out of delivery attempts."""

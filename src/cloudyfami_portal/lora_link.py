@@ -37,6 +37,7 @@ class Priority(IntEnum):
     SIGNAL = 0
     TEXT = 1
     FILE = 2
+    OTHERS = 3
 
 
 _PRIORITY = {Kind.SIGNAL: Priority.SIGNAL, Kind.TEXT: Priority.TEXT, Kind.RECEIPT: Priority.TEXT,
@@ -127,11 +128,17 @@ class LoRaLink:
         self.log.clear()
         self.log.extend(kept)
 
+    def take_again(self, message_id):
+        """Accept the next copy of one message (hex id) as new, instead of as a repeat of one already
+        received: for a base that turned this copy away only for now (#103)."""
+        self._finished.pop(bytes.fromhex(message_id)[:TAG_BYTES], None)
+
     def accepts(self, envelope):
         return self._refusal(envelope) is None
 
-    def send(self, envelope, now=0, *, hops=0):
-        """Queue a message. Raises RefusedOnLink when it cannot go over LoRa at all."""
+    def send(self, envelope, now=0, *, hops=0, priority=None):
+        """Queue a message, by `priority` if given, else by its kind. Raises RefusedOnLink when it cannot
+        go over LoRa at all."""
         if not 0 <= hops <= 255:
             raise ValueError('hops must be 0..255')
         reason = self._refusal(envelope)
@@ -143,7 +150,8 @@ class LoRaLink:
             return
         packed = bytes([hops]) + envelope.to_compact(limit=None)
         segments = [packed[at:at + SEGMENT_BYTES] for at in range(0, len(packed), SEGMENT_BYTES)]
-        item = _Outgoing(envelope, _PRIORITY[envelope.kind], next(self._order), segments, list(range(len(segments))))
+        item = _Outgoing(envelope, _PRIORITY[envelope.kind] if priority is None else priority, next(self._order),
+                         segments, list(range(len(segments))))
         self._outgoing[tag] = item
         heapq.heappush(self._queue, (item.priority, item.order, tag))
         self._record(now, envelope.id, 'queued', f'{len(packed)} bytes in {len(segments)} segments')

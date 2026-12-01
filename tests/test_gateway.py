@@ -13,7 +13,7 @@ from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
 from cloudyfami_portal.http_link import HttpLink, NotPermitted
-from cloudyfami_portal.identity import Role
+from cloudyfami_portal.identity import Registry, Role
 from cloudyfami_portal.lora_link import LoRaLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
 from cloudyfami_portal.transfer import Transfers
@@ -31,11 +31,11 @@ class Net:
     """Bases, an optional cloud and a LoRa mesh, all advanced one tick (one second) at a time."""
 
     def __init__(self, tmp_path, *, bases, edges, homes, uplinks=(), max_hops=3, policy=None, air=None,
-                 serve_bases=False, households=None):
+                 serve_bases=False, households=None, options=None):
         """With `serve_bases`, each base also serves its own clients over HTTP, as `serve --role base` does.
 
         `households` gives some clients a household other than the tests' shared one, at the cloud and
-        at their base alike."""
+        at their base alike. `options` gives some bases BaseConfig settings of their own, by name."""
         households = households or {}
         self.clock = Clock()
         self.policy = policy or DeliveryPolicy(ack_timeout=30, max_attempts=50)
@@ -69,7 +69,8 @@ class Net:
                 for client, home in homes.items():
                     if home == name:
                         accounts.token(client, **_household(households, client))
-            self.bases[name] = Base(BaseConfig(name, homes, max_hops), relay, transfers, uplink=uplink,
+            self.bases[name] = Base(BaseConfig(name, homes, max_hops, **(options or {}).get(name, {})), relay, transfers,
+                                    uplink=uplink,
                                     lora=LoRaLink(name), registry=registry)
             self.bases[name].log_listeners.append(self.history.append)
         self.channel = Channel([base.lora for base in self.bases.values()],
@@ -366,10 +367,13 @@ class RecordingLoRa:
     def accepts(self, envelope):
         return True
 
-    def send(self, envelope, now=0, *, hops=0):
+    def send(self, envelope, now=0, *, hops=0, priority=None):
         self.sent.append((envelope.id, hops))
 
     def forget(self, message_id):
+        pass
+
+    def take_again(self, message_id):
         pass
 
 
@@ -571,6 +575,7 @@ def test_a_base_keeps_no_trace_of_another_households_message_once_it_is_delivere
     assert all(item['id'] != passing.id for item in middle.relay.transmissions())
     assert all(entry['id'] != passing.id for entry in middle.log)
     assert all(entry['id'] != passing.id for entry in middle.lora.log)
+    assert 'alice' not in {item['name'] for item in middle.relay.clients(window=10**9)}
     with middle.relay.transaction() as db:
         assert db.execute('SELECT COUNT(*) FROM base_hops').fetchone()[0] == 0
     assert middle.relay.status(own.message_id)['state'] == 'acked'
@@ -624,3 +629,178 @@ def test_a_base_holds_what_the_cloud_rate_limits_and_gives_up_on_what_it_never_w
     too_big = net.send('甲基地', 'alice', 'dave', '這一則比十個位元組還長')
     net.run_until(lambda: net.state('甲基地', too_big) == 'failed', limit=200)
     assert any(event == 'failed' and 'too_large' in detail for _, event, detail in net.events(too_big))
+def test_a_base_with_relaying_for_others_switched_off_carries_nothing_for_them(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               homes={'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'},
+               options={'乙基地': {'relay_for_others': False}})
+    passing = net.send('甲基地', 'alice', 'carol', '想經過乙家')
+    own = net.send('乙基地', 'bob', 'carol', '乙家自己的照常走')
+    arrived = []
+    net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or arrived)
+    net.run(120)
+    arrived.extend(net.take('丙基地', 'carol'))
+    assert arrived == [own]
+    middle = net.bases['乙基地']
+    assert not middle.relay.exists(passing.message_id)
+    assert any(entry['event'] == 'not relaying' and entry['id'] is None for entry in middle.log)
+    assert all(entry['id'] != passing.id for entry in list(middle.log) + list(middle.lora.log))
+
+
+def test_a_base_carrying_its_limit_for_others_takes_no_more_until_one_is_done(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               homes={'alice': '甲基地', 'carol': '丙基地'}, options={'乙基地': {'others_max_messages': 1}})
+    first, second = (net.send('甲基地', 'alice', 'carol', text) for text in ('第一則', '第二則'))
+    arrived = []
+    net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or len(arrived) == 2, limit=900)
+    assert {envelope.message_id for envelope in arrived} == {first.message_id, second.message_id}
+    assert any(entry['event'] == 'not relaying' and 'already carrying 1' in entry['detail']
+               for entry in net.history if entry['base'] == '乙基地')
+
+
+def test_a_bases_own_short_signal_goes_on_the_air_before_what_it_carries_for_others(tmp_path):
+    relay = Relay(tmp_path / '乙基地.sqlite3')
+    lora = LoRaLink('乙基地')
+    try:
+        base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}), relay,
+                    Transfers(relay, tmp_path / 'spool'), lora=lora)
+        for n in range(5):
+            base._from_lora(Envelope.new('alice', 'carol', f'別戶的第 {n} 則'), 3)
+        own_text = Envelope.new('bob', 'carol', '乙家的文字')
+        help_signal = Envelope.new('bob', 'carol', b'\x01help', Kind.SIGNAL)
+        for envelope in (own_text, help_signal):
+            relay.submit(envelope, 'http')
+        base.step(1)
+        order = []
+        for now in range(1, 200):
+            for frame in lora.poll(now):
+                if frame[0] == 1 and frame[1:7] not in order:
+                    order.append(frame[1:7])
+        assert order[:2] == [help_signal.message_id[:6], own_text.message_id[:6]]
+        assert len(order) == 7
+    finally:
+        relay.close()
+
+
+def test_a_refusal_from_the_recipients_base_stops_the_sender_resending_over_lora(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               uplinks=['甲基地', '乙基地', '丙基地'], homes={'alice': '甲基地', 'carol': '丙基地'}, serve_bases=True,
+               households={'alice': '艾家', 'carol': '卡家'})
+    net.run_until(lambda: net.at_base['丙基地'].registry.party('alice'))
+    net.cut()
+    net.run_until(lambda: not any(base.online for base in net.bases.values()))
+    refused = net.send('甲基地', 'alice', 'carol', '沒有通訊許可')
+    net.run_until(lambda: net.state('甲基地', refused) == 'failed', limit=900)
+    assert any(entry['base'] == '丙基地' and entry['event'] == 'refused' and 'no_consent' in entry['detail']
+               for entry in net.history)
+    assert any(entry['base'] == '甲基地' and entry['event'] == 'refused by recipient' for entry in net.history)
+    assert len(net.lora_frames(refused)) <= 6
+
+
+def test_a_base_that_has_not_synced_the_sender_yet_sends_no_refusal_and_the_message_keeps_trying(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[('甲基地', '丙基地')],
+               homes={'alice': '甲基地', 'carol': '丙基地'}, serve_bases=True)
+    waiting = net.send('甲基地', 'alice', 'carol', '丙基地還不認得 alice')
+    net.run(200)
+    assert any(entry['base'] == '丙基地' and 'unknown' in entry['detail'] for entry in net.history
+               if entry['event'] == 'refused')
+    assert not any(entry['event'] == 'refusal sent' for entry in net.history)
+    assert net.state('甲基地', waiting) == 'delivered'
+
+
+def test_only_the_recipient_can_refuse_and_an_odd_receipt_is_ignored(tmp_path):
+    relay = Relay(tmp_path / '甲基地.sqlite3')
+    try:
+        base = Base(BaseConfig('甲基地', {'alice': '甲基地', 'carol': '丙基地'}), relay,
+                    Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
+        sent = Envelope.new('alice', 'carol', '給 carol')
+        relay.submit(sent, 'http')
+        relay.claim('carol', 'forward')
+        for sender, body in (('mallory', sent.message_id + b'R'), ('carol', sent.message_id + b'XX'),
+                             ('carol', sent.message_id + b'Q')):
+            base._from_lora(Envelope.new(sender, 'alice', body, Kind.RECEIPT), 3)
+        assert relay.status(sent.message_id)['state'] == 'delivered'
+        base._from_lora(Envelope.new('carol', 'alice', sent.message_id + b'R', Kind.RECEIPT), 3)
+        assert relay.status(sent.message_id)['state'] == 'failed'
+    finally:
+        relay.close()
+
+
+def test_with_relaying_off_a_base_does_not_carry_other_households_receipts_either(tmp_path):
+    relay = Relay(tmp_path / '乙基地.sqlite3')
+    try:
+        base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}, relay_for_others=False),
+                    relay, Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
+        receipt = Envelope.new('carol', 'alice', os.urandom(16), Kind.RECEIPT)
+        base._from_lora(receipt, 3)
+        assert not relay.exists(receipt.message_id)
+    finally:
+        relay.close()
+
+
+def test_a_base_carrying_others_up_to_its_byte_limit_takes_no_more(tmp_path):
+    relay = Relay(tmp_path / '乙基地.sqlite3')
+    try:
+        base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'carol': '丙基地'}, others_max_bytes=300), relay,
+                    Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
+        first, second = Envelope.new('alice', 'carol', b'x' * 200), Envelope.new('alice', 'carol', b'y' * 200)
+        base._from_lora(first, 3)
+        base._from_lora(second, 3)
+        assert relay.exists(first.message_id) and not relay.exists(second.message_id)
+        assert any('over 300 bytes' in entry['detail'] for entry in base.log if entry['event'] == 'not relaying')
+    finally:
+        relay.close()
+
+
+def test_an_hca_message_left_in_a_round_when_the_internet_drops_still_waits_for_it(tmp_path):
+    relay = Relay(tmp_path / '甲基地.sqlite3')
+    registry = Registry(tmp_path / '甲基地.sqlite3', at_base=True)
+    try:
+        registry.add('hca', 'client', '甲基地', hca=True)
+        lora = RecordingLoRa()
+        base = Base(BaseConfig('甲基地', {'hca': '甲基地', 'carol': '丙基地'}), relay, Transfers(relay, tmp_path / 's'),
+                    lora=lora, registry=registry)
+        text = Envelope.new('hca', 'carol', '一段摘要')
+        base._send_on(text)
+        assert lora.sent == [] and any(entry['event'] == 'held' for entry in base.log)
+    finally:
+        relay.close()
+        registry.close()
+
+
+def test_over_lora_a_bases_own_hca_sends_only_short_signals(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[('甲基地', '丙基地')], uplinks=['甲基地', '丙基地'],
+               homes={'hca': '甲基地', 'carol': '丙基地'}, serve_bases=True)
+    net.at_base['甲基地'].registry.set('hca', hca=True)
+    net.run_until(lambda: net.at_base['丙基地'].registry.party('hca'))
+    net.cut()
+    net.run_until(lambda: not any(base.online for base in net.bases.values()))
+    text = net.send('甲基地', 'hca', 'carol', '一段摘要')
+    signal = Envelope.new('hca', 'carol', b'\x02', Kind.SIGNAL)
+    net.bases['甲基地'].relay.submit(signal, 'http')
+    arrived = []
+    net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or arrived)
+    net.run(100)
+    arrived.extend(net.take('丙基地', 'carol'))
+    assert [envelope.message_id for envelope in arrived] == [signal.message_id]
+    assert net.lora_frames(text) == [] and net.state('甲基地', text) == 'queued'
+
+
+def test_neighbours_who_agree_during_an_outage_are_not_refused_for_good(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[('甲基地', '丙基地')], uplinks=['甲基地', '丙基地'],
+               homes={'alice': '甲基地', 'carol': '丙基地'}, serve_bases=True,
+               households={'alice': '艾家', 'carol': '卡家'})
+    at_alice, at_carol = net.at_base['甲基地'].registry, net.at_base['丙基地'].registry
+    net.run_until(lambda: at_carol.party('alice') and at_alice.party('carol'))
+    at_carol.consent('carol', 'alice')
+    net.run_until(lambda: ('carol', 'alice') in at_alice.consents())
+    net.cut()
+    net.run_until(lambda: not any(base.online for base in net.bases.values()))
+    at_alice.consent('alice', 'carol')
+    late = net.send('甲基地', 'alice', 'carol', '斷網後才互相同意')
+    net.run(150)
+    assert not any(entry['event'] == 'refusal sent' for entry in net.history)
+    assert net.state('甲基地', late) != 'failed'
+    net.restore()
+    arrived = []
+    net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or arrived, limit=900)
+    assert [envelope.message_id for envelope in arrived] == [late.message_id]

@@ -497,11 +497,14 @@ def cmd_admin(args):
 
 
 def _base_config(path):
-    from .gateway import BaseConfig
+    from .gateway import DEFAULT_OTHERS_MAX_BYTES, DEFAULT_OTHERS_MAX_MESSAGES, BaseConfig
 
     try:
         data = tomllib.loads(Path(path).expanduser().read_text(encoding='utf-8'))
-        config = BaseConfig(data['name'], dict(data.get('homes', {})), data.get('max_hops', 3))
+        config = BaseConfig(data['name'], dict(data.get('homes', {})), data.get('max_hops', 3),
+                            data.get('relay_for_others', True),
+                            data.get('others_max_messages', DEFAULT_OTHERS_MAX_MESSAGES),
+                            data.get('others_max_bytes', DEFAULT_OTHERS_MAX_BYTES))
         cloud, tick = data.get('cloud'), float(data.get('tick_seconds', 1.0))
     except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as error:
         raise SettingsError(f'cannot use base config {path}: {error}') from error

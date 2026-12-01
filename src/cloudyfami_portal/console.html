@@ -646,8 +646,8 @@ async function askCompute() {
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (!answer) { status.replaceChildren(chip(`${ASK_TIMEOUT} 秒內沒有回答`, 'bad')); return; }
-  await ack(me, answer.message);
   if (answer.refused) { status.replaceChildren(chip(`回答被拒收：${answer.refused}`, 'bad')); return; }
+  await ack(me, answer.message);
   let reply;
   try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
   if (reply.status === 'ok') {
@@ -746,6 +746,7 @@ async function saveMrc() {
 let listening = false;
 let generation = 0;
 const shown = new Map();
+const refusedCards = new Map();
 function ackedSet(name) {
   try { return new Set(JSON.parse(localStorage.getItem(`cloudyfami-acked:${name}`) || '[]')); } catch (_) { return new Set(); }
 }
@@ -840,11 +841,14 @@ async function handle(name, message) {
   const incoming = await openIncoming(name, message);
   if (incoming.waiting) return;  // handed out again later, once its sender's key is here
   if (settleAnswer(incoming)) return;  // an answer to a question asked above; that section shows it
+  // A refused message is not acknowledged: the platform hands it out again until it fails, which its
+  // sender can see. One refused for a changed key opens on a later delivery once that key is trusted.
   if (incoming.refused) {
-    shown.set(message.id, renderRefused(message, incoming.refused));
-    await ack(name, message);
+    if (!refusedCards.has(message.id)) refusedCards.set(message.id, renderRefused(message, incoming.refused));
     return;
   }
+  refusedCards.get(message.id)?.remove();
+  refusedCards.delete(message.id);
   const { card, ready } = render(name, incoming);
   shown.set(message.id, card);
   if (ready && $('#autoAck').checked) await ack(name, message, card);

@@ -387,8 +387,10 @@ class PortalClient:
 
     Everything it sends is sealed for the recipient, and everything it hands to its caller was opened
     and checked first (see `sealing`). A message that is not sealed, does not open, or comes from a
-    sender whose key no longer matches the pinned one is refused: acknowledged so it is not handed out
-    again, logged with the reason, and never returned.
+    sender whose key no longer matches the pinned one is refused: never returned, logged once with the
+    reason in `refused`, and left unacknowledged. The portal hands it out again until it runs out of
+    attempts and fails, which its sender can see. One refused for a changed key opens on a later
+    delivery once that key is trusted.
 
     Sends and acknowledgements are retried with the same message id, so a retry never creates a
     second message. Messages this client already acknowledged are dropped if the portal hands them
@@ -523,9 +525,9 @@ class PortalClient:
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
         except (KeyChanged, SealError, TransferError) as error:
-            log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
-            self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
-            self.ack(envelope)
+            if all(item['id'] != envelope.id for item in self.refused):
+                log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
+                self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
         return None
 
     def ack(self, envelope):

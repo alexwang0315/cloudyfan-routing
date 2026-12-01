@@ -13,6 +13,7 @@ from cloudyfami_portal import Envelope, Relay
 from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, PortalClient
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.keys import KeyChanged, KeyStore
+from cloudyfami_portal.relay import DEFAULT_POLICY
 from cloudyfami_portal.sealing import Pair, seal
 from cloudyfami_portal.transfer import CHUNK_MIN, FileChanged, Manifest, TransferError, Transfers
 
@@ -67,9 +68,13 @@ def test_a_body_altered_on_the_platform_is_refused_and_never_handed_on(portal):
         body[20] ^= 0x01
         db.execute('UPDATE messages SET body = ? WHERE message_id = ?', (bytes(body), sent.message_id))
     bob = portal.client('乙')
-    assert bob.receive(wait=2) == []
+    for _ in range(DEFAULT_POLICY.max_attempts):
+        assert bob.receive() == []
+        portal.clock.now += DEFAULT_POLICY.ack_timeout + 1
     assert [item['id'] for item in bob.refused] == [sent.id] and 'does not open' in bob.refused[0]['reason']
-    assert portal.relay.status(sent.message_id)['state'] == 'acked'
+    assert sent.id not in bob.acked
+    record = portal.relay.status(sent.message_id)
+    assert (record['state'], record['attempts']) == ('failed', DEFAULT_POLICY.max_attempts)
 
 
 def test_a_base_sending_under_a_clients_name_is_refused(portal):
@@ -106,6 +111,9 @@ def test_a_changed_key_is_refused_until_trusted(portal):
     bob.send('甲', '確認過指紋了')
     after = alice.send('乙', '這次是信任過的金鑰')
     assert bob.receive(wait=2) == [after]
+    bob.ack(after)
+    portal.clock.now += DEFAULT_POLICY.ack_timeout + 1
+    assert bob.receive() == [before]
 
 
 def test_a_message_sealed_before_the_recipient_rotated_still_opens(portal):

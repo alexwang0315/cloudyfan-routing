@@ -14,7 +14,7 @@ from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, Port
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.keys import KeyChanged, KeyStore
 from cloudyfami_portal.sealing import Pair, seal
-from cloudyfami_portal.transfer import CHUNK_MIN, FileChanged, Manifest, Transfers
+from cloudyfami_portal.transfer import CHUNK_MIN, FileChanged, Manifest, TransferError, Transfers
 
 SECRET = '藏在客廳第三格抽屜的備用鑰匙'
 
@@ -189,3 +189,15 @@ def test_a_file_changed_after_it_was_prepared_is_not_sealed_again(portal, tmp_pa
     source.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     with pytest.raises(FileChanged):
         alice.upload(manifest, source)
+
+
+def test_a_file_a_base_reposts_under_another_clients_name_is_refused(portal, tmp_path):
+    base = PortalClient(portal.url, '基地', token=portal.token('基地', Role.BASE))
+    manifest, _ = portal.client('丙').prepare_file('乙', a_file(tmp_path), chunk_size=CHUNK_MIN)
+    forged = dataclasses.replace(manifest.envelope(), sender='甲')
+    base.resend(forged)
+    bob = portal.client('乙')
+    assert bob.receive(wait=2) == [] and [item['id'] for item in bob.refused] == [manifest.id]
+    for read in (bob.file_info, lambda envelope: bob.fetch(envelope, tmp_path / 'received.bin')):
+        with pytest.raises(TransferError, match='header'):
+            read(forged)

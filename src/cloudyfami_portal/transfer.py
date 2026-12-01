@@ -137,6 +137,9 @@ class Manifest(_Chunked):
 
     @classmethod
     def from_envelope(cls, envelope):
+        """The manifest a transfer message carries. Its key and sealed details are looked up by the
+        manifest's sender, so a manifest that names other parties or another time than its message
+        header is refused: otherwise a file sealed by one client could be delivered as another's."""
         if envelope.kind is not Kind.TRANSFER:
             raise TransferError('message is not a file transfer')
         try:
@@ -144,8 +147,9 @@ class Manifest(_Chunked):
         except ValueError as error:
             raise TransferError('transfer manifest is not JSON') from error
         manifest = cls.from_json(data)
-        if manifest.transfer_id != envelope.message_id:
-            raise TransferError('manifest does not belong to this message')
+        if (manifest.transfer_id, manifest.sender, manifest.recipient, manifest.created_at) != \
+                (envelope.message_id, envelope.sender, envelope.recipient, envelope.created_at):
+            raise TransferError('manifest does not match its message header')
         return manifest
 
 

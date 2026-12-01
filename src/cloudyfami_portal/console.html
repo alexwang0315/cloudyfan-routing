@@ -410,7 +410,9 @@ async function sealedEnvelope(id, sender, recipient, kind, plain) {
   return { id, sender, recipient, created_at: createdAt, kind, body: toBase64(body), size: body.length, sha256: await sha256(body) };
 }
 async function openFileInfo(pair, message, manifest) {
-  if (manifest.id !== message.id) throw new Error('檔案清單不屬於這則訊息');
+  // The key comes from the message's sender, the sealed details from the manifest's: they must be one.
+  if (manifest.id !== message.id || manifest.sender !== message.sender || manifest.recipient !== message.recipient
+      || manifest.created_at !== message.created_at) throw new Error('檔案清單和訊息標頭對不起來');
   const aad = headerAad(manifest.id, manifest.sender, manifest.recipient, manifest.created_at, 'transfer');
   const raw = await openBody(await pairKey(pair, unhex(manifest.id), 'msg'), aad, fromBase64(manifest.sealed || ''));
   const info = JSON.parse(new TextDecoder().decode(raw));

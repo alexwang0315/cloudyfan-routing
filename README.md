@@ -57,7 +57,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`contacts`、`mcp`、`keys`、`admin` |
 | `compute.py` | 經平台要算力：算力請求與回覆的格式、`ask` 與 `serve`（見 [docs/compute.md](docs/compute.md)） |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
-| `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
+| `mcp_server.py` | MCP 伺服器，走標準輸入輸出；代理能送給誰、能送哪些檔案、收到的放哪裡，由人寫的設定檔決定（見 [docs/mcp.md](docs/mcp.md)） |
 | `console.html` | 網頁主控台：在瀏覽器當一個客戶端，只用上面的 HTTP 介面；加解密用瀏覽器的 WebCrypto，位元組排法和 `sealing.py` 相同 |
 | `lora_link.py` | LoRa 這條鏈路：分段、重組、只補傳缺的段、優先順序、拒送過大的內容 |
 | `lora_sim.py` | 模擬的空中通道，會故意掉包、重複、亂序，可設定誰聽得到誰。不發射任何無線電 |

@@ -294,9 +294,17 @@ def cmd_contacts(args):
 
 
 def cmd_mcp(args):
-    from .mcp_server import McpServer
+    from .mcp_server import McpServer, Policy, PolicyError
 
-    McpServer(_sealing_client(args, receiving=True), args.save_dir).serve()
+    client = _sealing_client(args, receiving=True)
+    path = args.policy or state_folder(args) / f'mcp-{parse.quote(client.name, safe="")}.toml'
+    try:
+        policy = Policy.load(path)
+    except PolicyError as error:
+        raise SettingsError(str(error)) from error
+    if not policy.recipients:
+        print(f'cloudyfami-portal mcp: {path} 沒有列出收件人，這個代理只能收、不能送', file=sys.stderr)
+    McpServer(client, args.save_dir, policy).serve()
     return 0
 
 
@@ -690,7 +698,11 @@ def build_parser():
 
     mcp = commands.add_parser('mcp', help='run an MCP server on stdio for an AI agent')
     _client_options(mcp)
-    mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal', help='where received files are written')
+    mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal',
+                     help='where received files are written, unless the policy names a quarantine folder')
+    mcp.add_argument('--policy', help='the policy file a person writes: whom the agent may send to, its outbox, '
+                                      'its quarantine, size limit and tools switched off (default: '
+                                      'mcp-<name>.toml in the state folder; without one the agent sends nothing)')
 
     keys = commands.add_parser('keys', help="this client's key: make, show or replace it, and trust a peer's")
     key_actions = keys.add_subparsers(dest='action', required=True)

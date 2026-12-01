@@ -35,6 +35,57 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 回覆的 `model` 是實際作答的「廠商:模型」；`cost_usd` 是實際花費（本機一律 0；雲端費用未知時先以上限計並在
 `reason` 註明）。平台重交同一題時，雲端呼叫用同一個呼叫代號，直接讀回收據，不會再付一次。
 
+## 主控台的 MRC 設定（2026-12-01）
+
+白話：付費額度、雲端開關、等 Scout 幾秒、個別模型開關，都可以從主控台改，不用改指令或找人重開。
+改了立即生效，存在 `--root` 資料夾的 `settings.json`，重開後沿用（啟動參數 `--spend-cap` 只在第一次、
+還沒有這個檔案時當初始值）。金鑰與模型清單（設定檔）不經主控台。
+
+訊息（kind `text`，UTF-8 JSON，送給 `mrc`；回覆用 `client.reply`，代號是
+`Envelope.reply_to(請求代號, 'mrc', 提問者)`，主控台可用 `only=` 只領這則）：
+
+```json
+{"type": "cloudyfami.mrc.settings.request", "v": 1, "action": "get"}
+{"type": "cloudyfami.mrc.settings.request", "v": 1, "action": "set",
+ "changes": {"spend_cap_usd": 50, "cloud_enabled": true, "local_timeout_s": 60,
+             "models": {"anthropic:claude-sonnet-5-5": false}}}
+```
+
+`changes` 只放要改的欄位：`spend_cap_usd`（0 以上）、`cloud_enabled`（true／false）、`local_timeout_s`（5～900 秒）、
+`models`（設定檔裡已有的模型開關，不能新增）。任何一項不合規則就整筆不改、回 `error`。
+
+回覆：
+
+```json
+{"type": "cloudyfami.mrc.settings", "v": 1, "request": "<請求代號>", "status": "ok", "reason": "",
+ "can_edit": true,
+ "settings": {"spend_cap_usd": 50.0, "cloud_enabled": true, "local_timeout_s": 60,
+              "models": [{"address": "scout:qwen2.5:3b", "kind": "local", "enabled": true},
+                         {"address": "anthropic:claude-haiku-5-5", "kind": "cloud", "tier": "low", "enabled": true,
+                          "input_per_mtok": "0.10", "output_per_mtok": "0.50"}]},
+ "spent_usd": "0.0000775", "unknown_calls": 0, "updated_at": "2026-12-01T05:30:00+00:00", "updated_by": "家人"}
+```
+
+誰都可以讀；只有管理者名單（預設 `營運`、`家人`，啟動參數 `--admin` 可改）能改，其他人回 `refused`。
+
+## 開機自動啟動（launchd）
+
+`~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`：開機或登入後自動啟動、當掉 30 秒後重開；
+記錄在 `~/.local/state/mrc-portal/`。資料在 `~/.local/share/cloudyfami-portal/mrc/`
+（`config.json` 模型清單、`root/` 收據、帳本與 `settings.json`）。
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.cloudyfan.mrc-portal
+```
+
+```bash
+launchctl bootout gui/$(id -u)/com.cloudyfan.mrc-portal
+```
+
+第一行是重開、第二行是停用（要恢復就 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`）。
+第一次啟動約要 1 分鐘。目前程式取自工作副本 `.scratch/mrc-portal-compute/cloudyfan-mrc`；合併進 `core/main` 後要改指向主工作目錄。
+平台（8790）與 Cloudflare 通道本身不是 launchd，Mac 重開後要它們先起來，`mrc` 才連得上（`mrc` 會自己重試）。
+
 ## 本機算力端廠商（`PortalWorkerVendor`）
 
 同一個本機算力端也可以掛在 `VendorTransport` 上，讓 MRC 既有的路由用 `scout:<模型>` 定址派工：
@@ -71,13 +122,15 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 `cloud` 列位址、層級（`open_source`／`low`／`mid`／`high`）、每百萬 token 牌價，可加 `effort`、OpenRouter 的
 `provider`（固定供應商）與 `accepted_models`（OpenRouter 回報不含前綴的名稱，要列進來）。
 
-## 已測（`tests/test_portal_compute.py`，14 項，全部離線）
+## 已測（`tests/test_portal_compute.py`，20 項，全部離線）
 
 平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是
 `MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端
 一次都沒被呼叫；`prefer=local` 只用本機；`auto` 先本機；上限 0 時本機逾時只退到免費模型；上限 0 且沒有免費模型
 時不呼叫付費模型；最壞花費超過提問者上限的模型被跳過；MRC 付費總額度為 0 或已用完時擋下；付費呼叫失敗不換模型
 重試；同一題處理兩次只付一次；本機算力端廠商經 `VendorTransport` 回答、形狀不符回 400、逾時回 504 且不收費。
+設定：經平台讀寫、非管理者被拒、不合規則整筆不改、關雲端後偏好雲端的題也不出去、關單一模型改派下一個、
+等候秒數照設定、存檔重開沿用。
 
 測試從 `CLOUDYFAMI_PORTAL_SRC`，或往上層資料夾找 `cloudyfami-portal/src` 取得平台程式；找不到就整個略過
 （例如 CI 沒有簽出平台時）。

@@ -24,11 +24,14 @@
 ``cloudyfami_portal`` 不是 MRC 的套件相依；用到時才匯入，請把 ``cloudyfami-portal/src`` 放進 ``PYTHONPATH``。
 """
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
 import logging
+import math
+import os
 from pathlib import Path
 
 import httpx
@@ -40,6 +43,10 @@ from .receipt_store import _encoded
 from .vendors import ANTHROPIC, OPENROUTER, AnthropicVendor, VendorTransport, split_address
 
 TIERS = ('open_source', 'low', 'mid', 'high')
+SETTINGS_REQUEST = 'cloudyfami.mrc.settings.request'
+SETTINGS_REPLY = 'cloudyfami.mrc.settings'
+SETTINGS_VERSION = 1
+DEFAULT_ADMINS = ('營運', '家人')
 _TIER_ORDER = {tier: index for index, tier in enumerate(TIERS)}
 HOME_COST_BASIS = 'home_compute_no_charge'
 log = logging.getLogger(__name__)
@@ -122,17 +129,31 @@ def ask_worker(portal_client, worker, request, timeout):
     return reply
 
 
+class SettingsError(ValueError):
+    """設定變更不合規則；訊息是給提問者看的白話原因。"""
+
+
 @dataclass
 class ComputeService:
-    """平台客戶端 ``mrc`` 的處理函式：``compute.serve(client, service.handle)``。
+    """平台客戶端 ``mrc``：收算力請求（``handle``）與設定訊息（``settings_reply``），見 ``serve``。
 
     ``client`` 是雲端用的 ``Client``（沒有雲端模型時可為 None）；收據放在它的根目錄，呼叫代號由
-    請求代號與模型算出，所以平台重交同一題時直接讀回收據，不會再付一次。"""
+    請求代號與模型算出，所以平台重交同一題時直接讀回收據，不會再付一次。
+
+    可從主控台改的設定：付費總額度、雲端總開關、等本機算力端的秒數、個別模型開關。``settings_path``
+    給了就存檔，重開後沿用；只有 ``admins`` 名單裡的平台客戶端能改。"""
     portal_client: object
     local: tuple = ()
     cloud: tuple = ()
     client: Client | None = None
     spend_cap_usd: Decimal = Decimal(0)
+    cloud_enabled: bool = True
+    local_timeout_s: float | None = None
+    disabled: frozenset = frozenset()
+    admins: tuple = DEFAULT_ADMINS
+    settings_path: Path | None = None
+    updated_at: str | None = None
+    updated_by: str | None = None
 
     def __post_init__(self):
         self.local, self.cloud = tuple(self.local), tuple(self.cloud)
@@ -141,6 +162,119 @@ class ComputeService:
             raise ValueError('spend_cap_usd must be 0 or more')
         if self.cloud and self.client is None:
             raise ValueError('cloud models need a Client')
+        self.disabled, self.admins = frozenset(self.disabled), tuple(self.admins)
+
+    # ---- 設定 ----
+
+    def _addresses(self):
+        return [m.address for m in (*self.local, *self.cloud)]
+
+    def settings(self):
+        models = [{'address': m.address, 'kind': 'local', 'enabled': m.address not in self.disabled}
+                  for m in self.local]
+        models += [{'address': m.address, 'kind': 'cloud', 'tier': m.tier, 'enabled': m.address not in self.disabled,
+                    'input_per_mtok': str(m.price.get('input_per_mtok')),
+                    'output_per_mtok': str(m.price.get('output_per_mtok'))} for m in self.cloud]
+        timeout = self.local_timeout_s if self.local_timeout_s is not None else (
+            self.local[0].timeout if self.local else None)
+        return {'spend_cap_usd': float(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
+                'local_timeout_s': timeout, 'models': models}
+
+    def apply(self, changes, by):
+        """先全部驗證、再一次套用；任何一項不合就整筆不改。"""
+        if not isinstance(changes, dict) or not changes:
+            raise SettingsError('changes 要是有內容的物件')
+        unknown = set(changes) - {'spend_cap_usd', 'cloud_enabled', 'local_timeout_s', 'models'}
+        if unknown:
+            raise SettingsError('不認得的設定：' + '、'.join(sorted(unknown)))
+        new = {}
+        if 'spend_cap_usd' in changes:
+            value = changes['spend_cap_usd']
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise SettingsError('spend_cap_usd 要是 0 以上的金額（美元）')
+            new['spend_cap_usd'] = Decimal(str(value))
+        if 'cloud_enabled' in changes:
+            if not isinstance(changes['cloud_enabled'], bool):
+                raise SettingsError('cloud_enabled 要是 true 或 false')
+            new['cloud_enabled'] = changes['cloud_enabled']
+        if 'local_timeout_s' in changes:
+            value = changes['local_timeout_s']
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 5 <= value <= 900:
+                raise SettingsError('local_timeout_s 要在 5～900 秒之間')
+            new['local_timeout_s'] = float(value)
+        if 'models' in changes:
+            models = changes['models']
+            if not isinstance(models, dict) or not all(isinstance(v, bool) for v in models.values()):
+                raise SettingsError('models 要是「模型位址: true/false」')
+            missing = set(models) - set(self._addresses())
+            if missing:
+                raise SettingsError('設定檔裡沒有這些模型：' + '、'.join(sorted(missing)))
+            disabled = set(self.disabled)
+            for address, enabled in models.items():
+                (disabled.discard if enabled else disabled.add)(address)
+            new['disabled'] = frozenset(disabled)
+        for name, value in new.items():
+            setattr(self, name, value)
+        self.updated_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        self.updated_by = by
+        self.save()
+
+    def save(self):
+        if self.settings_path is None:
+            return
+        data = {'v': SETTINGS_VERSION, 'spend_cap_usd': str(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
+                'local_timeout_s': self.local_timeout_s, 'disabled': sorted(self.disabled),
+                'updated_at': self.updated_at, 'updated_by': self.updated_by}
+        path = Path(self.settings_path)
+        temporary = path.with_name(path.name + '.tmp')
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+        os.replace(temporary, path)
+
+    def load(self):
+        """讀回存檔的設定；檔案不存在就照目前的值寫一份。設定檔已移除的模型開關直接略過。"""
+        if self.settings_path is None:
+            return
+        path = Path(self.settings_path)
+        if not path.exists():
+            self.save()
+            return
+        data = json.loads(path.read_text())
+        self.spend_cap_usd = Decimal(str(data.get('spend_cap_usd', self.spend_cap_usd)))
+        self.cloud_enabled = bool(data.get('cloud_enabled', self.cloud_enabled))
+        self.local_timeout_s = data.get('local_timeout_s')
+        self.disabled = frozenset(a for a in data.get('disabled', ()) if a in self._addresses())
+        self.updated_at, self.updated_by = data.get('updated_at'), data.get('updated_by')
+
+    def settings_reply(self, data, envelope):
+        """處理一則設定訊息，回傳回覆的內容（dict）。"""
+        sender = envelope.sender
+        can_edit = sender in self.admins
+        status, reason = 'ok', ''
+        action = data.get('action') if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get('v') != SETTINGS_VERSION or action not in ('get', 'set'):
+            status, reason = 'error', '看不懂的設定訊息（要 v 1，action 是 get 或 set）'
+        elif action == 'set' and not can_edit:
+            status, reason = 'refused', f'{sender} 不在 MRC 的管理者名單，不能改設定'
+        elif action == 'set':
+            try:
+                self.apply(data.get('changes'), sender)
+            except SettingsError as error:
+                status, reason = 'error', str(error)
+        ledger = summarize(self.client) if self.client is not None else None
+        return {'type': SETTINGS_REPLY, 'v': SETTINGS_VERSION, 'request': envelope.id, 'status': status,
+                'reason': reason, 'can_edit': can_edit, 'settings': self.settings(),
+                'spent_usd': ledger['known_unique_cost_usd'] if ledger else '0',
+                'unknown_calls': ledger['unknown_calls'] if ledger else 0,
+                'updated_at': self.updated_at, 'updated_by': self.updated_by}
+
+    def _local(self):
+        return [replace(m, timeout=self.local_timeout_s) if self.local_timeout_s is not None else m
+                for m in self.local if m.address not in self.disabled]
+
+    def _cloud(self):
+        return [m for m in self.cloud if m.address not in self.disabled] if self.cloud_enabled else []
+
+    # ---- 算力請求 ----
 
     def handle(self, request, envelope):
         compute = portal()
@@ -148,7 +282,7 @@ class ComputeService:
         home_only = request.data_class == 'care' or request.prefer == 'local'
         why_home = ('照護資料只能交給在家裡跑的模型（ADR 0003）' if request.data_class == 'care'
                     else '提問者指定只用本機模型')
-        if home_only and not self.local:
+        if home_only and not self._local():
             return reply('refused', reason=why_home + '，但目前沒有可用的本機算力端')
         candidates, skipped = self._candidates(request, home_only)
         if not candidates:
@@ -186,11 +320,12 @@ class ComputeService:
 
     def _candidates(self, request, home_only):
         """依規則排好可派的模型；回傳（候選清單, 被排除的原因）。雲端候選是（模型, 最壞花費）。"""
+        local = self._local()
         if home_only:
-            return list(self.local), []
+            return local, []
         limit = Decimal(str(request.max_cost_usd))
         cloud, skipped = [], []
-        for model in self.cloud:
+        for model in self._cloud():
             ceiling = model.ceiling(request)
             if ceiling > limit:
                 skipped.append(f'{model.address} 這題最多可能花 US${ceiling:.6f}，超過上限 US${limit}'
@@ -198,11 +333,13 @@ class ComputeService:
                 continue
             cloud.append((model, ceiling))
         cloud.sort(key=lambda item: (_TIER_ORDER[item[0].tier], item[1]))
-        if not self.local:
-            skipped.append('沒有本機算力端')
-        if not self.cloud:
-            skipped.append('沒有設定雲端模型')
-        ordered = cloud + list(self.local) if request.prefer == 'cloud' else list(self.local) + cloud
+        if not local:
+            skipped.append('沒有可用的本機算力端')
+        if not self.cloud_enabled:
+            skipped.append('雲端模型已在設定中關閉')
+        elif not self._cloud():
+            skipped.append('沒有啟用的雲端模型')
+        ordered = cloud + local if request.prefer == 'cloud' else local + cloud
         return ordered, skipped
 
     def _spend_blocked(self, ceiling):
@@ -244,6 +381,46 @@ class ComputeService:
             return 'error', {**fields, 'reason': '；'.join(filter(None, [
                 f'回答的模型是 {info["model"]}，不是派工的 {model.address}，不採用', note]))}
         return 'ok', {**fields, 'text': text, 'reason': note}
+
+
+def _settings_data(envelope):
+    """是設定訊息就回傳內容（dict），不是就回傳 None。"""
+    compute = portal()
+    if envelope.kind is not compute.Kind.TEXT:
+        return None
+    try:
+        data = json.loads(envelope.body)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and data.get('type') == SETTINGS_REQUEST else None
+
+
+def serve(client, service, *, stop=None, wait=20.0):
+    """以平台客戶端 ``client`` 持續收訊：算力請求交給 ``service.handle``、設定訊息交給
+    ``service.settings_reply``，都用 ``client.reply`` 回覆。其他訊息回條略過（例如逾時後才到的本機回覆）。
+
+    算力請求的處理與 ``cloudyfami_portal.compute.serve`` 相同：看不懂回 ``error``；處理途中出錯就不回條，
+    平台逾時後再交一次，回覆代號不變。"""
+    compute = portal()
+
+    def on_message(envelope):
+        if compute.is_request(envelope):
+            try:
+                request = compute.ComputeRequest.from_body(envelope.body)
+            except compute.ComputeError as error:
+                reply = compute.ComputeReply(envelope.id, 'error', reason=str(error))
+            else:
+                reply = service.handle(request, envelope)
+            client.reply(envelope, envelope.sender, reply.to_body())
+            return
+        data = _settings_data(envelope)
+        if data is not None:
+            body = json.dumps(service.settings_reply(data, envelope), ensure_ascii=False).encode('utf-8')
+            client.reply(envelope, envelope.sender, body)
+            return
+        log.info('ignoring %s from %s: not a compute or settings request', envelope.id, envelope.sender)
+
+    client.listen(on_message, stop=stop, wait=wait)
 
 
 class PortalWorkerVendor:
@@ -346,7 +523,10 @@ def main(argv=None):
     parser.add_argument('--name', default='mrc', help='MRC 在平台上的名稱')
     parser.add_argument('--config', required=True, help='模型設定檔（JSON）')
     parser.add_argument('--root', required=True, help='收據與帳本資料夾（不要放進版本控制）')
-    parser.add_argument('--spend-cap', default='0', help='MRC 付費總額度（美元），預設 0＝不用付費模型')
+    parser.add_argument('--spend-cap', default='0',
+                        help='MRC 付費總額度（美元）的初始值，預設 0＝不用付費模型；之後以主控台存的設定為準')
+    parser.add_argument('--admin', action='append',
+                        help=f'能從主控台改設定的平台客戶端名稱，可重複；預設 {"、".join(DEFAULT_ADMINS)}')
     parser.add_argument('--confirm-paid', action='store_true', help='付費總額度大於 0 時必加，表示使用者已當次同意')
     for vendor in (OPENROUTER, ANTHROPIC):
         parser.add_argument(f'--{vendor}-key-file')
@@ -359,7 +539,7 @@ def main(argv=None):
     if spend_cap > 0 and not args.confirm_paid:
         parser.error('付費總額度大於 0 需要 --confirm-paid（使用者當次同意並給上限）')
     from .pilot import key_from_args
-    compute = portal()
+    portal()  # 沒裝平台程式時在這裡就說清楚
     from cloudyfami_portal.cli import read_token
     from cloudyfami_portal.http_link import PortalClient
     token = read_token(args.token_file)
@@ -374,9 +554,13 @@ def main(argv=None):
                             anthropic_key=key_from_args(args, ANTHROPIC),
                             anthropic_workspace_id=args.anthropic_workspace_id)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
-    log.info('serving as %s: %d local, %d cloud, spend cap US$%s', args.name, len(local), len(cloud), spend_cap)
+    service.admins = tuple(args.admin or DEFAULT_ADMINS)
+    service.settings_path = root / 'settings.json'
+    service.load()
+    log.info('serving as %s: %d local, %d cloud, spend cap US$%s, cloud %s, admins %s', args.name, len(local),
+             len(cloud), service.spend_cap_usd, 'on' if service.cloud_enabled else 'off', '、'.join(service.admins))
     try:
-        compute.serve(client, service.handle)
+        serve(client, service)
     except KeyboardInterrupt:
         pass
 

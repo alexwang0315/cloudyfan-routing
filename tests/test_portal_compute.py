@@ -35,6 +35,9 @@ from cloudyfami_portal.http_link import HttpLink, PortalClient  # noqa: E402
 from cloudyfami_portal.identity import Registry, Role  # noqa: E402
 
 from cloudyfan_jev.client import CHAT, Client, usage  # noqa: E402
+from cloudyfami_portal.envelope import Envelope  # noqa: E402
+
+from cloudyfan_jev import portal_compute  # noqa: E402
 from cloudyfan_jev.portal_compute import (  # noqa: E402
     CloudModel, LocalModel, PortalWorkerVendor, build_service)
 from cloudyfan_jev.vendors import VendorTransport  # noqa: E402
@@ -287,3 +290,108 @@ def test_home_worker_vendor_reports_a_timeout_without_charge(link, tmp_path):
     body = response.json()
     assert response.status_code == 504 and body['error']['message'] == 'home_worker_unavailable'
     assert body['usage']['cost'] == '0'
+
+
+# ---- 主控台的 MRC 設定 ----
+
+@pytest.fixture
+def mrc_serving(link, tmp_path):
+    """用 MRC 自己的 serve（算力請求＋設定訊息）跑 mrc；回傳啟動函式。"""
+    stops = []
+
+    def start(cloud, *, local=(SCOUT,), models=(HAIKU, SONNET), spend_cap='1'):
+        service = build_service(link.client('mrc'), local, models, tmp_path / 'mrc', spend_cap_usd=spend_cap,
+                                openrouter_key='test-openrouter', anthropic_key='test-anthropic',
+                                transports=cloud.transports())
+        service.settings_path = tmp_path / 'mrc' / 'settings.json'
+        service.load()
+        stop = threading.Event()
+        thread = threading.Thread(target=portal_compute.serve, args=(link.client('mrc'), service),
+                                  kwargs={'stop': stop, 'wait': 0.3}, daemon=True)
+        thread.start()
+        stops.append((stop, thread))
+        return service
+
+    yield start
+    for stop, thread in stops:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def settings(link, sender, action='get', **changes):
+    """像主控台一樣送一則設定訊息給 mrc，只領自己那則回覆。"""
+    client = link.client(sender)
+    body = {'type': 'cloudyfami.mrc.settings.request', 'v': 1, 'action': action}
+    if changes:
+        body['changes'] = changes
+    sent = client.send('mrc', json.dumps(body, ensure_ascii=False).encode())
+    reply_id = Envelope.reply_to(sent.message_id, 'mrc', sender, b'').id
+    for _ in range(30):
+        for envelope in client.receive(wait=0.5, only=[reply_id]):
+            client.ack(envelope)
+            return json.loads(envelope.body)
+    pytest.fail('mrc did not answer the settings message')
+
+
+def test_console_reads_and_changes_settings_and_the_change_takes_effect(link, mrc_serving):
+    cloud = Cloud()
+    service = mrc_serving(cloud, local=())
+    got = settings(link, '家人')
+    assert got['status'] == 'ok' and got['can_edit'] is True and got['settings']['spend_cap_usd'] == 1.0
+    assert [m['address'] for m in got['settings']['models']] == [HAIKU.address, SONNET.address]
+    changed = settings(link, '家人', 'set', models={HAIKU.address: False}, spend_cap_usd=2)
+    assert changed['status'] == 'ok' and changed['updated_by'] == '家人'
+    assert changed['settings']['spend_cap_usd'] == 2.0
+    assert [m['enabled'] for m in changed['settings']['models']] == [False, True]
+    reply = ask(link, prefer='cloud', max_cost_usd=1.0)
+    assert (reply.status, reply.model) == ('ok', SONNET.address)
+    assert cloud.calls == ['anthropic:claude-sonnet-5-5']
+    assert service.spend_cap_usd == Decimal('2')
+
+
+def test_only_admins_may_change_settings(link, mrc_serving):
+    service = mrc_serving(Cloud())
+    reply = settings(link, '訪客', 'set', spend_cap_usd=1000)
+    assert reply['status'] == 'refused' and reply['can_edit'] is False and '管理者' in reply['reason']
+    assert service.spend_cap_usd == Decimal('1')
+    assert settings(link, '訪客')['status'] == 'ok'
+
+
+def test_an_invalid_change_changes_nothing(link, mrc_serving):
+    service = mrc_serving(Cloud())
+    for changes in ({'spend_cap_usd': 5, 'models': {'openrouter:nope/nope': True}}, {'spend_cap_usd': -1},
+                    {'local_timeout_s': 2}, {'cloud_enabled': 'yes'}, {'budget': 1}):
+        reply = settings(link, '營運', 'set', **changes)
+        assert reply['status'] == 'error' and reply['reason'], changes
+    assert service.spend_cap_usd == Decimal('1') and service.disabled == frozenset()
+
+
+def test_cloud_switch_off_keeps_every_request_at_home(link, mrc_serving):
+    cloud = Cloud()
+    mrc_serving(cloud, local=())
+    assert settings(link, '營運', 'set', cloud_enabled=False)['settings']['cloud_enabled'] is False
+    reply = ask(link, prefer='cloud', max_cost_usd=1.0)
+    assert reply.status == 'refused' and '雲端模型已在設定中關閉' in reply.reason
+    assert cloud.calls == []
+
+
+def test_local_timeout_setting_is_used_for_the_home_worker(link, mrc_serving):
+    mrc_serving(Cloud())  # scout-compute 沒有在跑
+    settings(link, '營運', 'set', local_timeout_s=5)
+    reply = ask(link, data_class='care')
+    assert reply.status == 'refused' and '5 秒內沒有回覆' in reply.reason
+
+
+def test_settings_survive_a_restart(tmp_path):
+    path = tmp_path / 'settings.json'
+    first = build_service(None, (SCOUT,), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='50',
+                          anthropic_key='test-anthropic', openrouter_key='test-openrouter')
+    first.settings_path = path
+    first.load()
+    first.apply({'cloud_enabled': False, 'models': {SCOUT.address: False}, 'spend_cap_usd': 3}, '營運')
+    second = build_service(None, (SCOUT,), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='50',
+                           anthropic_key='test-anthropic', openrouter_key='test-openrouter')
+    second.settings_path = path
+    second.load()
+    assert (second.spend_cap_usd, second.cloud_enabled, second.disabled, second.updated_by) == (
+        Decimal('3'), False, frozenset({SCOUT.address}), '營運')

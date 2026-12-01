@@ -11,6 +11,7 @@ from support import STATE_DIR, Accounts, clean_env, free_port, start_server
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.cli import SettingsError, build_parser, client_settings
 from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.identity import Registry
 from cloudyfami_portal.keys import KeyStore
 
 
@@ -187,16 +188,17 @@ def admin(db, *args):
 
 def test_admin_registers_rotates_and_disables_clients_of_a_running_portal(tmp_path):
     db, port = tmp_path / 'portal.sqlite3', free_port()
-    added = admin(db, 'add', '甲', '--role', 'client')
+    added = admin(db, 'add', '甲', '--role', 'client', '--customer', '王家')
     assert added.returncode == 0 and '只顯示這一次' in added.stderr
     token_file = tmp_path / 'token'
     token_file.write_text(added.stdout)
-    receiver = admin(db, 'add', '乙', '--role', 'client').stdout.strip()
+    receiver = admin(db, 'add', '乙', '--role', 'client', '--customer', '王家').stdout.strip()
     homed = admin(db, 'add', 'alice', '--role', 'client', '--home', '甲基地')
     assert homed.returncode == 0 and homed.stdout == ''
     assert admin(db, 'add', '甲', '--role', 'client').returncode == 2
     listed = admin(db, 'list')
-    assert listed.stdout.splitlines() == ['alice client 住在 甲基地', '乙 client', '甲 client']
+    assert listed.stdout.splitlines() == ['alice client 住在 甲基地 還沒分戶', '乙 client 屬於 王家', '甲 client 屬於 王家']
+    assert 'admin set NAME --customer' in listed.stderr
     assert added.stdout.strip() not in listed.stdout + listed.stderr
 
     server = start_server(db, port)
@@ -229,6 +231,34 @@ def test_admin_registers_rotates_and_disables_clients_of_a_running_portal(tmp_pa
     finally:
         server.kill()
         server.wait()
+
+
+def test_admin_sets_households_and_flags_and_lists_consents(tmp_path):
+    db = tmp_path / 'portal.sqlite3'
+    assert admin(db, 'add', 'mrc', '--role', 'client', '--service').returncode == 0
+    assert admin(db, 'add', 'openclaw', '--role', 'client', '--customer', '王家', '--external').returncode == 0
+    admin(db, 'add', '甲', '--role', 'client')
+    admin(db, 'add', '乙', '--role', 'client', '--customer', '李家')
+    for refused in (('add', 'x', '--role', 'client', '--service', '--external'),
+                    ('add', '甲基地', '--role', 'base', '--service'),
+                    ('add', 'y', '--role', 'client', '--customer', 'a/b'),
+                    ('set', 'mrc', '--external'), ('set', 'nobody', '--customer', '王家')):
+        assert admin(db, *refused).returncode == 2, refused
+    changed = admin(db, 'set', '甲', '--customer', '王家')
+    assert changed.returncode == 0 and '甲 client 屬於 王家' in changed.stderr
+    assert admin(db, 'set', 'openclaw', '--no-external').returncode == 0
+    listed = admin(db, 'list')
+    assert listed.stdout.splitlines() == ['mrc client 平台服務', 'openclaw client 屬於 王家', '乙 client 屬於 李家',
+                                          '甲 client 屬於 王家']
+    assert listed.stderr == ''
+
+    registry = Registry(db)
+    registry.consent('甲', '乙')
+    registry.consent('乙', '甲')
+    registry.consent('openclaw', '乙')
+    registry.close()
+    assert admin(db, 'consents').stdout.splitlines() == [
+        'openclaw 同意 乙', '乙 同意 甲（雙方都同意）', '甲 同意 乙（雙方都同意）']
 
 
 def test_serve_warns_when_no_one_is_registered(tmp_path):

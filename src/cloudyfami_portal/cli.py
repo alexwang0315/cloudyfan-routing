@@ -278,8 +278,8 @@ def cmd_demo(args):
         relay, registry = Relay(db), Registry(db)
         link = HttpLink(relay, registry=registry).start()
         try:
-            alice, bob = (connect(link.url, name, registry.add(name, Role.CLIENT), state_dir=folder)
-                          for name in ('甲', '乙'))
+            alice, bob = (connect(link.url, name, registry.add(name, Role.CLIENT, customer='示範戶'),
+                                  state_dir=folder) for name in ('甲', '乙'))
             operator = PortalClient(link.url, '營運', token=registry.add('營運', Role.OPERATOR))
             sent = alice.send('乙', '你好，這是經平台轉送的測試訊息')
             print(f'甲 送出 {sent.id}（{sent.size} 位元組，sha256 {sent.sha256[:12]}…）')
@@ -306,27 +306,58 @@ def cmd_demo(args):
     return 0
 
 
+def _describe(principal):
+    """One line of `admin list`."""
+    parts = [principal.name, principal.role.value]
+    if principal.home:
+        parts.append(f'住在 {principal.home}')
+    if principal.role is Role.CLIENT:
+        if principal.customer:
+            parts.append(f'屬於 {principal.customer}')
+        elif not principal.service:
+            parts.append('還沒分戶')
+        parts += [label for flag, label in ((principal.external, '外部代理'), (principal.service, '平台服務'))
+                  if flag]
+    if principal.disabled:
+        parts.append('已停用')
+    return ' '.join(parts)
+
+
+NO_HOUSEHOLD_NOTE = ('還沒分戶的客戶端不和任何人同戶，只能和雙方都同意的對象、平台服務互傳。'
+                     '用 admin set NAME --customer 戶名 分戶。')
+
+
 def cmd_admin(args):
     registry = Registry(args.db)
     try:
         if args.action == 'add':
-            token = registry.add(args.name, args.role, args.home)
+            token = registry.add(args.name, args.role, args.home, customer=args.customer,
+                                 external=args.external, service=args.service)
             if token is None:
                 print(f'已登記 {args.name}：住在 {args.home}，由基地代為收發，沒有自己的憑證。', file=sys.stderr)
             else:
                 print(token)
                 print(f'已登記 {args.name}（{args.role}）。上面是它的憑證，只顯示這一次，請現在存好。',
                       file=sys.stderr)
+        elif args.action == 'set':
+            changed = registry.set(args.name, customer=args.customer, external=args.external, service=args.service)
+            print(f'已更新：{_describe(changed)}', file=sys.stderr)
         elif args.action == 'rotate':
             print(registry.rotate(args.name))
             print(f'{args.name} 換了新憑證，舊的已失效。新憑證只顯示這一次。', file=sys.stderr)
         elif args.action in ('disable', 'enable'):
             getattr(registry, args.action)(args.name)
             print(f'{args.name} 已{"停用" if args.action == "disable" else "啟用"}。', file=sys.stderr)
+        elif args.action == 'consents':
+            consents = registry.own_consents()
+            for granter, peer in sorted(consents):
+                print(f'{granter} 同意 {peer}{"（雙方都同意）" if (peer, granter) in consents else ""}')
         else:
-            for item in registry.list():
-                home = f' 住在 {item.home}' if item.home else ''
-                print(f'{item.name} {item.role.value}{home}{" 已停用" if item.disabled else ""}')
+            principals = registry.list()
+            for item in principals:
+                print(_describe(item))
+            if any(item.role is Role.CLIENT and not item.customer and not item.service for item in principals):
+                print(NO_HOUSEHOLD_NOTE, file=sys.stderr)
     except (RegistryError, EnvelopeError) as error:
         print(f'cloudyfami-portal admin: {error}', file=sys.stderr)
         return 2
@@ -553,10 +584,24 @@ def build_parser():
     add.add_argument('name')
     add.add_argument('--role', required=True, choices=[role.value for role in Role])
     add.add_argument('--home', help='the base a client lives at; that base acts for it, so it gets no token')
+    add.add_argument('--customer', help='the household a client belongs to; clients of one household may '
+                                        'always message each other')
+    add.add_argument('--external', action='store_true',
+                     help='an agent Cloudyfami does not run; it may not message other households yet')
+    add.add_argument('--service', action='store_true',
+                     help='a Cloudyfami platform service, such as mrc; every client may message it')
+    change = actions.add_parser('set', parents=[on_db], help="change a client's household or flags")
+    change.add_argument('name')
+    change.add_argument('--customer', help='the household the client belongs to')
+    change.add_argument('--external', action=argparse.BooleanOptionalAction, default=None,
+                        help='an agent Cloudyfami does not run')
+    change.add_argument('--service', action=argparse.BooleanOptionalAction, default=None,
+                        help='a Cloudyfami platform service')
     for action, text in (('rotate', 'issue a new token; the old one stops working'),
                          ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')
-    actions.add_parser('list', parents=[on_db], help='list principals (never their tokens)')
+    actions.add_parser('list', parents=[on_db], help='list principals with household and flags (never tokens)')
+    actions.add_parser('consents', parents=[on_db], help='list who consented to message whom across households')
     return parser
 
 

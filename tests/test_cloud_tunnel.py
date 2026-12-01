@@ -59,4 +59,4 @@ def test_admin_registers_principals_in_the_relay_database(tmp_path, tunnel):
     added = tunnel('admin', 'add', '甲', '--role', 'client')
     assert added.returncode == 0 and added.stdout.startswith('cfp_'), added.stderr
     assert (tmp_path / 'data' / 'cloud.sqlite3').exists()
-    assert tunnel('admin', 'list').stdout == '甲 client\n'
+    assert tunnel('admin', 'list').stdout == '甲 client 還沒分戶\n'

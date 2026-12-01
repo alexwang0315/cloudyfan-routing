@@ -7,7 +7,7 @@ import sys
 import time
 
 import pytest
-from support import Accounts, clean_env, free_port, start_server
+from support import Accounts, clean_env, free_port, opaque_manifest, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
@@ -15,7 +15,7 @@ from cloudyfami_portal.http_link import HttpLink
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.lora_link import LoRaLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
-from cloudyfami_portal.transfer import Manifest, Transfers
+from cloudyfami_portal.transfer import Transfers
 
 
 class Clock:
@@ -214,7 +214,7 @@ def test_a_file_queued_during_the_outage_crosses_by_internet_with_the_same_hash(
     net.run_until(lambda: not net.bases['甲基地'].online)
 
     origin = net.bases['甲基地'].transfers
-    manifest = Manifest.from_file(source, 'alice', 'bob')
+    manifest = opaque_manifest(source, 'alice', 'bob')
     origin.create(manifest, 'http')
     with open(source, 'rb') as reader:
         for index in range(manifest.chunk_count):

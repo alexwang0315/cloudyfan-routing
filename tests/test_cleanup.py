@@ -4,13 +4,13 @@ import sys
 import time
 
 import pytest
-from support import clean_env
+from support import clean_env, opaque_manifest
 from test_offline_redelivery import Clock
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.http_link import AccessLog
 from cloudyfami_portal.relay import NotFound
-from cloudyfami_portal.transfer import CHUNK_MIN, Manifest, Transfers
+from cloudyfami_portal.transfer import CHUNK_MIN, Transfers
 
 HOUR = 3600
 
@@ -59,7 +59,7 @@ def test_finished_transfers_and_orphaned_spool_folders_are_removed_once_old(tmp_
     transfers = Transfers(relay, spool)
     source = tmp_path / 'small.bin'
     source.write_bytes(os.urandom(CHUNK_MIN))
-    manifest = Manifest.from_file(source, '甲', '乙', chunk_size=CHUNK_MIN, clock=clock)
+    manifest = opaque_manifest(source, '甲', '乙', chunk_size=CHUNK_MIN, created_at=int(clock()))
     transfers.create(manifest, 'test')
     transfers.put_chunk(manifest.transfer_id, 0, source.read_bytes(), 'test')
     [envelope] = relay.claim('乙', 'test')

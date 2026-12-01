@@ -125,7 +125,7 @@ def test_a_short_signal_goes_out_before_a_text_queued_earlier():
 
 def test_a_file_transfer_and_an_oversized_message_are_refused_with_a_reason():
     a, _, _ = pair(LinkPolicy(max_message_bytes=600))
-    manifest = Manifest(b'\1' * 16, '基地-甲', '乙', 0, 10, 'a' * 64, 64 * 1024, ('b' * 64,), 'x.bin')
+    manifest = Manifest(b'\1' * 16, '基地-甲', '乙', 0, 10, 'a' * 64, 64 * 1024, ('b' * 64,), b'sealed')
     with pytest.raises(RefusedOnLink, match='file transfers wait for the internet'):
         a.link.send(manifest.envelope())
     big = Envelope.new('基地-甲', '乙', b'x' * 700)

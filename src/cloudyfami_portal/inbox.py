@@ -2,7 +2,6 @@
 from pathlib import Path
 
 from .envelope import Kind
-from .transfer import Manifest
 
 
 def save_path(folder, name, message_id):
@@ -17,11 +16,11 @@ def store(client, envelope, save_dir):
     record = {'id': envelope.id, 'sender': envelope.sender, 'kind': envelope.kind.name.lower(),
               'size': envelope.size, 'created_at': envelope.created_at}
     if envelope.kind is Kind.TRANSFER:
-        manifest = Manifest.from_envelope(envelope)
+        info = client.file_info(envelope)
         Path(save_dir).mkdir(parents=True, exist_ok=True)
-        target = save_path(save_dir, manifest.name, envelope.id)
+        target = save_path(save_dir, info.name, envelope.id)
         client.fetch(envelope, target)
-        record.update(file=str(target), name=manifest.name, size=manifest.size, sha256=manifest.sha256)
+        record.update(file=str(target), name=info.name, size=info.size, sha256=info.sha256)
     elif envelope.kind is Kind.FILE:
         Path(save_dir).mkdir(parents=True, exist_ok=True)
         target = save_path(save_dir, '', envelope.id)

@@ -2,7 +2,13 @@
 
 The manifest travels as an ordinary message of kind TRANSFER, so receipts, redelivery and expiry work
 exactly as for any other message. The spool is freed once that message is settled.
+
+Chunks are sealed end to end (#97). The portal sees only the public `Manifest`: sizes and hashes of the
+sealed chunks, which it needs to manage its spool and check uploads. The file's name, its real size and
+the hashes of its plaintext are a `FileInfo`, sealed inside the manifest's `sealed` field.
 """
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -14,9 +20,11 @@ from pathlib import Path
 
 from .envelope import Envelope, EnvelopeError, Kind, check_name
 from .relay import Conflict, NotFound, State
+from .sealing import CHUNK, MESSAGE, TAG_BYTES, SealError, header_aad, open_body, seal_body, seal_chunk
 
 CHUNK_MIN = 64 * 1024
 CHUNK_MAX = 8 * 1024 * 1024
+SEALED_CHUNK_MAX = CHUNK_MAX + TAG_BYTES
 DEFAULT_CHUNK = 1024 * 1024
 DEFAULT_SPOOL_LIMIT = 2 * 1024**3
 MAX_FILE_NAME_BYTES = 255
@@ -34,42 +42,30 @@ class ChunkUnavailable(LookupError):
     pass
 
 
+class FileChanged(TransferError):
+    """The file changed after it was prepared for sending; send it again as a new transfer."""
+
+
 def _is_sha256(text):
     return isinstance(text, str) and len(text) == 64 and all(ch in '0123456789abcdef' for ch in text)
 
 
-@dataclass(frozen=True)
-class Manifest:
-    transfer_id: bytes
-    sender: str
-    recipient: str
-    created_at: int
-    size: int
-    sha256: str
-    chunk_size: int
-    chunks: tuple
-    name: str = ''
+class _Chunked:
+    """`size` bytes cut into `chunk_size` pieces, with a sha256 of each piece and of the whole."""
 
-    def __post_init__(self):
-        if not isinstance(self.transfer_id, bytes) or len(self.transfer_id) != 16:
-            raise TransferError('transfer_id must be 16 bytes')
-        check_name('sender', self.sender)
-        check_name('recipient', self.recipient)
-        for field in ('created_at', 'size', 'chunk_size'):
+    def _check_chunking(self, max_chunk):
+        for field in ('size', 'chunk_size'):
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, int):
                 raise TransferError(f'{field} must be a whole number')
         if self.size < 1:
             raise TransferError('size must be at least 1 byte')
-        if not CHUNK_MIN <= self.chunk_size <= CHUNK_MAX:
-            raise TransferError(f'chunk_size must be {CHUNK_MIN}..{CHUNK_MAX} bytes')
-        if len(self.chunks) != math.ceil(self.size / self.chunk_size):
+        if not CHUNK_MIN <= self.chunk_size <= max_chunk:
+            raise TransferError(f'chunk_size must be {CHUNK_MIN}..{max_chunk} bytes')
+        if not isinstance(self.chunks, tuple) or len(self.chunks) != math.ceil(self.size / self.chunk_size):
             raise TransferError('chunk count does not match size and chunk_size')
         if not _is_sha256(self.sha256) or not all(_is_sha256(chunk) for chunk in self.chunks):
             raise TransferError('hashes must be lowercase hex sha256')
-        if not isinstance(self.name, str) or len(self.name.encode('utf-8')) > MAX_FILE_NAME_BYTES \
-                or self.name in ('.', '..') or any(ch in self.name for ch in '/\\\0'):
-            raise TransferError(f'file name must be a plain name of at most {MAX_FILE_NAME_BYTES} bytes')
 
     @property
     def id(self):
@@ -87,11 +83,38 @@ class Manifest:
     def check_chunk(self, index, data):
         return len(data) == self.chunk_length(index) and hashlib.sha256(data).hexdigest() == self.chunks[index]
 
+
+@dataclass(frozen=True)
+class Manifest(_Chunked):
+    """What the portal sees of a file: sizes and hashes of the sealed chunks, and `sealed`, a FileInfo
+    sealed for the recipient, which the portal passes on untouched."""
+
+    transfer_id: bytes
+    sender: str
+    recipient: str
+    created_at: int
+    size: int
+    sha256: str
+    chunk_size: int
+    chunks: tuple
+    sealed: bytes = b''
+
+    def __post_init__(self):
+        if not isinstance(self.transfer_id, bytes) or len(self.transfer_id) != 16:
+            raise TransferError('transfer_id must be 16 bytes')
+        check_name('sender', self.sender)
+        check_name('recipient', self.recipient)
+        if isinstance(self.created_at, bool) or not isinstance(self.created_at, int):
+            raise TransferError('created_at must be a whole number')
+        if not isinstance(self.sealed, bytes):
+            raise TransferError('sealed must be bytes')
+        self._check_chunking(SEALED_CHUNK_MAX)
+
     def to_json(self):
         return {
             'id': self.id, 'sender': self.sender, 'recipient': self.recipient, 'created_at': self.created_at,
             'size': self.size, 'sha256': self.sha256, 'chunk_size': self.chunk_size, 'chunks': list(self.chunks),
-            'name': self.name,
+            'sealed': base64.b64encode(self.sealed).decode('ascii'),
         }
 
     def to_bytes(self):
@@ -101,23 +124,12 @@ class Manifest:
     def from_json(cls, data):
         try:
             return cls(bytes.fromhex(data['id']), data['sender'], data['recipient'], data['created_at'],
-                       data['size'], data['sha256'], data['chunk_size'], tuple(data['chunks']), data.get('name', ''))
+                       data['size'], data['sha256'], data['chunk_size'], tuple(data['chunks']),
+                       base64.b64decode(data.get('sealed', ''), validate=True))
         except (TransferError, EnvelopeError):
             raise
-        except (KeyError, TypeError, ValueError) as error:
+        except (KeyError, TypeError, ValueError, binascii.Error) as error:
             raise TransferError(f'malformed manifest: {error}') from error
-
-    @classmethod
-    def from_file(cls, path, sender, recipient, *, chunk_size=DEFAULT_CHUNK, clock=time.time):
-        whole, chunks = hashlib.sha256(), []
-        size = 0
-        with open(path, 'rb') as source:
-            while piece := source.read(chunk_size):
-                whole.update(piece)
-                chunks.append(hashlib.sha256(piece).hexdigest())
-                size += len(piece)
-        return cls(os.urandom(16), sender, recipient, int(clock()), size, whole.hexdigest(), chunk_size,
-                   tuple(chunks), Path(path).name)
 
     def envelope(self):
         return Envelope(self.transfer_id, self.sender, self.recipient, self.created_at, Kind.TRANSFER,
@@ -135,6 +147,83 @@ class Manifest:
         if manifest.transfer_id != envelope.message_id:
             raise TransferError('manifest does not belong to this message')
         return manifest
+
+
+@dataclass(frozen=True)
+class FileInfo(_Chunked):
+    """What only the sender and the recipient know of a file: its name, real size and plaintext hashes."""
+
+    transfer_id: bytes
+    name: str
+    size: int
+    sha256: str
+    chunk_size: int
+    chunks: tuple
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or len(self.name.encode('utf-8')) > MAX_FILE_NAME_BYTES \
+                or self.name in ('.', '..') or any(ch in self.name for ch in '/\\\0'):
+            raise TransferError(f'file name must be a plain name of at most {MAX_FILE_NAME_BYTES} bytes')
+        self._check_chunking(CHUNK_MAX)
+
+    def fits(self, manifest):
+        """Whether `manifest` describes exactly this file's chunks once each is sealed."""
+        return manifest.transfer_id == self.transfer_id and manifest.chunk_count == self.chunk_count \
+            and manifest.chunk_size == self.chunk_size + TAG_BYTES \
+            and manifest.size == self.size + TAG_BYTES * self.chunk_count
+
+    def to_bytes(self):
+        return json.dumps({'name': self.name, 'size': self.size, 'sha256': self.sha256, 'chunk_size': self.chunk_size,
+                           'chunks': list(self.chunks)}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    @classmethod
+    def from_bytes(cls, transfer_id, raw):
+        try:
+            data = json.loads(raw)
+            return cls(transfer_id, data['name'], data['size'], data['sha256'], data['chunk_size'],
+                       tuple(data['chunks']))
+        except TransferError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise TransferError(f'malformed file details: {error}') from error
+
+
+def seal_file(pair, path, sender, recipient, *, chunk_size=DEFAULT_CHUNK, clock=time.time):
+    """Seal the file at `path` for the peer in `pair`: the manifest to send, and its FileInfo."""
+    transfer_id, created_at = os.urandom(16), int(clock())
+    chunk_key = pair.key(transfer_id, CHUNK)
+    plain, sealed = hashlib.sha256(), hashlib.sha256()
+    plain_chunks, sealed_chunks, size = [], [], 0
+    with open(path, 'rb') as source:
+        while piece := source.read(chunk_size):
+            box = seal_chunk(chunk_key, transfer_id, len(plain_chunks), piece)
+            plain.update(piece)
+            sealed.update(box)
+            plain_chunks.append(hashlib.sha256(piece).hexdigest())
+            sealed_chunks.append(hashlib.sha256(box).hexdigest())
+            size += len(piece)
+    info = FileInfo(transfer_id, Path(path).name, size, plain.hexdigest(), chunk_size, tuple(plain_chunks))
+    aad = header_aad(transfer_id, sender, recipient, created_at, Kind.TRANSFER)
+    manifest = Manifest(transfer_id, sender, recipient, created_at, size + TAG_BYTES * len(sealed_chunks),
+                        sealed.hexdigest(), chunk_size + TAG_BYTES, tuple(sealed_chunks),
+                        seal_body(pair.key(transfer_id, MESSAGE), aad, info.to_bytes()))
+    return manifest, info
+
+
+def open_file_info(pairs, manifest):
+    """The FileInfo sealed in `manifest`, and the first of `pairs` that opened it."""
+    aad = header_aad(manifest.transfer_id, manifest.sender, manifest.recipient, manifest.created_at,
+                     Kind.TRANSFER)
+    for pair in pairs:
+        try:
+            raw = open_body(pair.key(manifest.transfer_id, MESSAGE), aad, manifest.sealed)
+        except SealError:
+            continue
+        info = FileInfo.from_bytes(manifest.transfer_id, raw)
+        if not info.fits(manifest):
+            raise SealError(f'the sealed details of file {manifest.id} do not match its manifest')
+        return info, pair
+    raise SealError(f'file {manifest.id} from {manifest.sender} does not open with its pinned key')
 
 
 _LIVE = ('uploading', 'queued')

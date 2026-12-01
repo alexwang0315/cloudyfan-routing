@@ -18,7 +18,8 @@ from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
 from .keys import KeyStore, KeyStoreError, show
 from .relay import DeliveryPolicy, Relay, State
-from .transfer import DEFAULT_SPOOL_LIMIT, Transfers
+from .sealing import SealError
+from .transfer import DEFAULT_SPOOL_LIMIT, TransferError, Transfers
 
 DEFAULT_CONFIG = Path('~/.config/cloudyfami-portal/client.toml').expanduser()
 DEFAULT_STATE_DIR = Path('~/.local/state/cloudyfami-portal')
@@ -150,11 +151,11 @@ def cmd_send(args):
 
 def cmd_send_file(args):
     client = _sealing_client(args)
-    manifest = client.send_file(args.recipient, args.path, chunk_size=args.chunk_size)
-    state = _wait_for_receipt(client, args, manifest.id) or 'queued'
-    _print(args, {'id': manifest.id, 'recipient': args.recipient, 'name': manifest.name, 'size': manifest.size,
-                  'sha256': manifest.sha256, 'state': state},
-           f'{manifest.id} → {args.recipient}：{manifest.name}（{manifest.size} 位元組，{manifest.chunk_count} 塊）：{state}')
+    _, info = client.send_file(args.recipient, args.path, chunk_size=args.chunk_size)
+    state = _wait_for_receipt(client, args, info.id) or 'queued'
+    _print(args, {'id': info.id, 'recipient': args.recipient, 'name': info.name, 'size': info.size,
+                  'sha256': info.sha256, 'state': state},
+           f'{info.id} → {args.recipient}：{info.name}（{info.size} 位元組，{info.chunk_count} 塊）：{state}')
     return 0 if args.wait_ack <= 0 or state == 'acked' else 1
 
 
@@ -571,6 +572,6 @@ def main(argv=None):
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s cloudyfami-portal: %(message)s')
     try:
         return COMMANDS[args.command](args)
-    except (PortalError, KeyStoreError) as error:
+    except (PortalError, KeyStoreError, SealError, TransferError) as error:
         print(f'cloudyfami-portal: {error}', file=sys.stderr)
         return 2

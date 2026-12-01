@@ -13,6 +13,7 @@ from .envelope import EnvelopeError, Kind
 from .http_link import PortalError
 from .keys import KeyStoreError
 from .relay import State
+from .sealing import SealError
 from .transfer import TransferError
 
 PROTOCOL_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
@@ -165,7 +166,7 @@ class McpServer:
             result = self._tools[name](arguments)
         except InvalidParams:
             raise
-        except (PortalError, KeyStoreError, EnvelopeError, TransferError, OSError) as error:
+        except (PortalError, KeyStoreError, SealError, EnvelopeError, TransferError, OSError) as error:
             log.warning('%s failed: %s', name, error)
             return {'content': [{'type': 'text', 'text': str(error)}], 'isError': True}
         return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
@@ -194,9 +195,9 @@ class McpServer:
     def _send_file(self, arguments):
         recipient = _argument(arguments, 'recipient', str, required=True)
         path = Path(_argument(arguments, 'path', str, required=True)).expanduser()
-        manifest = self.client.send_file(recipient, path)
-        return {'id': manifest.id, 'recipient': recipient, 'name': manifest.name, 'size': manifest.size,
-                'sha256': manifest.sha256, 'state': 'queued'}
+        _, info = self.client.send_file(recipient, path)
+        return {'id': info.id, 'recipient': recipient, 'name': info.name, 'size': info.size,
+                'sha256': info.sha256, 'state': 'queued'}
 
     def _status(self, arguments):
         return self.client.status(_argument(arguments, 'id', str, required=True))

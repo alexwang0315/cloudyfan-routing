@@ -1,4 +1,7 @@
 """The platform and anyone on the way see who, when and how big, never content (#97)."""
+import dataclasses
+import hashlib
+import os
 import time
 
 import pytest
@@ -7,11 +10,11 @@ from support import Accounts
 from test_offline_redelivery import Clock
 
 from cloudyfami_portal import Envelope, Relay
-from cloudyfami_portal.http_link import AccessLog, HttpLink, PortalClient
+from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, PortalClient
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.keys import KeyChanged, KeyStore
 from cloudyfami_portal.sealing import Pair, seal
-from cloudyfami_portal.transfer import Transfers
+from cloudyfami_portal.transfer import CHUNK_MIN, FileChanged, Manifest, Transfers
 
 SECRET = '藏在客廳第三格抽屜的備用鑰匙'
 
@@ -126,3 +129,63 @@ def test_a_sender_whose_key_is_not_known_here_yet_waits_instead_of_being_refused
     portal.publish('丁')
     portal.clock.now += 61
     assert bob.receive() == [early]
+
+
+def a_file(tmp_path, name='家中平面圖-機密.bin'):
+    source = tmp_path / name
+    source.write_bytes(SECRET.encode() + os.urandom(2 * CHUNK_MIN))
+    return source
+
+
+def test_a_file_crosses_the_platform_sealed_and_arrives_whole(portal, tmp_path):
+    source = a_file(tmp_path)
+    manifest, sent = portal.client('甲').send_file('乙', source, chunk_size=CHUNK_MIN)
+    bob = portal.client('乙')
+    [envelope] = bob.receive(wait=2)
+    info = bob.fetch(envelope, tmp_path / 'received.bin')
+    assert info == sent and info.name == source.name
+    assert (tmp_path / 'received.bin').read_bytes() == source.read_bytes()
+    stored = portal.stored()
+    assert manifest.transfer_id in stored
+    assert SECRET.encode() not in stored and source.name.encode() not in stored
+    assert source.read_bytes()[CHUNK_MIN:CHUNK_MIN + 64] not in stored
+
+
+def test_a_chunk_replaced_together_with_its_hash_does_not_open(portal, tmp_path, monkeypatch):
+    portal.client('甲').send_file('乙', a_file(tmp_path), chunk_size=CHUNK_MIN)
+    bob = portal.client('乙')
+    [envelope] = bob.receive(wait=2)
+    manifest = Manifest.from_envelope(envelope)
+    original = bob._download_chunk
+    forged = os.urandom(manifest.chunk_length(1))
+
+    def swap_chunk_one(transfer_id, index):
+        return forged if index == 1 else original(transfer_id, index)
+
+    chunks = (*manifest.chunks[:1], hashlib.sha256(forged).hexdigest(), *manifest.chunks[2:])
+    altered = dataclasses.replace(envelope, body=dataclasses.replace(manifest, chunks=chunks).to_bytes())
+    monkeypatch.setattr(bob, '_download_chunk', swap_chunk_one)
+    with pytest.raises(FileCorrupted, match='chunk 1 does not open'):
+        bob.fetch(altered, tmp_path / 'received.bin')
+    assert not (tmp_path / 'received.bin').exists() and not (tmp_path / 'received.bin.part').exists()
+
+
+def test_a_transfer_whose_sealed_details_were_altered_is_refused(portal, tmp_path):
+    manifest, _ = portal.client('甲').send_file('乙', a_file(tmp_path), chunk_size=CHUNK_MIN)
+    sealed = bytearray(manifest.sealed)
+    sealed[-1] ^= 0x01
+    altered = dataclasses.replace(manifest, sealed=bytes(sealed)).to_bytes()
+    with portal.relay.transaction() as db:
+        db.execute('UPDATE messages SET body = ? WHERE message_id = ?', (altered, manifest.transfer_id))
+    bob = portal.client('乙')
+    assert bob.receive(wait=2) == [] and [item['id'] for item in bob.refused] == [manifest.id]
+
+
+def test_a_file_changed_after_it_was_prepared_is_not_sealed_again(portal, tmp_path):
+    source = a_file(tmp_path)
+    alice = portal.client('甲')
+    manifest, _ = alice.prepare_file('乙', source, chunk_size=CHUNK_MIN)
+    data = source.read_bytes()
+    source.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    with pytest.raises(FileChanged):
+        alice.upload(manifest, source)

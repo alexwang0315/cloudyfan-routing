@@ -100,6 +100,28 @@ def open_body(key, aad, sealed):
         raise SealError('sealed body does not open') from error
 
 
+def _chunk_nonce_and_aad(transfer_id, index):
+    position = index.to_bytes(8, 'big')
+    return bytes(4) + position, transfer_id + position
+
+
+def seal_chunk(key, transfer_id, index, data):
+    """Chunk `index` of a file: AES-256-GCM with nonce 4 zero bytes + index and aad transfer id + index,
+    both as 8-byte big-endian. Sealing the same chunk again gives the same bytes, so an upload can
+    resume; the sender checks a chunk against its plaintext hash first, so a nonce never covers two
+    different plaintexts."""
+    nonce, aad = _chunk_nonce_and_aad(transfer_id, index)
+    return AESGCM(key).encrypt(nonce, data, aad)
+
+
+def open_chunk(key, transfer_id, index, sealed):
+    nonce, aad = _chunk_nonce_and_aad(transfer_id, index)
+    try:
+        return AESGCM(key).decrypt(nonce, sealed, aad)
+    except InvalidTag as error:
+        raise SealError(f'chunk {index} does not open') from error
+
+
 def _aad(envelope):
     return header_aad(envelope.message_id, envelope.sender, envelope.recipient, envelope.created_at,
                       envelope.kind)

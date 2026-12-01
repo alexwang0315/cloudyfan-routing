@@ -1,4 +1,5 @@
 import atexit
+import hashlib
 import os
 import shutil
 import socket
@@ -11,6 +12,7 @@ from pathlib import Path
 from cloudyfami_portal.http_link import PortalClient, PortalUnreachable
 from cloudyfami_portal.identity import Registry, Role
 from cloudyfami_portal.keys import KeyStore
+from cloudyfami_portal.transfer import DEFAULT_CHUNK, Manifest
 
 SRC = Path(__file__).resolve().parents[1] / 'src'
 # Clients started by the tests keep their acknowledged ids here, never in the real home folder.
@@ -63,6 +65,14 @@ class Accounts:
 
     def close(self):
         self.registry.close()
+
+
+def opaque_manifest(path, sender, recipient, *, chunk_size=DEFAULT_CHUNK, created_at=0):
+    """A manifest for the file's bytes as they are, for tests of the platform, which never opens a chunk."""
+    data = Path(path).read_bytes()
+    chunks = tuple(hashlib.sha256(data[at:at + chunk_size]).hexdigest() for at in range(0, len(data), chunk_size))
+    return Manifest(os.urandom(16), sender, recipient, created_at, len(data), hashlib.sha256(data).hexdigest(),
+                    chunk_size, chunks)
 
 
 def free_port():

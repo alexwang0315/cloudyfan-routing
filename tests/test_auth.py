@@ -3,12 +3,12 @@ import os
 from urllib import error, parse, request
 
 import pytest
-from support import Accounts
+from support import Accounts, opaque_manifest
 
 from cloudyfami_portal import Envelope, Relay
 from cloudyfami_portal.http_link import AccessLog, Forbidden, HttpLink, PortalClient, Unauthorized
 from cloudyfami_portal.identity import Role
-from cloudyfami_portal.transfer import CHUNK_MIN, Manifest, Transfers
+from cloudyfami_portal.transfer import CHUNK_MIN, Transfers
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ def call(portal, method, path, token=None, body=None):
 def file_between(portal, tmp_path, sender, recipient):
     source = tmp_path / f'{sender}-{recipient}.bin'
     source.write_bytes(os.urandom(CHUNK_MIN + 10))
-    return portal.client(sender).send_file(recipient, source, chunk_size=CHUNK_MIN)
+    return portal.client(sender).send_file(recipient, source, chunk_size=CHUNK_MIN)[0]
 
 
 def access_rows(portal):
@@ -86,7 +86,7 @@ def test_a_client_cannot_send_under_another_name(portal, tmp_path):
     source = tmp_path / 'forged.bin'
     source.write_bytes(b'x' * 100)
     with pytest.raises(Forbidden):
-        portal.client('甲').upload(Manifest.from_file(source, '乙', '丙'), source)
+        portal.client('甲').upload_chunks(opaque_manifest(source, '乙', '丙', chunk_size=CHUNK_MIN), source.read_bytes)
     assert portal.client('丙').receive() == []
 
 

@@ -17,13 +17,23 @@ from .envelope import Envelope, EnvelopeError, Kind
 from .identity import Action, NotAllowed, RegistryError
 from .keys import KeyChanged, NoKey, UnknownPeer
 from .relay import Conflict, NotFound, State
-from .sealing import SealError, open_sealed, seal
-from .transfer import CHUNK_MAX, DEFAULT_CHUNK, ChunkUnavailable, Manifest, StorageFull, TransferError
+from .sealing import CHUNK, SealError, open_chunk, open_sealed, seal, seal_chunk
+from .transfer import (
+    DEFAULT_CHUNK,
+    SEALED_CHUNK_MAX,
+    ChunkUnavailable,
+    FileChanged,
+    Manifest,
+    StorageFull,
+    TransferError,
+    open_file_info,
+    seal_file,
+)
 
 LINK = 'http'
 MAX_WAIT_SECONDS = 30.0
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
-MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, CHUNK_MAX)
+MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, SEALED_CHUNK_MAX)
 
 
 CONSOLE = Path(__file__).with_name('console.html')
@@ -241,7 +251,7 @@ def _handler(relay, transfers, registry, access_log):
                     return 200, transfers.record(transfer_id)
                 case 'PUT', ['v1', 'transfers', transfer_id, 'chunks', index] if transfers:
                     transfer_id = self._allow_transfer(allow, Action.UPLOAD, transfer_id)
-                    data = self._raw(CHUNK_MAX)
+                    data = self._raw(SEALED_CHUNK_MAX)
                     return 200, transfers.put_chunk(transfer_id, _chunk_index(index), data, LINK)
                 case 'GET', ['v1', 'transfers', transfer_id, 'chunks', index] if transfers:
                     transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)
@@ -356,15 +366,15 @@ DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
 log = logging.getLogger(__name__)
 
 
-def _verified_chunks(manifest, partial, whole):
-    """How many leading chunks of `partial` match the manifest; those chunks are fed to `whole`."""
+def _verified_chunks(info, partial, whole):
+    """How many leading plaintext chunks of `partial` match `info`; those chunks are fed to `whole`."""
     if not partial.exists():
         return 0
     count = 0
     with open(partial, 'rb') as source:
-        while count < manifest.chunk_count:
-            data = source.read(manifest.chunk_length(count))
-            if not manifest.check_chunk(count, data):
+        while count < info.chunk_count:
+            data = source.read(info.chunk_length(count))
+            if not info.check_chunk(count, data):
                 break
             whole.update(data)
             count += 1
@@ -503,14 +513,17 @@ class PortalClient:
         return seal(self._keys().sending(self.peer_key(envelope.recipient)), envelope)
 
     def _open(self, envelope):
-        """The opened envelope, or None. A sender whose key is not known here yet is left for later."""
-        if envelope.kind is Kind.TRANSFER:
-            return envelope
+        """The opened envelope, or None. A sender whose key is not known here yet is left for later.
+
+        A file transfer stays as it is, a manifest; `file_info` and `fetch` read what is sealed in it."""
         try:
+            if envelope.kind is Kind.TRANSFER:
+                self._open_file(Manifest.from_envelope(envelope))
+                return envelope
             return open_sealed(self._keys().receiving(self.peer_key(envelope.sender)), envelope)[0]
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
-        except (KeyChanged, SealError) as error:
+        except (KeyChanged, SealError, TransferError) as error:
             log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
             self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
             self.ack(envelope)
@@ -536,21 +549,37 @@ class PortalClient:
         return self._call('GET', '/v1/transmissions')['transfers']
 
     def send_file(self, recipient, path, *, chunk_size=DEFAULT_CHUNK, on_chunk=None):
-        manifest = Manifest.from_file(path, self.name, recipient, chunk_size=chunk_size)
+        """Seal and send a file. Returns its manifest, for `upload` to resume with, and its FileInfo."""
+        manifest, info = self.prepare_file(recipient, path, chunk_size=chunk_size)
         self.upload(manifest, path, on_chunk=on_chunk)
-        return manifest
+        return manifest, info
+
+    def prepare_file(self, recipient, path, *, chunk_size=DEFAULT_CHUNK):
+        """Seal a file for `recipient` without sending it: its manifest and its FileInfo."""
+        self._publish_once()
+        return seal_file(self._keys().sending(self.peer_key(recipient)), path, self.name, recipient,
+                         chunk_size=chunk_size)
 
     def upload(self, manifest, path, *, on_chunk=None):
-        """Upload whatever chunks the portal is still missing. Safe to call again after an interruption."""
+        """Upload whatever chunks the portal is still missing. Safe to call again after an interruption.
+
+        Each chunk is checked against the file as it was prepared before it is sealed; a file changed
+        since raises FileChanged."""
+        pair = self._keys().sending(self.peer_key(manifest.recipient))
+        info, _ = open_file_info([pair], manifest)
+        key = pair.key(manifest.transfer_id, CHUNK)
         with open(path, 'rb') as source:
             def read_chunk(index):
-                source.seek(index * manifest.chunk_size)
-                return source.read(manifest.chunk_length(index))
+                source.seek(index * info.chunk_size)
+                data = source.read(info.chunk_length(index))
+                if not info.check_chunk(index, data):
+                    raise FileChanged(f'{path} changed after it was prepared; send it again')
+                return seal_chunk(key, manifest.transfer_id, index, data)
 
             return self.upload_chunks(manifest, read_chunk, on_chunk=on_chunk)
 
     def upload_chunks(self, manifest, read_chunk, *, on_chunk=None):
-        """Like `upload`, with chunks coming from `read_chunk(index)` instead of a file."""
+        """Like `upload`, with chunks already sealed coming from `read_chunk(index)`."""
         record = self._retrying('POST', '/v1/transfers', manifest.to_json())
         for index in record['missing']:
             record = self._retrying('PUT', f'/v1/transfers/{manifest.id}/chunks/{index}', body=read_chunk(index))
@@ -561,21 +590,29 @@ class PortalClient:
     def transfer(self, transfer_id):
         return self._call('GET', f'/v1/transfers/{transfer_id}')
 
-    def fetch(self, envelope, destination, *, attempts=3):
-        """Download a file transfer to `destination`, checking every chunk and the whole file.
+    def file_info(self, envelope):
+        """The name, size and hashes of the file a transfer message carries, as its sender sealed them."""
+        return self._open_file(Manifest.from_envelope(envelope))[0]
 
-        Chunks are written to `<destination>.part`. If the portal becomes unreachable, that file is
-        kept and the next fetch of the same transfer continues after the chunks it already holds,
-        once each of them is checked again against the manifest. Any other failure discards it.
+    def fetch(self, envelope, destination, *, attempts=3):
+        """Download a file transfer to `destination`, checking and opening every chunk. Returns its FileInfo.
+
+        Each sealed chunk is checked against the manifest, opened, and checked against the sender's
+        plaintext hash; at the end the whole file is checked too. Chunks are written, opened, to
+        `<destination>.part`. If the portal becomes unreachable, that file is kept and the next fetch of
+        the same transfer continues after the chunks it already holds, once each of them is checked
+        again. Any other failure discards it.
         """
         manifest = Manifest.from_envelope(envelope)
+        info, pair = self._open_file(manifest)
+        key = pair.key(manifest.transfer_id, CHUNK)
         destination = Path(destination)
         partial = destination.with_name(destination.name + '.part')
         whole = hashlib.sha256()
         try:
-            start = _verified_chunks(manifest, partial, whole)
+            start = _verified_chunks(info, partial, whole)
             with open(partial, 'r+b' if start else 'wb') as target:
-                target.seek(start * manifest.chunk_size)
+                target.seek(start * info.chunk_size)
                 target.truncate()
                 for index in range(start, manifest.chunk_count):
                     for _ in range(attempts):
@@ -584,9 +621,15 @@ class PortalClient:
                             break
                     else:
                         raise FileCorrupted(f'chunk {index} failed its hash check {attempts} times')
+                    try:
+                        data = open_chunk(key, manifest.transfer_id, index, data)
+                    except SealError as error:
+                        raise FileCorrupted(f'{error}: altered, or not sealed by {manifest.sender}') from error
+                    if not info.check_chunk(index, data):
+                        raise FileCorrupted(f'chunk {index} does not match the sender\'s hash once opened')
                     target.write(data)
                     whole.update(data)
-            if whole.hexdigest() != manifest.sha256:
+            if whole.hexdigest() != info.sha256:
                 raise FileCorrupted('the reassembled file does not match its sha256')
             partial.replace(destination)
         except PortalUnreachable:
@@ -594,7 +637,10 @@ class PortalClient:
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
-        return manifest
+        return info
+
+    def _open_file(self, manifest):
+        return open_file_info(self._keys().receiving(self.peer_key(manifest.sender)), manifest)
 
     def listen(self, handler, *, stop=None, until=None, wait=20.0, backoff=(0.5, 1.0, 2.0, 5.0, 10.0)):
         """Hand every incoming message to `handler` until `stop` is set, reconnecting on its own.

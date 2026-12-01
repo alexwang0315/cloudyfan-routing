@@ -70,11 +70,6 @@ TOOLS = [
             'required': ['id'],
         },
     },
-    {
-        'name': 'portal_list_clients',
-        'description': 'List the clients the portal has heard from and whether each is online now.',
-        'inputSchema': {'type': 'object', 'properties': {}},
-    },
 ]
 
 
@@ -108,7 +103,7 @@ class McpServer:
         self.save_dir = Path(save_dir).expanduser()
         self._tools = {
             'portal_send': self._send, 'portal_receive': self._receive, 'portal_send_file': self._send_file,
-            'portal_status': self._status, 'portal_list_clients': self._list_clients,
+            'portal_status': self._status,
         }
 
     def handle(self, message):
@@ -204,9 +199,6 @@ class McpServer:
 
     def _status(self, arguments):
         return self.client.status(_argument(arguments, 'id', str, required=True))
-
-    def _list_clients(self, arguments):
-        return {'clients': self.client.clients()}
 
 
 def _result(request_id, result):

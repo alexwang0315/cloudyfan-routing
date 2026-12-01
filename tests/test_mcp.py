@@ -64,14 +64,14 @@ def agent(portal, tmp_path):
     client.close()
 
 
-def test_handshake_negotiates_a_version_and_lists_the_five_tools(portal, tmp_path):
+def test_handshake_negotiates_a_version_and_lists_the_four_tools(portal, tmp_path):
     client = McpClient(portal, '甲', tmp_path)
     info = client.initialize()
     assert info['protocolVersion'] == '2025-06-18' and 'tools' in info['capabilities']
     assert info['serverInfo']['name'] == 'cloudyfami-portal'
     tools = client.request('tools/list')['result']['tools']
     assert {tool['name'] for tool in tools} == {
-        'portal_send', 'portal_receive', 'portal_send_file', 'portal_status', 'portal_list_clients'}
+        'portal_send', 'portal_receive', 'portal_send_file', 'portal_status'}
     assert all(tool['inputSchema']['type'] == 'object' for tool in tools)
     assert client.request('ping')['result'] == {}
     client.close()
@@ -126,13 +126,6 @@ def test_files_go_both_ways_between_an_agent_and_the_command_line(agent, portal,
         assert hashlib.sha256(saved.read()).hexdigest() == digest
 
 
-def test_portal_list_clients_matches_the_command_line(agent, portal):
-    agent.call('portal_send', recipient='乙', text='hi')
-    from_mcp = agent.call('portal_list_clients')['clients']
-    assert [(item['name'], item['online']) for item in from_mcp] == [('甲', True)]
-    assert from_mcp == json_lines(cli(portal, '甲', 'clients', '--json').stdout)[0]['clients']
-
-
 def test_two_agents_trade_a_message_each_way(portal, tmp_path):
     alice, bob = McpClient(portal, '甲', tmp_path / 'a'), McpClient(portal, '乙', tmp_path / 'b')
     alice.initialize()
@@ -144,7 +137,6 @@ def test_two_agents_trade_a_message_each_way(portal, tmp_path):
     [answer] = alice.call('portal_receive', wait_seconds=2)['messages']
     assert answer['sender'] == '乙' and answer['text'] == '晚上十點'
     assert alice.call('portal_status', id=question['id'])['state'] == 'acked'
-    assert {item['name'] for item in alice.call('portal_list_clients')['clients']} == {'甲', '乙'}
     alice.close()
     bob.close()
 
@@ -166,7 +158,7 @@ def test_protocol_and_tool_errors_are_reported_the_way_mcp_expects(agent):
 def test_stdout_carries_only_protocol_messages(portal, tmp_path):
     client = McpClient(f'http://127.0.0.1:{free_port()}', '甲', tmp_path)
     client.initialize()
-    failed = client.request('tools/call', {'name': 'portal_list_clients', 'arguments': {}})
+    failed = client.request('tools/call', {'name': 'portal_receive', 'arguments': {}})
     assert failed['result']['isError'] is True
     stderr = client.close()
-    assert 'portal_list_clients failed' in stderr
+    assert 'portal_receive failed' in stderr

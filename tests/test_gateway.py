@@ -304,6 +304,8 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
     try:
         assert '甲基地' in base.stdout.readline()
         alice, dave = at_base.client('alice'), at_cloud.client('dave')
+        at_base.registry.keys.put('dave', at_cloud.keys('dave').public_key)
+        at_cloud.publish('alice')
         sent = alice.send('dave', '從基地經雲端')
         [got] = dave.receive(wait=10)
         assert got == sent
@@ -365,13 +367,15 @@ def test_a_client_the_cloud_refuses_does_not_hold_up_the_others(tmp_path, nets):
     net = nets(tmp_path, bases=['甲基地'], edges=[], homes={'alice': '甲基地', 'carol': '甲基地', 'dave': 'cloud'},
                uplinks=['甲基地'])
     net.accounts.registry.disable('alice')
+    net.accounts.publish('alice')
+    net.accounts.publish('carol')
     dave = net.accounts.client('dave')
     dave.send('alice', '給已停用的 alice')
     to_carol = dave.send('carol', '給 carol')
     received = []
     net.run_until(lambda: received.extend(net.take('甲基地', 'carol')) or received)
     net.run(5)
-    assert received == [to_carol] and net.bases['甲基地'].online
+    assert [envelope.id for envelope in received] == [to_carol.id] and net.bases['甲基地'].online
     refusals = [entry for entry in net.bases['甲基地'].log if entry['event'] == 'refused']
     assert len(refusals) == 1 and 'alice' in refusals[0]['detail'] and '403' in refusals[0]['detail']
     assert net.take('甲基地', 'alice') == []

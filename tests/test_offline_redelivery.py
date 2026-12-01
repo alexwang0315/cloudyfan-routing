@@ -53,9 +53,10 @@ def test_messages_sent_while_the_recipient_is_offline_arrive_in_order_once_it_re
 
 def test_a_message_resent_three_times_reaches_the_recipient_once(portal):
     alice, bob = portal.client('甲'), portal.client('乙')
-    sent = alice.send('乙', '重送三次')
-    for _ in range(3):
-        alice.resend(sent)
+    sent = Envelope.new('甲', '乙', '重送三次')
+    sealed = alice.seal(sent)
+    for _ in range(4):
+        alice.resend(sealed)
     assert bob.receive() == [sent]
     assert bob.receive() == []
 

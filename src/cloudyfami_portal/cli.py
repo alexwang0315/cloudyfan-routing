@@ -16,6 +16,7 @@ from . import inbox
 from .envelope import EnvelopeError, Kind
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
+from .keys import KeyStore, KeyStoreError, show
 from .relay import DeliveryPolicy, Relay, State
 from .transfer import DEFAULT_SPOOL_LIMIT, Transfers
 
@@ -43,8 +44,10 @@ def read_token(token_file=None, config=None):
     return (config or {}).get('token')
 
 
-def client_settings(args):
-    """Portal URL, client name and token: command line first, then environment, then the config file."""
+def client_settings(args, *, portal=True):
+    """Portal URL, client name and token: command line first, then environment, then the config file.
+
+    With `portal=False` only the name is needed, for commands that stay on this machine."""
     config_path = args.config or os.environ.get('CLOUDYFAMI_PORTAL_CONFIG')
     config = {}
     if config_path or DEFAULT_CONFIG.exists():
@@ -55,6 +58,10 @@ def client_settings(args):
             raise SettingsError(f'cannot read config {path}: {error}') from error
     url = args.url or os.environ.get('CLOUDYFAMI_PORTAL_URL') or config.get('url')
     name = args.name or os.environ.get('CLOUDYFAMI_PORTAL_NAME') or config.get('name')
+    if not portal:
+        if not name:
+            raise SettingsError('set this client\'s name with --name, CLOUDYFAMI_PORTAL_NAME, or a config file')
+        return url, name, None
     if not url or not name:
         raise SettingsError('set the portal URL and this client\'s name with --url/--name, '
                             'CLOUDYFAMI_PORTAL_URL/CLOUDYFAMI_PORTAL_NAME, or a config file')
@@ -65,20 +72,33 @@ def client_settings(args):
     return url, name, token
 
 
+def state_folder(args=None):
+    """Where a client keeps its keys and the ids it acknowledged: --state-dir, then environment, then default."""
+    folder = getattr(args, 'state_dir', None) or os.environ.get('CLOUDYFAMI_PORTAL_STATE_DIR') or DEFAULT_STATE_DIR
+    return Path(folder).expanduser()
+
+
 def acked_file(args, name):
-    """Where a receiving client keeps the ids it acknowledged: --state-dir, then environment, then default."""
-    folder = args.state_dir or os.environ.get('CLOUDYFAMI_PORTAL_STATE_DIR') or DEFAULT_STATE_DIR
-    return Path(folder).expanduser() / f'acked-{parse.quote(name, safe="")}.txt'
+    return state_folder(args) / f'acked-{parse.quote(name, safe="")}.txt'
+
+
+def connect(url, name, token, *, state_dir=None, acked_file=None):
+    """A client that seals what it sends and opens what it receives, with its key made if it has none."""
+    keys = KeyStore(state_dir or state_folder(), name)
+    keys.create()
+    return PortalClient(url, name, token=token, keys=keys, acked_file=acked_file)
 
 
 def _client(args):
+    """A client for status and log commands, which neither seal nor open anything."""
     url, name, token = client_settings(args)
     return PortalClient(url, name, token=token)
 
 
-def _receiving_client(args):
+def _sealing_client(args, *, receiving=False):
     url, name, token = client_settings(args)
-    return PortalClient(url, name, token=token, acked_file=acked_file(args, name))
+    return connect(url, name, token, state_dir=state_folder(args),
+                   acked_file=acked_file(args, name) if receiving else None)
 
 
 def _print(args, record, text):
@@ -94,7 +114,7 @@ def _wait_for_receipt(client, args, message_id):
 def cmd_ask(args):
     from .compute import ComputeError, ComputeRequest, ask
 
-    client = _client(args)
+    client = _sealing_client(args)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     try:
         request = ComputeRequest(prompt, system=args.system or '', data_class=args.data_class, prefer=args.prefer,
@@ -117,7 +137,7 @@ def cmd_ask(args):
 
 
 def cmd_send(args):
-    client = _client(args)
+    client = _sealing_client(args)
     kind = Kind.SIGNAL if args.signal else Kind.TEXT
     text = args.text if args.text is not None else sys.stdin.read()
     sent = client.reply(args.reply_to, args.recipient, text, kind) if args.reply_to else \
@@ -129,7 +149,7 @@ def cmd_send(args):
 
 
 def cmd_send_file(args):
-    client = _client(args)
+    client = _sealing_client(args)
     manifest = client.send_file(args.recipient, args.path, chunk_size=args.chunk_size)
     state = _wait_for_receipt(client, args, manifest.id) or 'queued'
     _print(args, {'id': manifest.id, 'recipient': args.recipient, 'name': manifest.name, 'size': manifest.size,
@@ -139,7 +159,7 @@ def cmd_send_file(args):
 
 
 def cmd_listen(args):
-    client = _receiving_client(args)
+    client = _sealing_client(args, receiving=True)
     save_dir = Path(args.save_dir).expanduser()
     stop = threading.Event()
     handled = []
@@ -214,7 +234,43 @@ def cmd_clients(args):
 def cmd_mcp(args):
     from .mcp_server import McpServer
 
-    McpServer(_receiving_client(args), args.save_dir).serve()
+    McpServer(_sealing_client(args, receiving=True), args.save_dir).serve()
+    return 0
+
+
+def cmd_keys(args):
+    url, name, token = client_settings(args, portal=args.action not in ('show', 'peers'))
+    keys = KeyStore(state_folder(args), name)
+    if args.action == 'peers':
+        peers = keys.peers()
+        if args.json:
+            _print(args, {'peers': peers}, '')
+        else:
+            for peer, fp in sorted(peers.items()):
+                print(f'{peer} {show(fp)}')
+        return 0
+    if args.action == 'show':
+        _print(args, {'name': name, 'fingerprint': keys.fingerprint.hex()},
+               f'{name} 的金鑰指紋：{show(keys.fingerprint)}')
+        return 0
+    client = PortalClient(url, name, token=token, keys=keys)
+    if args.action == 'trust':
+        new = client.directory_key(args.peer)
+        old = keys.trust(args.peer, new)
+        replaced = f'，取代原本記下的 {show(old)}' if old else ''
+        _print(args, {'peer': args.peer, 'fingerprint': keys.peers()[args.peer], 'replaced': old},
+               f'已接受 {args.peer} 的金鑰 {show(keys.peers()[args.peer])}{replaced}')
+        return 0
+    if args.action == 'init':
+        made = keys.create()
+        client.publish_key()
+        done = '產生並登記了金鑰' if made else '的金鑰已登記'
+    else:
+        keys.rotate()
+        client.publish_key()
+        done = '換了新金鑰並登記；舊金鑰留著，換之前寄來的訊息照樣打得開'
+    _print(args, {'name': name, 'fingerprint': keys.fingerprint.hex()},
+           f'{name} {done}。指紋：{show(keys.fingerprint)}')
     return 0
 
 
@@ -224,10 +280,12 @@ def cmd_demo(args):
         relay, registry = Relay(db), Registry(db)
         link = HttpLink(relay, registry=registry).start()
         try:
-            alice, bob, operator = (PortalClient(link.url, name, token=registry.add(name, role))
-                                    for name, role in (('甲', Role.CLIENT), ('乙', Role.CLIENT), ('營運', Role.OPERATOR)))
+            alice, bob = (connect(link.url, name, registry.add(name, Role.CLIENT), state_dir=folder)
+                          for name in ('甲', '乙'))
+            operator = PortalClient(link.url, '營運', token=registry.add('營運', Role.OPERATOR))
             sent = alice.send('乙', '你好，這是經平台轉送的測試訊息')
             print(f'甲 送出 {sent.id}（{sent.size} 位元組，sha256 {sent.sha256[:12]}…）')
+            print(f'平台上存的是密文（{relay.status(sent.message_id)["size"]} 位元組），平台自己打不開')
             for received in bob.receive(wait=2):
                 print(f'乙 收到 {received.id}：{received.body.decode("utf-8")}')
                 print(f'乙 核對雜湊值：{"一致" if received.sha256 == sent.sha256 else "不一致"}')
@@ -384,12 +442,9 @@ def _client_options(parser):
     parser.add_argument('--config', help=f'TOML file with url, name and token (default: {DEFAULT_CONFIG})')
     parser.add_argument('--token-file', help='file holding this client\'s token '
                                              '(CLOUDYFAMI_PORTAL_TOKEN takes precedence)')
-    parser.add_argument('--json', action='store_true', help='print one JSON object per line')
-
-
-def _state_option(parser):
-    parser.add_argument('--state-dir', help='where acknowledged message ids are kept across restarts '
+    parser.add_argument('--state-dir', help='where keys and acknowledged message ids are kept '
                         f'(default: CLOUDYFAMI_PORTAL_STATE_DIR or {DEFAULT_STATE_DIR})')
+    parser.add_argument('--json', action='store_true', help='print one JSON object per line')
 
 
 def build_parser():
@@ -458,7 +513,6 @@ def build_parser():
 
     listen = commands.add_parser('listen', help='print incoming messages, or hand them to --exec')
     _client_options(listen)
-    _state_option(listen)
     listen.add_argument('--exec', help='shell command run per message; the body is on stdin and '
                                        'CLOUDYFAMI_MESSAGE_ID/SENDER/KIND/FILE are set. Exit 0 acknowledges')
     listen.add_argument('--save-dir', default='.', help='where received files are written')
@@ -478,8 +532,18 @@ def build_parser():
 
     mcp = commands.add_parser('mcp', help='run an MCP server on stdio for an AI agent')
     _client_options(mcp)
-    _state_option(mcp)
     mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal', help='where received files are written')
+
+    keys = commands.add_parser('keys', help="this client's key: make, show or replace it, and trust a peer's")
+    key_actions = keys.add_subparsers(dest='action', required=True)
+    for action, text in (('init', 'make this client\'s key if it has none, and publish it'),
+                         ('show', 'print this client\'s fingerprint, for comparing in person or by phone'),
+                         ('rotate', 'make a new key and publish it; the old one still opens earlier messages'),
+                         ('peers', 'list the peers whose keys this client has pinned')):
+        _client_options(key_actions.add_parser(action, help=text))
+    trust = key_actions.add_parser('trust', help="accept a peer's new key after checking its fingerprint")
+    _client_options(trust)
+    trust.add_argument('peer')
 
     admin = commands.add_parser('admin', help='register who may use the portal; acts directly on its database')
     actions = admin.add_subparsers(dest='action', required=True)
@@ -498,7 +562,7 @@ def build_parser():
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask, 'admin': cmd_admin}
+            'ask': cmd_ask, 'admin': cmd_admin, 'keys': cmd_keys}
 
 
 def main(argv=None):
@@ -506,6 +570,6 @@ def main(argv=None):
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s cloudyfami-portal: %(message)s')
     try:
         return COMMANDS[args.command](args)
-    except PortalError as error:
+    except (PortalError, KeyStoreError) as error:
         print(f'cloudyfami-portal: {error}', file=sys.stderr)
         return 2

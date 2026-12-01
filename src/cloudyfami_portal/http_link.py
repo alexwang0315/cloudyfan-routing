@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, parse, request
@@ -14,7 +15,9 @@ from .acked import AckedIds
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, EnvelopeError, Kind
 from .identity import Action, NotAllowed, RegistryError
+from .keys import KeyChanged, NoKey, UnknownPeer
 from .relay import Conflict, NotFound, State
+from .sealing import SealError, open_sealed, seal
 from .transfer import CHUNK_MAX, DEFAULT_CHUNK, ChunkUnavailable, Manifest, StorageFull, TransferError
 
 LINK = 'http'
@@ -340,8 +343,13 @@ class Forbidden(PortalError):
     """The portal knows this client but does not let it do this."""
 
 
+class NotFoundError(PortalError):
+    """The portal has no such thing."""
+
+
 _ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
-                'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden}
+                'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden,
+                'not_found': NotFoundError}
 
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
@@ -366,34 +374,53 @@ def _verified_chunks(manifest, partial, whole):
 class PortalClient:
     """A client that dials out to the portal.
 
+    Everything it sends is sealed for the recipient, and everything it hands to its caller was opened
+    and checked first (see `sealing`). A message that is not sealed, does not open, or comes from a
+    sender whose key no longer matches the pinned one is refused: acknowledged so it is not handed out
+    again, logged with the reason, and never returned.
+
     Sends and acknowledgements are retried with the same message id, so a retry never creates a
     second message. Messages this client already acknowledged are dropped if the portal hands them
     out again, which happens when an acknowledgement was lost on the way. With `acked_file`, that
     memory survives a restart of the client.
     """
 
-    def __init__(self, base_url, name, *, token, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS,
+    def __init__(self, base_url, name, *, token, keys=None, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS,
                  sleep=time.sleep, acked_file=None):
-        """`token` is the credential the portal issued for `name`, or for the base acting on its behalf."""
+        """`token` is the credential the portal issued for `name`, or for the base acting on its behalf.
+
+        `keys` is this client's `KeyStore`. Its public key is put in the directory at this client's
+        home on first use, once per client. Only a base's uplink goes without keys: it moves envelopes
+        that are already sealed, as they are. Without keys, `receive` returns envelopes unopened and
+        everything that seals or opens raises NoKey.
+        """
         self._base = base_url.rstrip('/')
         self.name = name
         self._token = token
+        self.keys = keys
         self._timeout = timeout
         self._retry_delays = tuple(retry_delays)
         self._sleep = sleep
         self.acked = AckedIds(acked_file)
         self.connectivity = Connectivity(mode=Mode.ONLINE)
         self.keep_receipts = False
+        self.refused = deque(maxlen=100)
+        self._peer_keys = {}
+        self._published = False
 
     @property
     def online(self):
         return self.connectivity.mode is Mode.ONLINE
 
     def send(self, recipient, body, kind=Kind.TEXT):
-        return self.resend(Envelope.new(self.name, recipient, body, kind))
+        """Seal and send. Returns the envelope as written, before sealing."""
+        envelope = Envelope.new(self.name, recipient, body, kind)
+        self.resend(self.seal(envelope))
+        return envelope
 
     def resend(self, envelope):
-        """Send an envelope that may already have reached the portal. The portal keeps only one copy."""
+        """Send an envelope, already sealed, that may already have reached the portal. The portal keeps
+        only one copy, as long as the bytes are the same: resend the sealed envelope, never seal again."""
         self._retrying('POST', '/v1/messages', envelope.to_json())
         return envelope
 
@@ -406,15 +433,18 @@ class PortalClient:
         original_id = original.message_id if isinstance(original, Envelope) else bytes.fromhex(original)
         envelope = Envelope.reply_to(original_id, self.name, recipient, body, kind)
         try:
-            return self.resend(envelope)
+            self.resend(self.seal(envelope))
         except ConflictError:
-            return envelope
+            pass
+        return envelope
 
     def receive(self, *, wait=0.0, limit=10, only=None):
         """Collect due messages. With `only`, a list of hex ids, just those; the rest stay queued."""
         path = f'/v1/inbox/{parse.quote(self.name, safe="")}?wait={wait}&limit={limit}'
         if only:
             path += '&only=' + ','.join(only)
+        if self.keys is not None:
+            self._publish_once()
         data = self._call('GET', path, extra_timeout=wait)
         fresh = []
         for item in data['messages']:
@@ -423,9 +453,61 @@ class PortalClient:
                 self.ack(envelope)
             elif envelope.id in self.acked:
                 self._ack_remote(envelope.id)
-            else:
+            elif self.keys is None or envelope.kind is Kind.RECEIPT:
                 fresh.append(envelope)
+            elif (opened := self._open(envelope)) is not None:
+                fresh.append(opened)
         return fresh
+
+    def publish_key(self):
+        """Put this client's public key in the directory at its home, where others look it up."""
+        public_key = base64.b64encode(self._keys().public_key).decode('ascii')
+        self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', {'public_key': public_key})
+
+    def directory_key(self, peer):
+        """The public key the directory at this client's home holds for `peer`, unchecked."""
+        try:
+            record = self._retrying('GET', f'/v1/keys/{parse.quote(peer, safe="")}')
+        except NotFoundError as error:
+            raise UnknownPeer(f'{peer} has not published a key at {self._base} yet') from error
+        return base64.b64decode(record['public_key'])
+
+    def peer_key(self, peer):
+        """`peer`'s public key, pinned the first time it is used. Raises KeyChanged if it changed since."""
+        if peer not in self._peer_keys:
+            public_key = self.directory_key(peer)
+            self._keys().pin(peer, public_key)
+            self._peer_keys[peer] = public_key
+        return self._peer_keys[peer]
+
+    def _publish_once(self):
+        if not self._published:
+            self.publish_key()
+            self._published = True
+
+    def _keys(self):
+        if self.keys is None:
+            raise NoKey(f'{self.name} has no key store, so it cannot seal or open messages')
+        return self.keys
+
+    def seal(self, envelope):
+        """`envelope` with its body sealed for its recipient, ready for `resend`."""
+        self._publish_once()
+        return seal(self._keys().sending(self.peer_key(envelope.recipient)), envelope)
+
+    def _open(self, envelope):
+        """The opened envelope, or None. A sender whose key is not known here yet is left for later."""
+        if envelope.kind is Kind.TRANSFER:
+            return envelope
+        try:
+            return open_sealed(self._keys().receiving(self.peer_key(envelope.sender)), envelope)[0]
+        except UnknownPeer as error:
+            log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
+        except (KeyChanged, SealError) as error:
+            log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
+            self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
+            self.ack(envelope)
+        return None
 
     def ack(self, envelope):
         self.acked.add(envelope.id)
@@ -515,6 +597,7 @@ class PortalClient:
         A message is acknowledged only after `handler` returns. If `handler` raises, the message is
         left unacknowledged and the portal hands it out again after its ack timeout.
         """
+        self._keys()
         stop = stop or threading.Event()
         failures = 0
         while not stop.is_set():

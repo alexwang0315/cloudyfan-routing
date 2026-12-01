@@ -6,11 +6,12 @@ import threading
 import time
 
 import pytest
-from support import Accounts, clean_env, free_port, start_server
+from support import STATE_DIR, Accounts, clean_env, free_port, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.cli import SettingsError, build_parser, client_settings
 from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.keys import KeyStore
 
 
 @pytest.fixture
@@ -26,8 +27,8 @@ def portal(tmp_path):
 
 def cli(portal, name, *args, stdin=None, env=None, timeout=30):
     """Run a client command as `name`, with its token in the environment."""
-    command = [sys.executable, '-B', '-m', 'cloudyfami_portal', args[0], '--url', portal.url, '--name', name,
-               *args[1:]]
+    command = [sys.executable, '-B', '-m', 'cloudyfami_portal', *args[0].split(), '--url', portal.url,
+               '--name', name, *args[1:]]
     env = {'CLOUDYFAMI_PORTAL_TOKEN': portal.token(name), **(env or {})}
     return subprocess.run(command, check=False, input=stdin, capture_output=True, text=True, timeout=timeout,
                           env=clean_env(**env))
@@ -207,6 +208,10 @@ def test_admin_registers_rotates_and_disables_clients_of_a_running_portal(tmp_pa
                               check=False, capture_output=True, text=True, timeout=30, env=clean_env())
 
     try:
+        initialized = subprocess.run(
+            [sys.executable, '-B', '-m', 'cloudyfami_portal', 'keys', 'init', '--url', url, '--name', '乙'],
+            check=False, capture_output=True, text=True, timeout=30, env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=receiver))
+        assert initialized.returncode == 0 and '指紋' in initialized.stdout, initialized.stderr
         first = send('第一次', token_file)
         assert first.returncode == 0, first.stderr
         rotated = admin(db, 'rotate', '甲')
@@ -218,7 +223,8 @@ def test_admin_registers_rotates_and_disables_clients_of_a_running_portal(tmp_pa
         assert refused.returncode == 2 and 'unauthorized' in refused.stderr
         admin(db, 'enable', '甲')
         assert send('恢復', token_file).returncode == 0
-        texts = [envelope.body.decode() for envelope in PortalClient(url, '乙', token=receiver).receive(limit=10)]
+        texts = [envelope.body.decode() for envelope in
+                 PortalClient(url, '乙', token=receiver, keys=KeyStore(STATE_DIR, '乙')).receive(limit=10)]
         assert texts == ['第一次', '新憑證', '恢復']
     finally:
         server.kill()
@@ -234,3 +240,22 @@ def test_serve_warns_when_no_one_is_registered(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_keys_from_the_command_line_show_pin_rotate_and_trust(portal, tmp_path):
+    here = ('--state-dir', str(tmp_path))
+    made = json_lines(cli(portal, '甲', 'keys init', '--json', *here).stdout)[0]
+    assert json_lines(cli(portal, '甲', 'keys show', '--json', *here).stdout) == [made]
+    assert cli(portal, '乙', 'keys init', *here).returncode == 0
+    assert cli(portal, '甲', 'send', '乙', '你好', '--wait-ack', '0', *here).returncode == 0
+    assert cli(portal, '乙', 'listen', '--count', '1', '--wait', '1', *here).returncode == 0
+    assert json_lines(cli(portal, '乙', 'keys peers', '--json', *here).stdout) == [
+        {'peers': {'甲': made['fingerprint']}}]
+
+    rotated = json_lines(cli(portal, '甲', 'keys rotate', '--json', *here).stdout)[0]
+    assert rotated['fingerprint'] != made['fingerprint']
+    refused = cli(portal, '乙', 'send', '甲', '金鑰換了嗎', '--wait-ack', '0', *here)
+    assert refused.returncode == 2 and 'keys trust 甲' in refused.stderr
+    trusted = cli(portal, '乙', 'keys trust', '甲', *here)
+    assert trusted.returncode == 0 and '取代' in trusted.stdout, trusted.stderr
+    assert cli(portal, '乙', 'send', '甲', '核對過了', '--wait-ack', '0', *here).returncode == 0

@@ -67,7 +67,9 @@ def test_a_restarted_client_does_not_see_a_message_it_acknowledged_before_the_re
 
 
 def test_listen_keeps_acknowledged_ids_in_the_state_folder(portal, tmp_path):  # noqa: F811
-    sent = json_lines(cli(portal, '甲', 'send', '乙', '記下來', '--wait-ack', '0', '--json').stdout)[0]
-    listened = cli(portal, '乙', 'listen', '--count', '1', '--wait', '1', '--state-dir', str(tmp_path))
+    here = ('--state-dir', str(tmp_path))
+    assert cli(portal, '乙', 'keys init', *here).returncode == 0
+    sent = json_lines(cli(portal, '甲', 'send', '乙', '記下來', '--wait-ack', '0', '--json', *here).stdout)[0]
+    listened = cli(portal, '乙', 'listen', '--count', '1', '--wait', '1', *here)
     assert listened.returncode == 0, listened.stderr
     assert (tmp_path / 'acked-%E4%B9%99.txt').read_text().split() == [sent['id']]

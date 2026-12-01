@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cloudyfami_portal.http_link import PortalClient, PortalUnreachable
 from cloudyfami_portal.identity import Registry, Role
+from cloudyfami_portal.keys import KeyStore
 
 SRC = Path(__file__).resolve().parents[1] / 'src'
 # Clients started by the tests keep their acknowledged ids here, never in the real home folder.
@@ -18,27 +19,47 @@ atexit.register(shutil.rmtree, STATE_DIR, ignore_errors=True)
 
 
 OPERATOR = '營運'
+CAST = ('甲', '乙', '丙')
 
 
 class Accounts:
     """The principals of one portal's database, registered the first time a test names them.
 
-    A name is registered as a client unless a role is given on first use. '營運' is the operator.
+    A name is registered as a client unless a role is given on first use. '營運' is the operator, and
+    the usual cast of clients, 甲, 乙 and 丙, is registered up front so anyone can write to them.
+
+    A client that talks to this portal directly gets a key in `state_dir`, published here at once;
+    one homed at a base publishes at its base instead, so only `publish` puts it here. By default all
+    tests share one state folder with the command-line clients they start, so each name has one key,
+    as on one device; a test that changes keys passes a folder of its own.
     """
 
-    def __init__(self, db, url=None):
+    def __init__(self, db, url=None, *, state_dir=None):
         self.registry = Registry(db)
         self.url = url
+        self.state_dir = state_dir or STATE_DIR
         self._tokens = {}
         self.token(OPERATOR, Role.OPERATOR)
+        for name in CAST:
+            self.token(name)
 
     def token(self, name, role=Role.CLIENT, home=None):
         if name not in self._tokens:
             self._tokens[name] = self.registry.add(name, role, home)
+            if Role(role) is Role.CLIENT and home is None:
+                self.publish(name)
         return self._tokens[name]
 
+    def keys(self, name):
+        store = KeyStore(self.state_dir, name)
+        store.create()
+        return store
+
+    def publish(self, name):
+        self.registry.keys.put(name, self.keys(name).public_key)
+
     def client(self, name, *, url=None, **options):
-        return PortalClient(url or self.url, name, token=self.token(name), **options)
+        return PortalClient(url or self.url, name, token=self.token(name), keys=self.keys(name), **options)
 
     def close(self):
         self.registry.close()

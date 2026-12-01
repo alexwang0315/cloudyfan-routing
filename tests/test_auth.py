@@ -118,7 +118,7 @@ def test_only_an_operator_sees_the_client_list_and_the_transmission_log(portal):
 def test_rotating_a_token_keeps_the_identity_and_its_history(portal):
     old = portal.client('甲')
     sent = old.send('乙', '換憑證前送出')
-    new = PortalClient(portal.url, '甲', token=portal.registry.rotate('甲'))
+    new = PortalClient(portal.url, '甲', token=portal.registry.rotate('甲'), keys=portal.keys('甲'))
     with pytest.raises(Unauthorized):
         old.status(sent.id)
     assert [step['state'] for step in new.status(sent.id)['history']] == ['queued']
@@ -141,11 +141,13 @@ def test_a_base_collects_only_for_the_clients_homed_at_it(portal):
     base_token = portal.token('甲基地', Role.BASE)
     portal.token('alice', Role.CLIENT, home='甲基地')
     portal.token('bob', Role.CLIENT, home='乙基地')
+    portal.publish('alice')
+    portal.publish('bob')
     dave = portal.client('dave')
     to_alice, to_bob = dave.send('alice', '給 alice'), dave.send('bob', '給 bob')
     as_alice = PortalClient(portal.url, 'alice', token=base_token)
     [got] = as_alice.receive()
-    assert got == to_alice
+    assert got.id == to_alice.id and to_alice.body not in got.body
     as_alice.ack(got)
     assert dave.status(to_alice.id)['state'] == 'acked'
     as_bob = PortalClient(portal.url, 'bob', token=base_token)
@@ -159,7 +161,7 @@ def test_a_base_collects_only_for_the_clients_homed_at_it(portal):
 def test_tokens_never_reach_the_database_or_the_access_log(portal, tmp_path):
     tokens = [portal.token(name) for name in ('甲', '乙')] + [portal.token('營運')]
     tokens.append(portal.registry.rotate('甲'))
-    PortalClient(portal.url, '甲', token=tokens[-1]).send('乙', 'hi')
+    PortalClient(portal.url, '甲', token=tokens[-1], keys=portal.keys('甲')).send('乙', 'hi')
     portal.client('乙').receive()
     call(portal, 'GET', '/v1/clients', tokens[2])
     call(portal, 'GET', '/v1/clients', 'cfp_wrong-token-value')

@@ -4,6 +4,7 @@
         [--name scout-compute] [--token-file PATH] [--ollama http://127.0.0.1:11434] [--vendor scout]
 
 The token comes from CLOUDYFAMI_PORTAL_TOKEN, then --token-file, as for the command line.
+Its key is made on first run and kept in CLOUDYFAMI_PORTAL_STATE_DIR, as for the command line.
 
 It answers every compute request, including care data, because the model runs in the household.
 It costs nothing, so the cost ceiling does not matter here. If the model cannot be reached, the
@@ -19,9 +20,8 @@ from urllib import error, request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cloudyfami_portal.cli import SettingsError, read_token
+from cloudyfami_portal.cli import SettingsError, connect, read_token
 from cloudyfami_portal.compute import ComputeReply, serve
-from cloudyfami_portal.http_link import PortalClient
 
 THINKING = re.compile(r'<think>.*?</think>', re.DOTALL)
 
@@ -64,7 +64,7 @@ def main():
         raise SettingsError('set the worker\'s token with CLOUDYFAMI_PORTAL_TOKEN or --token-file')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s ollama-worker: %(message)s')
     try:
-        serve(PortalClient(args.url, args.name, token=token), handler(args.ollama, args.model, args.vendor))
+        serve(connect(args.url, args.name, token), handler(args.ollama, args.model, args.vendor))
     except KeyboardInterrupt:
         pass
 

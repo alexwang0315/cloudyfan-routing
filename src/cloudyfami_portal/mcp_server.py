@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__, inbox
 from .envelope import EnvelopeError, Kind
 from .http_link import PortalError
+from .keys import KeyStoreError
 from .relay import State
 from .transfer import TransferError
 
@@ -164,7 +165,7 @@ class McpServer:
             result = self._tools[name](arguments)
         except InvalidParams:
             raise
-        except (PortalError, EnvelopeError, TransferError, OSError) as error:
+        except (PortalError, KeyStoreError, EnvelopeError, TransferError, OSError) as error:
             log.warning('%s failed: %s', name, error)
             return {'content': [{'type': 'text', 'text': str(error)}], 'isError': True}
         return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],

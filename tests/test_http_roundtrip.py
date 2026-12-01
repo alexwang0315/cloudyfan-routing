@@ -5,6 +5,7 @@ from support import Accounts
 
 from cloudyfami_portal import Kind, Relay, State
 from cloudyfami_portal.http_link import AccessLog, HttpLink, PortalClient, PortalError
+from cloudyfami_portal.sealing import OVERHEAD
 
 
 @pytest.fixture
@@ -58,7 +59,7 @@ def test_transmission_log_records_who_what_and_each_state(portal):
     log = [item for item in portal.client('營運').transmissions() if item['id'] == sent.id]
     assert [item['to'] for item in log] == ['queued', 'delivered', 'acked']
     assert {(item['sender'], item['recipient'], item['size'], item['link']) for item in log} == {
-        ('甲', '乙', sent.size, 'http')}
+        ('甲', '乙', sent.size + OVERHEAD, 'http')}
 
 
 def test_malformed_and_unknown_requests_are_reported_not_swallowed(portal):
@@ -94,7 +95,8 @@ def test_access_log_records_the_caller_address_behind_a_tunnel(tmp_path):
         accounts.close()
     rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
     assert [(row['ip'], row['method'], row['path'], row['status'], row['principal']) for row in rows] == [
-        ('203.0.113.7', 'GET', '/health', 200, None), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200, '乙')]
+        ('203.0.113.7', 'GET', '/health', 200, None), ('127.0.0.1', 'PUT', '/v1/keys/乙', 200, '乙'),
+        ('127.0.0.1', 'GET', '/v1/inbox/乙', 200, '乙')]
 
 
 def test_requests_sharing_one_connection_do_not_leak_into_each_other(portal):

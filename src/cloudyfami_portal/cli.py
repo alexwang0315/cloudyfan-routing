@@ -297,12 +297,19 @@ def cmd_mcp(args):
     from .mcp_server import McpServer, Policy, PolicyError
 
     client = _sealing_client(args, receiving=True)
-    path = args.policy or state_folder(args) / f'mcp-{parse.quote(client.name, safe="")}.toml'
+    state = state_folder(args)
+    path = Path(args.policy).expanduser() if args.policy else state / f'mcp-{client.name}.toml'
     try:
-        policy = Policy.load(path)
+        policy = Policy.load(path, required=bool(args.policy))
     except PolicyError as error:
         raise SettingsError(str(error)) from error
-    if not policy.recipients:
+    for folder in (policy.quarantine or Path(args.save_dir).expanduser(), policy.outbox):
+        if folder is not None and (folder.resolve().is_relative_to(state.resolve())
+                                   or state.resolve().is_relative_to(folder.resolve())):
+            raise SettingsError(f'{folder} 和狀態資料夾 {state} 重疊；收件與外送都要用另外的資料夾')
+    if not path.exists():
+        print(f'cloudyfami-portal mcp: 找不到設定檔 {path}，這個代理只能收、不能送', file=sys.stderr)
+    elif not policy.recipients:
         print(f'cloudyfami-portal mcp: {path} 沒有列出收件人，這個代理只能收、不能送', file=sys.stderr)
     McpServer(client, args.save_dir, policy).serve()
     return 0

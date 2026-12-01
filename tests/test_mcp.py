@@ -279,10 +279,48 @@ def test_switched_off_tools_and_receive_only_mode_are_not_offered(portal, tmp_pa
 
 def test_a_policy_file_with_a_mistake_stops_the_server_instead_of_guessing(portal, tmp_path):
     for policy in ('recipents = ["乙"]\n', 'recipients = "乙"\n', 'disabled_tools = ["portal_shell"]\n',
-                   'max_receive_mb = -1\n', 'not toml'):
+                   'max_receive_mb = -1\n', 'not toml', 'disabled_tools = [[1]]\n', 'outbox = "/"\n',
+                   'outbox = "relative/folder"\n', f'outbox = "{tmp_path}"\nquarantine = "{tmp_path / "in"}"\n',
+                   f'quarantine = "{tmp_path}"\n'):
         (tmp_path / 'bad.toml').write_text(policy, encoding='utf-8')
         result = subprocess.run(
             [sys.executable, '-B', '-m', 'cloudyfami_portal', 'mcp', '--url', portal.url, '--name', '甲',
              '--policy', str(tmp_path / 'bad.toml')], check=False, input='', capture_output=True, text=True, timeout=30,
             env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=portal.token('甲')))
-        assert result.returncode != 0 and result.stdout == '', policy
+        assert result.returncode != 0 and result.stdout == '' and 'Traceback' not in result.stderr, policy
+
+
+def test_the_default_policy_file_is_named_after_the_client_as_written(portal, tmp_path):
+    state = tmp_path / 'state'
+    state.mkdir()
+    (state / 'mcp-甲.toml').write_text('recipients = ["乙"]\n', encoding='utf-8')
+    process = subprocess.Popen(
+        [sys.executable, '-B', '-m', 'cloudyfami_portal', 'mcp', '--url', portal.url, '--name', '甲',
+         '--save-dir', str(tmp_path / 'inbox'), '--state-dir', str(state)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=portal.token('甲')))
+    client = McpClient.__new__(McpClient)
+    client.process, client.next_id = process, 0
+    client.initialize()
+    assert client.call('portal_send', recipient='乙', text='hi')['state'] == 'queued'
+    assert '只能收' not in client.close()
+
+
+def test_a_named_policy_file_that_is_missing_stops_the_server(portal, tmp_path):
+    result = subprocess.run(
+        [sys.executable, '-B', '-m', 'cloudyfami_portal', 'mcp', '--url', portal.url, '--name', '甲',
+         '--policy', str(tmp_path / 'typo.toml')], check=False, input='', capture_output=True, text=True,
+        timeout=30, env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=portal.token('甲')))
+    assert result.returncode != 0 and '找不到 MCP 設定檔' in result.stderr
+
+
+def test_a_hard_link_in_the_outbox_is_refused(portal, tmp_path):
+    outbox = tmp_path / 'outbox'
+    outbox.mkdir()
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('不能送')
+    os.link(secret, outbox / 'linked.txt')
+    client = McpClient(portal, '甲', tmp_path / 'inbox', policy=f'recipients = ["乙"]\noutbox = "{outbox}"\n')
+    client.initialize()
+    assert '硬連結' in refusal(client, 'portal_send_file', recipient='乙', path=str(outbox / 'linked.txt'))
+    client.close()

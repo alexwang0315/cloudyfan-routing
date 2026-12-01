@@ -2,7 +2,7 @@
 
 Cloudyfami 平台的平台轉送：把一個客戶端的訊息送給另一個客戶端，兩端各自連到平台，不必在同一個網路。依據 [ADR 0039](../docs/adr/0039-platform-relay-of-hca-summaries-to-granted-clients.md) 與 [ADR 0040](../docs/adr/0040-cloudyfami-platform-one-software-two-deployments.md)，整體規格見 [Cloudyfami 平台規格 v0.1](../docs/cloudyfami-portal-spec-v0.1-2026-11-27.md)。
 
-目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。第一階段不做授權檢查，客戶端以名稱自報身分，只適用於內部測試環境。
+目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。還沒限制誰能寄給誰（#98），也還沒有加密（#97），所以仍只適用於測試環境。
 
 ## 執行
 
@@ -16,15 +16,16 @@ Cloudyfami 平台的平台轉送：把一個客戶端的訊息送給另一個客
 
 **對外開放平台：** 見[雲端角色與通道說明](docs/cloud-tunnel.md)。
 
-在本機跑一次完整來回：
+在本機跑一次完整來回（demo 會自己登記臨時的甲、乙與營運者）：
 
 ```bash
 PYTHONPATH=src python3 -m cloudyfami_portal demo
 ```
 
-啟動轉送服務：
+登記一個客戶端，再啟動轉送服務：
 
 ```bash
+PYTHONPATH=src python3 -m cloudyfami_portal admin add 甲 --role client --db /tmp/portal.sqlite3 > 甲.token
 PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --port 8790
 ```
 
@@ -39,12 +40,13 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | 檔案 | 負責 |
 |---|---|
 | `envelope.py` | 訊息信封。完整形式是 JSON；精簡形式是一個不超過 200 位元組的封包，供 LoRa 使用。兩種形式可互相轉換，內容不變 |
-| `relay.py` | 轉送服務：排隊、領取、回條、狀態查詢、傳送紀錄與清理舊資料，存在 SQLite。它不知道訊息走哪條鏈路 |
+| `relay.py` | 轉送服務：排隊、領取、回條、狀態查詢、傳送紀錄與清理舊資料，存在 SQLite。它不知道訊息走哪條鏈路，也不知道誰在呼叫 |
+| `identity.py` | 身分登記與權限規則：客戶端、基地、營運者，各自的憑證只存雜湊值；誰能做什麼寫成一張規則表 |
 | `transfer.py` | 大檔：檔案清單、平台端的分塊暫存、續傳、損壞偵測與空間上限 |
 | `connectivity.py` | 斷線判定 |
 | `acked.py` | 收件端記住已回條的訊息代號，可存成檔案，重開後不重複處理 |
 | `http_link.py` | 網際網路這條鏈路：HTTP 轉接層，以及主動連出的客戶端 |
-| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp` |
+| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp`、`admin` |
 | `compute.py` | 經平台要算力：算力請求與回覆的格式、`ask` 與 `serve`（見 [docs/compute.md](docs/compute.md)） |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
 | `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
@@ -98,22 +100,36 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 
 ## HTTP 介面
 
-客戶端一律主動連出。
+客戶端一律主動連出，每個請求帶 `Authorization: Bearer <憑證>`。沒帶、帶錯、已換掉或已停用的憑證回 401（`unauthorized`）；平台認得但這個身分不能做的事回 403（`forbidden`）。權限在長輪詢開始等待之前就判定。
 
-| 方法與路徑 | 作用 |
-|---|---|
-| `GET /`、`GET /console` | 網頁主控台（見[使用說明](docs/usage.md)的「網頁主控台」） |
-| `GET /health` | 健康檢查 |
-| `POST /v1/messages` | 送出一則訊息 |
-| `GET /v1/messages/{id}?until=acked&wait=秒` | 查一則訊息的狀態與歷程；可等到指定狀態 |
-| `GET /v1/inbox/{客戶端}?wait=秒&limit=則數&only=代號,…` | 領取排隊中的訊息，沒有訊息時可等待；給 `only` 時只領指定的訊息，其餘照樣排隊 |
-| `POST /v1/inbox/{客戶端}/{id}/ack` | 回條 |
-| `GET /v1/transmissions` | 傳送紀錄，含每個檔案傳輸的統計 |
-| `GET /v1/clients` | 平台見過的客戶端與是否在線 |
-| `POST /v1/transfers` | 登記一個檔案傳輸並預留暫存空間；再登記一次會回報還缺哪些塊 |
-| `GET /v1/transfers/{id}` | 檔案傳輸的狀態、缺少的塊與統計 |
-| `PUT /v1/transfers/{id}/chunks/{序號}` | 上傳一塊 |
-| `GET /v1/transfers/{id}/chunks/{序號}` | 下載一塊 |
+「代表」的意思：客戶端代表自己；基地代表登記成住在它那裡的客戶端（見下一節）。
+
+| 方法與路徑 | 作用 | 誰可以 |
+|---|---|---|
+| `GET /`、`GET /console` | 網頁主控台（見[使用說明](docs/usage.md)的「網頁主控台」） | 不需憑證 |
+| `GET /health` | 健康檢查 | 不需憑證 |
+| `POST /v1/messages` | 送出一則訊息 | 寄件人是自己的客戶端；任何基地 |
+| `GET /v1/messages/{id}?until=acked&wait=秒` | 查一則訊息的狀態與歷程；可等到指定狀態 | 營運者；代表寄件人或收件人者 |
+| `GET /v1/inbox/{客戶端}?wait=秒&limit=則數&only=代號,…` | 領取排隊中的訊息，沒有訊息時可等待；給 `only` 時只領指定的訊息，其餘照樣排隊 | 代表這個客戶端者 |
+| `POST /v1/inbox/{客戶端}/{id}/ack` | 回條 | 代表這個客戶端者 |
+| `GET /v1/transmissions` | 傳送紀錄，含每個檔案傳輸的統計 | 營運者 |
+| `GET /v1/clients` | 平台見過的客戶端與是否在線 | 營運者 |
+| `POST /v1/transfers` | 登記一個檔案傳輸並預留暫存空間；再登記一次會回報還缺哪些塊 | 寄件人是自己的客戶端；任何基地 |
+| `GET /v1/transfers/{id}` | 檔案傳輸的狀態、缺少的塊與統計 | 營運者；代表寄件人或收件人者 |
+| `PUT /v1/transfers/{id}/chunks/{序號}` | 上傳一塊 | 代表寄件人者；任何基地 |
+| `GET /v1/transfers/{id}/chunks/{序號}` | 下載一塊 | 營運者；代表寄件人或收件人者 |
+
+## 身分與憑證
+
+平台不再相信客戶端自己報的名字，而是看它拿的憑證認人（ADR 0039 決定二第一條，#96）。
+
+- **三種身分：** 客戶端（client）收發自己的訊息；基地（base）在雲端代表住在它那裡的客戶端，也替別的基地轉送；營運者（operator）看全部的傳送紀錄與客戶端名單，但不能寄件。
+- **憑證：** `cfp_` 開頭的隨機字串，由營運者用 `admin add` 發出，只印一次。資料庫只存它的 sha256，連線紀錄只記身分名稱，不記憑證。
+- **登記：** 客戶端不能自己註冊。營運者用 `admin add`、`rotate`、`disable`、`enable`、`list` 管理（見[使用說明](docs/usage.md)的「身分與憑證」）。換憑證不換身分，之前的訊息與歷程都還在；停用後這個身分的所有請求都被拒。
+- **住在基地的客戶端：** 在雲端登記時加 `--home 基地名稱`，它在雲端沒有自己的憑證，由那個基地代為收發。
+- **已知缺口：** 基地為了轉送，可以用任何寄件人名稱送出與上傳檔案，所以一個基地的憑證外流就能冒名寄件。這要等訊息簽章（#97）補上。誰能寄給誰（#98）、加密（#97）、LoRa 上的身分驗證都還沒做。
+
+登記表和轉送服務共用同一個資料庫檔，但各自一張表；`relay.py` 不知道身分的存在，檢查都在 HTTP 這一層。
 
 ## 大檔傳輸
 
@@ -174,7 +190,7 @@ SQLite 刪掉的空間會留給之後的資料重複使用，資料庫檔案不�
 
 ## 新增一條鏈路
 
-鏈路轉接層只需要呼叫 `Relay` 的 `submit`、`claim`、`ack`，並傳入自己的鏈路名稱。`tests/test_relay.py` 裡的 `FakeLink` 是最小範例，它用精簡形式收發，`relay.py` 不需要修改。
+鏈路轉接層只需要呼叫 `Relay` 的 `submit`、`claim`、`ack`，並傳入自己的鏈路名稱。對外開放的鏈路要自己先認人、照 `identity.py` 的規則表檢查，`Relay` 不會替它擋。`tests/test_relay.py` 裡的 `FakeLink` 是最小範例，它用精簡形式收發，`relay.py` 不需要修改。
 
 ## 還沒做的
 

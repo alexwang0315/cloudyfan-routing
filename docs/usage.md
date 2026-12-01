@@ -4,6 +4,19 @@
 
 需要 Python 3.12 以上。不用安裝任何套件。以下指令都在 `cloudyfami-portal` 資料夾裡執行。
 
+## 先登記甲、乙與營運者
+
+平台只認得登記過的客戶端，每個客戶端拿著一組只屬於它的憑證連線。登記直接寫進平台的資料庫檔，服務開著或關著都可以做：
+
+```bash
+export PYTHONPATH=src
+python3 -m cloudyfami_portal admin add 甲 --role client --db /tmp/portal-demo.sqlite3 > /tmp/portal-甲.token
+python3 -m cloudyfami_portal admin add 乙 --role client --db /tmp/portal-demo.sqlite3 > /tmp/portal-乙.token
+python3 -m cloudyfami_portal admin add 營運 --role operator --db /tmp/portal-demo.sqlite3 > /tmp/portal-營運.token
+```
+
+憑證只印這一次，所以直接存進檔案。平台資料庫裡只留憑證的雜湊值，忘了只能換一組新的（見「身分與憑證」）。
+
 ## 視窗一：啟動轉送服務
 
 ```bash
@@ -22,15 +35,19 @@ Cloudyfami portal relay listening on http://127.0.0.1:8790 (db: /tmp/portal-demo
 
 ```bash
 export PYTHONPATH=src CLOUDYFAMI_PORTAL_URL=http://127.0.0.1:8790 CLOUDYFAMI_PORTAL_NAME=乙
+export CLOUDYFAMI_PORTAL_TOKEN=$(cat /tmp/portal-乙.token)
 python3 -m cloudyfami_portal listen --save-dir /tmp/portal-inbox
 ```
 
 乙會一直等訊息。收到的文字直接印出，收到的檔案存到 `/tmp/portal-inbox`。
 
+每個指令都要能拿到憑證。這裡用環境變數 `CLOUDYFAMI_PORTAL_TOKEN`；也可以每次加 `--token-file /tmp/portal-乙.token`，或寫進設定檔（見「設定檔」）。
+
 ## 視窗三：當「甲」，送出訊息
 
 ```bash
 export PYTHONPATH=src CLOUDYFAMI_PORTAL_URL=http://127.0.0.1:8790 CLOUDYFAMI_PORTAL_NAME=甲
+export CLOUDYFAMI_PORTAL_TOKEN=$(cat /tmp/portal-甲.token)
 python3 -m cloudyfami_portal send 乙 你好
 ```
 
@@ -77,11 +94,11 @@ python3 -m cloudyfami_portal send-file 乙 /etc/hosts
 ## 查紀錄
 
 ```bash
-python3 -m cloudyfami_portal log
 python3 -m cloudyfami_portal status <訊息代號>
+CLOUDYFAMI_PORTAL_TOKEN=$(cat /tmp/portal-營運.token) python3 -m cloudyfami_portal log --name 營運
 ```
 
-`log` 列出每則訊息的每一次狀態變化與檔案傳輸統計，`status` 顯示一則訊息的完整歷程。
+`status` 顯示一則訊息的完整歷程，只查得到自己送出或收到的訊息。`log` 列出所有訊息的每一次狀態變化與檔案傳輸統計，`clients` 列出平台見過的客戶端；這兩個看得到所有人的往來，所以只有營運者的憑證能用，客戶端的憑證會被拒（403）。
 
 ## 把訊息交給自己的程式
 
@@ -112,10 +129,10 @@ python3 -m cloudyfami_portal listen --exec 'python3 -m cloudyfami_portal send "$
 
 平台啟動後，用瀏覽器打開它的網址（例如 `http://127.0.0.1:8790/`）就是主控台，不用另外安裝。經通道對外時，打開公開網址也一樣，手機可用。
 
-1. 在「我的名稱」填你在平台上的客戶端名稱，例如「家人」。
+1. 在「我的名稱與憑證」填你在平台上的客戶端名稱（例如「家人」）與營運者發給你的憑證。憑證只存在這個分頁的 sessionStorage，關掉瀏覽器就要重填。憑證不對、已換新或已停用時，畫面會寫「平台不認得這個憑證」（401）；做沒有權限的事時寫「這個身分沒有權限」（403）。
 2. 按「開始收件」，送給這個名稱的訊息會出現在收件匣；勾著「收到後自動回條」時，看到就回條。檔案要按「下載」，核對雜湊值後才回條。
 3. 「送出」可以傳文字、短訊號或檔案（瀏覽器端一次最多 200 MB）。按收件匣訊息上的「回覆」會自動填好收件者與原訊息代號，同一則只會回一次。
-4. 下方可看誰在線上、最近的傳送紀錄、檔案傳輸，也能用代號查一則訊息的歷程。
+4. 下方可用代號查自己送出或收到的一則訊息的歷程。「誰在線上」「傳送紀錄」「檔案傳輸」只在填營運者憑證時顯示，客戶端憑證會看到「只有營運者的憑證看得到」。
 
 主控台只用平台原本的 HTTP 介面，和命令列、MCP 伺服器是對等的客戶端。它記得的「已回條訊息」存在瀏覽器裡，換瀏覽器或清除網站資料就會忘記。
 
@@ -126,9 +143,24 @@ python3 -m cloudyfami_portal listen --exec 'python3 -m cloudyfami_portal send "$
 ```toml
 url = "http://127.0.0.1:8790"
 name = "甲"
+token = "cfp_..."
 ```
 
-優先順序是指令參數，其次環境變數 `CLOUDYFAMI_PORTAL_URL`、`CLOUDYFAMI_PORTAL_NAME`，最後是設定檔。設定檔也可以用 `--config` 或 `CLOUDYFAMI_PORTAL_CONFIG` 指定別的位置。
+網址與名稱的優先順序是指令參數，其次環境變數 `CLOUDYFAMI_PORTAL_URL`、`CLOUDYFAMI_PORTAL_NAME`，最後是設定檔。憑證依序找環境變數 `CLOUDYFAMI_PORTAL_TOKEN`、`--token-file` 指定的檔案、設定檔的 `token`。刻意沒有 `--token` 參數，因為指令參數會出現在 `ps` 裡，同一台電腦的其他使用者看得到。設定檔裡有憑證時，記得把檔案權限設成只有自己能讀（`chmod 600`）。設定檔也可以用 `--config` 或 `CLOUDYFAMI_PORTAL_CONFIG` 指定別的位置。
+
+## 身分與憑證
+
+憑證由營運者用 `admin` 管理，直接作用在平台的資料庫檔（`--db` 與 `serve` 用的同一個）。改了之後，平台的下一個請求就照新的規則判斷，不必重開。
+
+| 指令 | 作用 |
+|---|---|
+| `admin add 名稱 --role client\|base\|operator` | 登記一個身分，把憑證印一次 |
+| `admin add 名稱 --role client --home 基地名稱` | 登記住在某個基地的客戶端；由那個基地代為收發，它沒有自己的憑證（見[基地部署說明](base.md)） |
+| `admin rotate 名稱` | 換一組新憑證，舊的立刻失效。名稱不變，所以之前的訊息、回條與歷程都還在 |
+| `admin disable 名稱`、`admin enable 名稱` | 停用後這個身分的所有請求都被拒；啟用後恢復，憑證不變 |
+| `admin list` | 列出所有身分與角色，不顯示憑證 |
+
+`serve` 啟動時如果還沒有任何人登記，會先印一行警告：這時除了健康檢查與主控台頁面，所有請求都會被拒。
 
 ## 斷線時會怎樣
 

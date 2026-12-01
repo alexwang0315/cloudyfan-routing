@@ -6,7 +6,7 @@
 
 - **位址每次啟動都會換。** 重新啟動後，要把新位址告訴各客戶端。
 - **這台電腦要一直開著。** 關機或睡眠時，平台就連不上。
-- **第一階段沒有授權檢查。** 拿到位址的人就能收發任何客戶端名稱的訊息。只在測試時開啟，測完就停。
+- **只有登記過的客戶端能用。** 拿到位址但沒有憑證的人只能打開主控台頁面與健康檢查，其他請求一律被拒（401）。通道本身不登記任何人，要先用下面的 `admin` 登記。憑證只擋住冒名與偷看，還沒有限制誰能寄給誰（#98）、也沒有加密（#97），所以仍只在測試時開啟，測完就停。
 
 ## 安裝 cloudflared
 
@@ -49,6 +49,18 @@ scripts/cloud-tunnel status
 ```
 
 `public health check: ok` 代表從網際網路連得到。
+
+## 登記能用平台的人
+
+`admin` 直接作用在雲端資料庫（`$CLOUDYFAMI_PORTAL_DATA/cloud.sqlite3`），平台開著也能做，下一個請求就生效：
+
+```bash
+scripts/cloud-tunnel admin add 甲 --role client > 甲.token
+scripts/cloud-tunnel admin add 營運 --role operator > 營運.token
+scripts/cloud-tunnel admin list
+```
+
+憑證只印這一次，請用安全的方式交給對方，例如當面或加密訊息，不要貼在公開的地方。之後可以 `admin rotate 甲` 換新憑證、`admin disable 甲` 停用。完整說明見[使用說明](usage.md)的「身分與憑證」；基地的登記方式見[基地部署說明](base.md)。
 
 ```bash
 scripts/cloud-tunnel stop

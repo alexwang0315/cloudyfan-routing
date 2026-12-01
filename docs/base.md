@@ -40,11 +40,27 @@
 
 基地把每則代轉訊息剩下的跳數存在自己的資料庫（`base_hops` 表）。基地重開後重送同一則訊息，跳數照舊，不會重新從上限算起。訊息結束（已回條、過期或失敗）後，這筆紀錄就刪掉。
 
+## 基地在雲端的身分
+
+基地連雲端時用的是基地自己的憑證，代表所有住在它那裡的客戶端去雲端收發。所以雲端要登記兩樣東西，名稱要和基地設定檔一致：
+
+```bash
+python3 -m cloudyfami_portal admin add 甲基地 --role base --db <雲端資料庫> > 甲基地.token
+python3 -m cloudyfami_portal admin add alice --role client --home 甲基地 --db <雲端資料庫>
+```
+
+第二行登記「alice 住在甲基地」。這樣的客戶端在雲端沒有自己的憑證，只有甲基地能替它領收件匣、回條、查訊息與下載檔案；乙基地替 alice 收件會被拒（403）。alice 本人連的是甲基地，所以要在**甲基地的資料庫**另外登記成一般客戶端（不加 `--home`），拿甲基地發的憑證。
+
+基地轉送別的基地的訊息時，寄件人不是自己的客戶端，所以雲端允許基地用任何寄件人名稱送出與上傳檔案。這代表一個基地的憑證外流，就能冒用任何名稱寄件；要等訊息簽章（#97）才能補上。
+
+雲端拒絕替某個客戶端收件時（例如該客戶端在雲端被停用，或沒有登記成住在這個基地），基地在自己的紀錄寫一次 `refused`，照常處理其他客戶端，也不會因此判定雲端斷線。往雲端推送被拒時記為 `held`，等回條逾時後再試。
+
 ## 用設定檔啟動基地
 
 ```toml
 name = "甲基地"
 cloud = "https://雲端平台的網址"
+cloud_token = "cfp_..."
 tick_seconds = 1.0
 max_hops = 3
 
@@ -54,7 +70,7 @@ bob = "丙基地"
 openclaw-agent = "cloud"
 ```
 
-`[homes]` 沒列到的客戶端，視為家在雲端。
+`[homes]` 沒列到的客戶端，視為家在雲端。`cloud_token` 是這個基地在雲端的憑證；不想寫進設定檔時，改設環境變數 `CLOUDYFAMI_PORTAL_CLOUD_TOKEN`，它優先於設定檔。設了 `cloud` 卻沒有憑證時，基地拒絕啟動。
 
 ```bash
 PYTHONPATH=src python3 -m cloudyfami_portal serve --role base --base-config base.toml --db /var/lib/cloudyfami/base.sqlite3
@@ -74,7 +90,8 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --role base --base-config base
 - 兩條路同時抵達的訊息只交付一次。
 - 30% 掉包、重複與亂序下，3 則訊息與回條都完成。
 - 網路時好時壞時，在線與斷網的判定不會來回切換。
-- 以兩個獨立程序分別用雲端與基地角色啟動，基地上的客戶端與雲端上的客戶端互傳成功。
+- 以兩個獨立程序分別用雲端與基地角色啟動，基地上的客戶端與雲端上的客戶端互傳成功（#96 起兩邊都帶憑證）。
+- 雲端停用某個住在基地的客戶端時，基地記下拒絕，同一基地的其他客戶端照常收到訊息。
 
 ## 還不知道
 

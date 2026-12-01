@@ -28,7 +28,7 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 h2 { margin: 0 0 10px; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 h2 .hint { font-weight: normal; color: var(--muted); font-size: 13px; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 3px; }
-input[type=text], textarea, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
+input[type=text], input[type=password], textarea, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
   background: var(--bg); color: var(--ink); font: inherit; }
 textarea { min-height: 80px; resize: vertical; }
 button { font: inherit; padding: 7px 14px; border-radius: 7px; border: 1px solid var(--accent); background: var(--accent);
@@ -62,14 +62,15 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
 <body>
 <header>
   <h1>Cloudyfami 平台主控台</h1>
-  <p>直接在瀏覽器當一個平台客戶端：傳訊息、傳檔案、收件、回覆，並查看誰在線上與傳送紀錄。
+  <p>直接在瀏覽器當一個平台客戶端：傳訊息、傳檔案、收件、回覆；用營運者憑證還能看誰在線上與傳送紀錄。
      <span id="conn" class="chip">連線中…</span></p>
 </header>
 <main>
   <section class="wide">
-    <h2>我的名稱 <span class="hint">在平台上代表你的客戶端名稱，例如「家人」或「甲」</span></h2>
+    <h2>我的名稱與憑證 <span class="hint">名稱是你在平台上的客戶端名稱，例如「家人」或「甲」；憑證由平台營運者發給你</span></h2>
     <div class="row" style="margin-top:0">
       <input type="text" id="me" placeholder="輸入名稱" style="max-width:260px" autocomplete="off">
+      <input type="password" id="token" placeholder="憑證（cfp_ 開頭）" style="max-width:320px" autocomplete="off">
       <button id="listen">開始收件</button>
       <label style="margin:0;display:flex;gap:6px;align-items:center;color:var(--ink)">
         <input type="checkbox" id="autoAck" checked> 收到後自動回條</label>
@@ -115,7 +116,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
   </section>
 
   <section>
-    <h2>誰在線上 <span class="hint">60 秒內有動靜算在線</span>
+    <h2>誰在線上 <span class="hint">60 秒內有動靜算在線；只有營運者看得到</span>
       <button id="refreshClients" class="ghost" style="padding:2px 10px">重新整理</button></h2>
     <div class="table-wrap"><table>
       <thead><tr><th>名稱</th><th>狀態</th><th>最後出現</th><th>鏈路</th></tr></thead>
@@ -123,7 +124,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
   </section>
 
   <section class="wide">
-    <h2>傳送紀錄 <span class="hint">最近 100 筆狀態變化，新的在上面</span>
+    <h2>傳送紀錄 <span class="hint">最近 100 筆狀態變化，新的在上面；只有營運者看得到</span>
       <button id="refreshLog" class="ghost" style="padding:2px 10px">重新整理</button></h2>
     <div class="table-wrap"><table>
       <thead><tr><th>時間</th><th>訊息</th><th>寄件 → 收件</th><th>類型</th><th>大小</th><th>狀態變化</th><th>鏈路</th></tr></thead>
@@ -252,8 +253,14 @@ function myName() {
 }
 const path = (name) => encodeURIComponent(name);
 
+function myToken() { return $('#token').value.trim(); }
+const REFUSED = {
+  401: '平台不認得這個憑證：沒填、填錯、已換新或已停用',
+  403: '這個身分沒有權限做這件事',
+};
 async function api(method, url, body) {
   const options = { method, headers: {} };
+  if (myToken()) options.headers.Authorization = `Bearer ${myToken()}`;
   if (body instanceof Uint8Array) { options.body = body; options.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
   let response;
@@ -263,6 +270,7 @@ async function api(method, url, body) {
   if (!response.ok) {
     let detail = response.statusText;
     try { const data = await response.json(); detail = data.error || detail; if (data.code) detail = `${data.code}: ${detail}`; } catch (_) {}
+    if (REFUSED[response.status]) detail = REFUSED[response.status];
     const error = new Error(`${response.status} ${detail}`);
     error.status = response.status;
     throw error;
@@ -449,6 +457,10 @@ async function listenLoop() {
       const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&limit=10`);
       for (const message of data.messages) await handle(name, message);
     } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        if (mine === generation) stopListening(`收件停止：${error.message}`);
+        return;
+      }
       $('#listenState').textContent = `收件中斷：${error.message}，3 秒後重試`;
       $('#listenState').className = 'chip bad';
       await sleep(3000);
@@ -456,14 +468,14 @@ async function listenLoop() {
     }
   }
 }
+function stopListening(reason) {
+  listening = false; generation++;
+  $('#listen').textContent = '開始收件';
+  $('#listenState').textContent = reason || '未收件'; $('#listenState').className = reason ? 'chip bad' : 'chip';
+}
 function toggleListening() {
   try {
-    if (listening) {
-      listening = false; generation++;
-      $('#listen').textContent = '開始收件';
-      $('#listenState').textContent = '未收件'; $('#listenState').className = 'chip';
-      return;
-    }
+    if (listening) { stopListening(); return; }
     myName();
     listening = true;
     $('#listen').textContent = '停止收件';
@@ -471,16 +483,27 @@ function toggleListening() {
   } catch (error) { say(error.message, true); }
 }
 
-// ---- overview ----
+// ---- overview (operator only) ----
+function unavailable(body, columns, error) {
+  const text = !myToken() ? '先在上面填憑證。'
+    : error.status === 403 ? '只有營運者的憑證看得到這一欄。' : `讀取失敗：${error.message}`;
+  body.replaceChildren(el('tr', {}, el('td', { colspan: String(columns), class: 'muted' }, text)));
+}
 async function refreshClients() {
-  const data = await api('GET', '/v1/clients');
+  let data;
+  try { data = await api('GET', '/v1/clients'); } catch (error) { unavailable($('#clients'), 4, error); return; }
   $('#clients').replaceChildren(...data.clients.map((item) => el('tr', {},
     el('td', {}, item.name), el('td', {}, chip(item.online ? '在線' : '離線', item.online ? 'ok' : '')),
     el('td', {}, clock(item.last_seen)), el('td', {}, item.link))));
   $('#clientNames').replaceChildren(...data.clients.map((item) => el('option', { value: item.name })));
 }
 async function refreshLog() {
-  const data = await api('GET', '/v1/transmissions');
+  let data;
+  try { data = await api('GET', '/v1/transmissions'); } catch (error) {
+    unavailable($('#log'), 7, error);
+    unavailable($('#transfers'), 7, error);
+    return;
+  }
   $('#log').replaceChildren(...data.transmissions.slice().reverse().map((item) => el('tr', {},
     el('td', {}, clock(item.at)), el('td', { class: 'mono' }, item.id.slice(0, 8)),
     el('td', {}, `${item.sender} → ${item.recipient}`), el('td', {}, KIND_NAMES[item.kind] || item.kind),
@@ -530,10 +553,18 @@ $('#me').addEventListener('change', () => {
   try { localStorage.setItem('cloudyfami-me', $('#me').value.trim()); } catch (_) {}
   if (listening) { generation++; listenLoop(); }
 });
+// sessionStorage, not localStorage: a credential should not outlive this browser session.
+try { $('#token').value = sessionStorage.getItem('cloudyfami-token') || ''; } catch (_) {}
+$('#token').addEventListener('change', () => {
+  try { sessionStorage.setItem('cloudyfami-token', myToken()); } catch (_) {}
+  if (listening) { generation++; listenLoop(); }
+  refreshClients();
+  refreshLog();
+});
 api('GET', '/health').catch(() => {});
-refreshClients().catch(() => {});
-refreshLog().catch(() => {});
-setInterval(() => { refreshClients().catch(() => {}); refreshLog().catch(() => {}); }, 10000);
+refreshClients();
+refreshLog();
+setInterval(() => { refreshClients(); refreshLog(); }, 10000);
 </script>
 </body>
 </html>

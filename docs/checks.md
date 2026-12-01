@@ -119,7 +119,16 @@ directory in the common Git directory. The previous pre-commit hook runs first;
 its failure blocks the commit before quick checks. If a previously active hook
 disappears, the new hook stops rather than silently omitting secret scanning.
 Other currently present hook files are preserved by symlink. The global hooks
-and global Git configuration are not edited. Repeating installation is a no-op.
+and global Git configuration are not edited. Repeating installation is a no-op
+apart from linking managed hooks added since the first install.
+
+The installer also links `.githooks/pre-push`, which runs the standard gate
+(`scripts/check`: locked sync, dependency and record checks, Ruff and the whole
+pytest suite through `.venv/bin/python -m pytest`) before every push that
+updates a ref; pushes that only delete remote refs skip it. That replaces the
+inherited generic pre-push, whose bare `pytest -q` ran outside the project
+environment and could not import `scripts`. An existing managed pre-push is
+replaced only while it is still the inherited hook.
 
 The quick check scans the checkout, including unstaged changes; it does not prove
 that an independently staged subset passes tests. Run the full gate for delivery

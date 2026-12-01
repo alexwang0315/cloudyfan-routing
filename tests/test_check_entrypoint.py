@@ -431,6 +431,58 @@ def test_repo_hook_preserves_prior_hooks_and_stops_on_secret_scan(tmp_path):
     assert trace.read_text().splitlines() == ['secret', 'secret', 'quick']
 
 
+def test_push_hook_runs_the_full_gate_and_is_adopted_by_an_earlier_install(tmp_path):
+    root = tmp_path / 'repo'
+    root.mkdir()
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(tmp_path / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1')
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, env=env, text=True).strip()
+
+    def write(path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o755)
+
+    git('init', '-q')
+    old = tmp_path / 'existing-hooks'
+    write(old / 'pre-commit', '#!/bin/sh\nexit 0\n')
+    # A generic pre-push that cannot see the project's environment.
+    write(old / 'pre-push', '#!/bin/sh\necho generic >> trace\nexit 1\n')
+    for name in ['scripts/hooks.py', '.githooks/pre-commit', '.githooks/pre-push']:
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        shutil.copy2(ROOT / name, path)
+    write(root / 'scripts/check', '#!/bin/sh\necho "full$*" >> trace\nexit "${CHECK_EXIT:-0}"\n')
+    # An install made before pre-push was managed: the generic hook was linked through.
+    hooks = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'cloudyfan-hooks'
+    hooks.mkdir()
+    (hooks / 'pre-commit').symlink_to(root / '.githooks/pre-commit')
+    (hooks / 'pre-push').symlink_to(old / 'pre-push')
+    git('config', 'cloudyfan.previousHooksPath', str(old))
+    git('config', 'cloudyfan.previousPreCommitRequired', 'true')
+    git('config', 'core.hooksPath', str(hooks))
+
+    installed = subprocess.run([sys.executable, str(root / 'scripts/hooks.py'), 'install'],
+                               cwd=root, env=env, text=True, capture_output=True)
+    assert installed.returncode == 0, installed.stderr
+    assert (hooks / 'pre-push').resolve() == root / '.githooks/pre-push'
+    assert (hooks / 'pre-commit').resolve() == root / '.githooks/pre-commit'
+
+    def push(lines, **extra):
+        return subprocess.run([str(hooks / 'pre-push'), 'origin', 'url'], cwd=root,
+                              env={**env, **extra}, input=lines, text=True, capture_output=True)
+
+    update = f'refs/heads/main {"1" * 40} refs/heads/main {"0" * 40}\n'
+    deletion = f'(delete) {"0" * 40} refs/heads/old {"2" * 40}\n'
+    assert push(update).returncode == 0
+    assert (root / 'trace').read_text().splitlines() == ['full']
+    assert push(deletion).returncode == 0
+    assert (root / 'trace').read_text().splitlines() == ['full']
+    assert push(deletion + update, CHECK_EXIT='3').returncode == 3
+    assert (root / 'trace').read_text().splitlines() == ['full', 'full']
+
+
 def test_remote_workflow_runs_checks_on_uv_managed_python():
     # actions/setup-python on macOS provides python.org framework builds without
     # sqlite3 enable_load_extension; the SQL executor then fails closed on every

@@ -1,10 +1,16 @@
-"""Install a repo-scoped quick-check hook, chaining the existing secret hook."""
+"""Install repo-scoped hooks: quick checks on commit (after the existing secret
+hook) and the project's full gate on push."""
 
 import argparse
 import os
 from pathlib import Path
 import subprocess
 import sys
+
+# Hook names this repository owns; each links to .githooks/<name> in the checkout.
+# The project pre-push runs the full gate in its own environment, superseding a
+# generic inherited pre-push that would run bare pytest without it.
+MANAGED = ('pre-commit', 'pre-push')
 
 
 def git(*args):
@@ -15,8 +21,7 @@ def install(root):
     target = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')) / 'cloudyfan-hooks'
     current = Path(git('rev-parse', '--git-path', 'hooks')).resolve()
     if current == target:
-        print('Repository check hook already installed.')
-        return 0
+        return adopt_new_hooks(root, target)
     if target.exists():
         print('Managed hook directory already exists; inspect it before changing configuration.', file=sys.stderr)
         return 1
@@ -25,15 +30,39 @@ def install(root):
     # observe updates to their contents without copying credential scanners.
     if current.is_dir():
         for hook in current.iterdir():
-            if hook.name != 'pre-commit' and hook.is_file():
+            if hook.name not in MANAGED and hook.is_file():
                 (target / hook.name).symlink_to(hook.resolve())
-    (target / 'pre-commit').symlink_to(root / '.githooks/pre-commit')
+    for name in MANAGED:
+        (target / name).symlink_to(root / '.githooks' / name)
     # Save the effective prior directory, including any inherited global hook.
     git('config', '--local', 'cloudyfan.previousHooksPath', str(current))
     git('config', '--local', 'cloudyfan.previousPreCommitRequired',
         'true' if (current / 'pre-commit').exists() else 'false')
     git('config', '--local', 'core.hooksPath', str(target))
     print(f'Installed repo-scoped check hook; prior hooks preserved at {current}')
+    return 0
+
+
+def adopt_new_hooks(root, target):
+    """Link managed hooks added after an earlier install; leave existing ones alone.
+
+    A slot may be replaced only when it is absent or still the preserved copy of
+    the prior directory's hook; anything else needs human review.
+    """
+    previous = Path(git('config', '--local', '--get', 'cloudyfan.previousHooksPath'))
+    for name in MANAGED:
+        link, wanted = target / name, root / '.githooks' / name
+        if link.is_symlink() and Path(os.readlink(link)) == wanted:
+            continue
+        inherited = (previous / name).resolve()
+        if link.is_symlink() and link.resolve() == inherited:
+            link.unlink()
+        elif link.exists() or link.is_symlink():
+            print(f'Leaving {link} unchanged; review it to adopt {wanted}.', file=sys.stderr)
+            continue
+        link.symlink_to(wanted)
+        print(f'Linked {name} to {wanted}')
+    print('Repository check hooks installed.')
     return 0
 
 

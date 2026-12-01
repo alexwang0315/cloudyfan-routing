@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run the project's full gate before a push. scripts/check builds its own
+# interpreter and environment, so the push does not depend on the caller's shell.
+set -eu
+# Git lists "<local ref> <local oid> <remote ref> <remote oid>" per ref on stdin.
+# A push that only deletes remote refs sends all-zero local oids; nothing to check.
+updates=0
+while read -r _ local_oid _ _; do
+  case $local_oid in *[!0]*) updates=1 ;; esac
+done
+[ "$updates" = 1 ] || exit 0
+exec "$(git rev-parse --show-toplevel)/scripts/check" </dev/null

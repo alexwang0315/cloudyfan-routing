@@ -592,8 +592,12 @@ def cmd_serve(args):
         from .receipt import signing_key
 
         config, cloud, tick, cloud_token = _base_config(args.base_config)
+        try:
+            key = signing_key(f'{args.db}.base-key')
+        except (OSError, ValueError) as error:
+            raise SettingsError(f'cannot use the base signing key: {error}') from error
         base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None,
-                    registry=registry, signing_key=signing_key(f'{args.db}.base-key'))
+                    registry=registry, signing_key=key)
 
         def run_base():
             ticks = 0

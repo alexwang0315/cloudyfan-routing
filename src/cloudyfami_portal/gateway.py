@@ -447,8 +447,11 @@ class Base:
             verdict = self.registry.permission(envelope.sender, envelope.recipient, envelope.kind)
             if not verdict.allowed:
                 self._record(envelope, 'refused', f'{verdict.reason}: {verdict.explanation}')
-                if via == 'lora' and self._refusal_is_final(verdict, envelope):
-                    self._send_refusal(envelope)
+                if via == 'lora':
+                    # The copy refused may be someone else's under the real message's id: take the next.
+                    self.lora.take_again(envelope.id)
+                    if self._refusal_is_final(verdict, envelope):
+                        self._send_refusal(envelope)
                 return False
         if self._for_others(envelope) and (refusal := self._others_refusal(envelope)):
             # Nothing about another household's message is kept, not even this refusal's id.
@@ -496,7 +499,8 @@ class Base:
 
     def _send_refusal(self, envelope):
         """Tell the bases holding `envelope` that its recipient's home refused it, so they stop sending it."""
-        refusal = self._signed_receipt(envelope.recipient, envelope.sender, envelope.message_id, refused=True)
+        refusal = self._signed_receipt(envelope.recipient, envelope.sender, envelope.message_id,
+                                       receipts.digest(envelope.kind, envelope.sha256), refused=True)
         self.relay.submit(refusal, FORWARD)
         self._record(refusal, 'refusal sent', f'for {envelope.id[:8]}')
 
@@ -507,21 +511,26 @@ class Base:
             data = self.uplink.fetch_chunk(envelope.recipient, manifest.id, index)
             self.transfers.put_chunk(manifest.transfer_id, index, data, CLOUD)
 
-    def _signed_receipt(self, sender, recipient, original, *, refused=False):
+    def _signed_receipt(self, sender, recipient, original, content, *, refused=False):
         return Envelope.new(sender, recipient, receipts.body(
-            self._signing_key, research=self.research, original=original, sender=sender, recipient=recipient,
-            refused=refused), Kind.RECEIPT)
+            self._signing_key, research=self.research, original=original, content=content, sender=sender,
+            recipient=recipient, refused=refused), Kind.RECEIPT)
 
-    def _public_key_of(self, base):
-        return self.public_key if base == self.name else self.config.base_keys.get(base)
+    def _signers(self, client):
+        """Who may sign receipts from `client`: the base it lives at; any known base when this base's
+        [homes] does not list it, as a base passing messages on need not list every household."""
+        keys = {self.name: self.public_key, **self.config.base_keys}
+        if client in self.config.homes:
+            home = self.config.homes[client]
+            return home, [keys[home]] if home in keys else []
+        return 'any base', list(keys.values())
 
     def _receipt(self, receipt, via, hops):
-        signer = self.config.home_of(receipt.sender)
-        key = self._public_key_of(signer)
-        verified = receipts.read(receipt, key, research=self.research)
+        signer, keys = self._signers(receipt.sender)
+        verified = receipts.read(receipt, keys, research=self.research)
         if verified is None:
             # Not acted on and not carried on. Nothing in the entry says which message it named.
-            why = f'{signer} did not sign' if key else f'no key for {signer} under base_keys'
+            why = f'{signer} did not sign it' if keys else f'no key for {signer} under base_keys'
             self._record(None, 'discarded', f'a receipt via {via}: {why}')
             return
         original = verified.original
@@ -529,7 +538,9 @@ class Base:
             record = self.relay.status(original)
         except NotFound:
             record = None
-        if record and (record['recipient'], record['sender']) != (receipt.sender, receipt.recipient):
+        if record and ((record['recipient'], record['sender']) != (receipt.sender, receipt.recipient)
+                       or _digest(record) != verified.digest):
+            # A receipt for another message under the same id: someone else's copy, not this one.
             record = None
         if verified.refused:
             if record and self.relay.fail(original, via):
@@ -584,7 +595,8 @@ class Base:
             self.lora.forget(gone)
 
     def _send_receipt(self, record):
-        receipt = self._signed_receipt(record['recipient'], record['sender'], bytes.fromhex(record['id']))
+        receipt = self._signed_receipt(record['recipient'], record['sender'], bytes.fromhex(record['id']),
+                                       _digest(record))
         self.relay.submit(receipt, FORWARD)
         self._record(receipt, 'receipt sent', f'for {record["id"][:8]}')
 
@@ -595,3 +607,7 @@ class Base:
             self.log.append(entry)
         for listener in self.log_listeners:
             listener(entry)
+
+
+def _digest(record):
+    return receipts.digest(Kind[record['kind'].upper()], record['sha256'])

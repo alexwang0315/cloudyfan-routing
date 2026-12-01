@@ -32,7 +32,7 @@ def message_of(segments, kind=Kind.TEXT):
 
 
 def segments_on_air(channel, envelope):
-    return [frame for _, _, frame in channel.on_air if frame[0] == 1 and frame[1:7] == envelope.message_id[:6]]
+    return [frame for _, _, frame in channel.on_air if frame[0] & 0x0F == 1 and frame[1:7] == envelope.message_id[:6]]
 
 
 def test_a_single_packet_message_arrives_unchanged():
@@ -192,7 +192,7 @@ def test_sealing_leaves_124_bytes_of_text_in_one_packet_between_alice_and_bob():
         a, _, channel = pair()
         a.link.send(seal(pairing, Envelope.new('alice', 'bob', b'x' * size, Kind.SIGNAL)))
         channel.run_until_idle()
-        return len([frame for _, _, frame in channel.on_air if frame[0] == 1])
+        return len([frame for _, _, frame in channel.on_air if frame[0] & 0x0F == 1])
 
     assert frames(124) == 1 and frames(125) == 2
 

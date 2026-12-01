@@ -7,7 +7,7 @@ import sys
 import time
 
 import pytest
-from support import Accounts, clean_env, free_port, opaque_manifest, start_server
+from support import HOUSEHOLD, Accounts, clean_env, free_port, opaque_manifest, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal import receipt as receipts
@@ -115,7 +115,7 @@ class Net:
         return self.bases[base].relay.status(envelope.message_id)['state']
 
     def lora_frames(self, envelope):
-        return [frame for _, _, frame in self.channel.on_air if frame[0] == 1 and frame[1:7] == envelope.message_id[:6]]
+        return [frame for _, _, frame in self.channel.on_air if frame[0] & 0x0F == 1 and frame[1:7] == envelope.message_id[:6]]
 
     def events(self, envelope):
         """Every event any base logged about `envelope`, as the test saw them happen: a base itself
@@ -265,7 +265,7 @@ def test_a_message_past_its_hop_limit_is_dropped_and_forwarding_stops(tmp_path, 
     net.run(400)
     assert net.take('丁基地', 'dan') == []
     assert ('丙基地', 'expired', 'hop limit reached at 丙基地; not forwarded') in net.events(sent)
-    assert all(tick < net.channel.now - 100 for tick, _, frame in net.channel.on_air if frame[0] == 1)
+    assert all(tick < net.channel.now - 100 for tick, _, frame in net.channel.on_air if frame[0] & 0x0F == 1)
     assert net.state('甲基地', sent) == 'failed'
 
 
@@ -692,7 +692,7 @@ def test_a_bases_own_short_signal_goes_on_the_air_before_what_it_carries_for_oth
         order = []
         for now in range(1, 200):
             for frame in lora.poll(now):
-                if frame[0] == 1 and frame[1:7] not in order:
+                if frame[0] & 0x0F == 1 and frame[1:7] not in order:
                     order.append(frame[1:7])
         assert order[:2] == [help_signal.message_id[:6], own_text.message_id[:6]]
         assert len(order) == 7
@@ -726,9 +726,12 @@ def test_a_base_that_has_not_synced_the_sender_yet_sends_no_refusal_and_the_mess
     assert net.state('甲基地', waiting) == 'delivered'
 
 
-def _receipt(key, original, *, sender='carol', recipient='alice', refused=False, research=False):
-    return Envelope.new(sender, recipient, receipts.body(key, research=research, original=original, sender=sender,
-                                                         recipient=recipient, refused=refused), Kind.RECEIPT)
+def _receipt(key, original, *, content=None, sender='carol', recipient='alice', refused=False, research=False):
+    """A receipt for `original`, a text message unless `content` gives another digest."""
+    content = content or receipts.digest(Kind.TEXT, original.sha256)
+    return Envelope.new(sender, recipient, receipts.body(
+        key, research=research, original=original.message_id, content=content, sender=sender, recipient=recipient,
+        refused=refused), Kind.RECEIPT)
 
 
 def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
@@ -743,12 +746,12 @@ def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
         relay.submit(sent, 'http')
         relay.claim('carol', 'forward')
         original = sent.message_id
-        genuine = _receipt(carols_base, original).body
+        genuine = _receipt(carols_base, sent).body
         forged = [
-            _receipt(mallory, original), _receipt(mallory, original, refused=True),
-            _receipt(carols_base, original, refused=True, research=True),
-            _receipt(carols_base, original, sender='mallory', refused=True),
+            _receipt(mallory, sent), _receipt(mallory, sent, refused=True),
+            _receipt(carols_base, sent, refused=True, research=True),
             Envelope.new('carol', 'alice', genuine[:16] + b'R' + genuine[17:], Kind.RECEIPT),
+            Envelope.new('carol', 'alice', genuine[:17] + bytes(8) + genuine[25:], Kind.RECEIPT),
             Envelope.new('carol', 'bob', genuine, Kind.RECEIPT),
             Envelope.new('carol', 'alice', original, Kind.RECEIPT),
             Envelope.new('carol', 'alice', original + b'R', Kind.RECEIPT),
@@ -759,15 +762,63 @@ def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
         assert not any(relay.exists(envelope.message_id) for envelope in forged)
         assert [entry['event'] for entry in base.log] == ['discarded'] * len(forged)
         assert all(entry['id'] is None for entry in base.log)
-        base._from_lora(_receipt(carols_base, original, refused=True), 3)
+        # Signed by carol's base, but for another message under the same id: a file someone sent as alice
+        # to carol, or a message to mallory, whose home this base does not know. Neither is this one.
+        base._from_lora(_receipt(carols_base, sent, refused=True,
+                                 content=receipts.digest(Kind.FILE, sent.sha256)), 3)
+        base._from_lora(_receipt(carols_base, sent, sender='mallory', refused=True), 3)
+        assert relay.status(original)['state'] == 'delivered'
+        base._from_lora(_receipt(carols_base, sent, refused=True), 3)
         assert relay.status(original)['state'] == 'failed'
+    finally:
+        relay.close()
+
+
+def test_a_copy_overheard_and_resent_as_a_file_cannot_get_the_real_hca_signal_refused(tmp_path, nets):
+    """#109 review: an attacker hears an HCA signal's id and sends a file under it ahead of the real one.
+    carol's base rightly refuses that copy, but the refusal names the copy, so the signal is not failed,
+    and carol's base still takes the real signal when it comes."""
+    net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[], homes={'hca': '甲基地', 'carol': '丙基地'},
+               serve_bases=True)
+    net.at_base['甲基地'].registry.set('hca', hca=True)
+    net.bases['丙基地'].registry.replace_cloud_copy([Party('hca', HOUSEHOLD, hca=True)], set())
+    signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
+    attacker = LoRaLink('mallory')
+    net.channel.links.append(attacker)
+    net.channel.neighbors.update({'mallory': {'丙基地'}, '甲基地': {'丙基地'}, '丙基地': {'甲基地'}})
+    attacker.send(Envelope(signal.message_id, 'hca', 'carol', signal.created_at, Kind.FILE, b'x'), 0, hops=3)
+    net.run_until(lambda: any(entry['event'] == 'refusal sent' for entry in net.history), limit=60)
+    net.bases['甲基地'].relay.submit(signal, 'http')
+    net.run_until(lambda: net.bases['丙基地'].relay.exists(signal.message_id), limit=300)
+    net.take('丙基地', 'carol')
+    net.run_until(lambda: net.state('甲基地', signal) == 'acked', limit=300)
+    assert not any(entry['event'] == 'refused by recipient' for entry in net.history)
+
+
+def test_a_base_whose_homes_leave_out_the_recipient_still_believes_and_carries_its_receipts(tmp_path):
+    """#109 review: a base passing messages on need not list every household under [homes]."""
+    relay = Relay(tmp_path / '乙基地.sqlite3')
+    carols_base, mallory = receipts.new_key(), receipts.new_key()
+    try:
+        base = Base(BaseConfig('乙基地', {'bob': '乙基地'}, base_keys={'丙基地': receipts.public_bytes(carols_base)}),
+                    relay, Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
+        carried = Envelope.new('alice', 'carol', '經過乙基地')
+        base._from_lora(carried, 3)
+        relay.claim('carol', 'forward')
+        base._from_lora(_receipt(mallory, carried), 3)
+        assert relay.status(carried.message_id)['state'] == 'delivered'
+        receipt = _receipt(carols_base, carried)
+        base._from_lora(receipt, 3)
+        assert relay.status(carried.message_id)['state'] == 'acked'
+        assert relay.exists(receipt.message_id)
     finally:
         relay.close()
 
 
 def test_a_signed_receipt_between_the_longest_names_fits_one_lora_packet():
     longest = 'x' * 32
-    receipt = _receipt(receipts.new_key(), os.urandom(16), sender=longest, recipient=longest, refused=True)
+    receipt = _receipt(receipts.new_key(), Envelope.new(longest, longest, ''), sender=longest, recipient=longest,
+                       refused=True)
     assert 1 + len(receipt.to_compact(limit=None)) <= SEGMENT_BYTES
 
 
@@ -780,7 +831,7 @@ def test_receipts_forged_over_the_air_are_neither_believed_nor_carried(tmp_path,
     sent = net.send('甲基地', 'alice', 'carol', '丙基地收不到，但有人假冒它')
     net.run_until(lambda: net.bases['乙基地'].relay.exists(sent.message_id))
     mallory = receipts.new_key()
-    forged = [_receipt(mallory, sent.message_id), _receipt(mallory, sent.message_id, refused=True)]
+    forged = [_receipt(mallory, sent), _receipt(mallory, sent, refused=True)]
     for envelope in forged:
         attacker.send(envelope, net.channel.now, hops=3)
     net.run(30)
@@ -840,7 +891,7 @@ def test_with_relaying_off_a_base_does_not_carry_other_households_receipts_eithe
         base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}, relay_for_others=False,
                                base_keys={'丙基地': receipts.public_bytes(carols_base)}),
                     relay, Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
-        receipt = _receipt(carols_base, os.urandom(16))
+        receipt = _receipt(carols_base, Envelope.new('alice', 'carol', '別戶的'))
         base._from_lora(receipt, 3)
         assert not relay.exists(receipt.message_id)
         assert not any(entry['event'] == 'discarded' for entry in base.log)
@@ -915,3 +966,12 @@ def test_neighbours_who_agree_during_an_outage_are_not_refused_for_good(tmp_path
     arrived = []
     net.run_until(lambda: arrived.extend(net.take('丙基地', 'carol')) or arrived, limit=900)
     assert [envelope.message_id for envelope in arrived] == [late.message_id]
+
+
+def test_a_signing_key_others_can_read_is_refused_and_a_kept_one_is_reused(tmp_path):
+    path = tmp_path / 'base.sqlite3.base-key'
+    first = receipts.public_bytes(receipts.signing_key(path))
+    assert receipts.public_bytes(receipts.signing_key(path)) == first
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match='chmod 600'):
+        receipts.signing_key(path)

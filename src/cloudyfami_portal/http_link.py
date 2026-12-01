@@ -14,7 +14,7 @@ from urllib import error, parse, request
 
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
-from .envelope import Envelope, EnvelopeError, Kind
+from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError
 from .keys import KeyChanged, NoKey, UnknownPeer
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
@@ -218,7 +218,7 @@ def _handler(relay, transfers, registry, access_log):
                     allow(Action.RELAY_RECEIPT, sender, recipient)
                     return
                 allow(Action.SUBMIT, sender, recipient)
-                verdict = registry.permission(sender, recipient)
+                verdict = registry.permission(sender, recipient, kind)
                 if not verdict.allowed:
                     raise Refused(verdict)
 
@@ -266,7 +266,8 @@ def _handler(relay, transfers, registry, access_log):
                     published = registry.keys.get(name)
                     if published is None:
                         raise NotFound(f'{name} has not published a key here')
-                    return 200, published.to_json()
+                    party = registry.party(name)
+                    return 200, {**published.to_json(), 'hca': bool(party and party.hca)}
                 case 'GET', ['v1', 'keys']:
                     allow(Action.LIST_KEYS)
                     return 200, {'keys': [published.to_json() for published in registry.keys.list()]}
@@ -397,6 +398,10 @@ class NotFoundError(PortalError):
     """The portal has no such thing."""
 
 
+class NotCompliant(Exception):
+    """A message from a household's HCA that breaks its rules (#99): a file, or one without a full label."""
+
+
 class NotPermitted(PortalError):
     """Messaging permission (#98) does not let these two clients exchange messages, or link up.
 
@@ -436,9 +441,10 @@ class PortalClient:
     """A client that dials out to the portal.
 
     Everything it sends is sealed for the recipient, and everything it hands to its caller was opened
-    and checked first (see `sealing`). A message that is not sealed, does not open, or comes from a
-    sender whose key no longer matches the pinned one is refused: never returned, logged once with the
-    reason in `refused`, and left unacknowledged. The portal hands it out again until it runs out of
+    and checked first (see `sealing`). A message that is not sealed, does not open, comes from a
+    sender whose key no longer matches the pinned one, or comes from a household's HCA without a full
+    label or as a file (`hca_defect`, #99) is refused: never returned, logged once with the reason in
+    `refused`, and left unacknowledged. The portal hands it out again until it runs out of
     attempts and fails, which its sender can see. One refused for a changed key opens on a later
     delivery once that key is trusted.
 
@@ -469,15 +475,16 @@ class PortalClient:
         self.keep_receipts = False
         self.refused = deque(maxlen=100)
         self._peer_keys = {}
+        self._peer_is_hca = {}
         self._published = False
 
     @property
     def online(self):
         return self.connectivity.mode is Mode.ONLINE
 
-    def send(self, recipient, body, kind=Kind.TEXT):
-        """Seal and send. Returns the envelope as written, before sealing."""
-        envelope = Envelope.new(self.name, recipient, body, kind)
+    def send(self, recipient, body, kind=Kind.TEXT, *, label=None):
+        """Seal and send, with `label` sealed inside. Returns the envelope as written, before sealing."""
+        envelope = Envelope.new(self.name, recipient, body, kind, label=label)
         self.resend(self.seal(envelope))
         return envelope
 
@@ -487,14 +494,14 @@ class PortalClient:
         self._retrying('POST', '/v1/messages', envelope.to_json())
         return envelope
 
-    def reply(self, original, recipient, body, kind=Kind.TEXT):
+    def reply(self, original, recipient, body, kind=Kind.TEXT, *, label=None):
         """Answer `original` (an Envelope or its hex id) at most once.
 
         The reply's id is derived from the message it answers, so a handler that runs again after a
         failure sends the same reply id; the portal keeps the first one and the rerun is a no-op.
         """
         original_id = original.message_id if isinstance(original, Envelope) else bytes.fromhex(original)
-        envelope = Envelope.reply_to(original_id, self.name, recipient, body, kind)
+        envelope = Envelope.reply_to(original_id, self.name, recipient, body, kind, label=label)
         with contextlib.suppress(ConflictError):
             self.resend(self.seal(envelope))
         return envelope
@@ -553,18 +560,22 @@ class PortalClient:
 
     def directory_key(self, peer):
         """The public key the directory at this client's home holds for `peer`, unchecked."""
+        return base64.b64decode(self._directory_record(peer)['public_key'])
+
+    def _directory_record(self, peer):
         try:
-            record = self._retrying('GET', f'/v1/keys/{parse.quote(peer, safe="")}')
+            return self._retrying('GET', f'/v1/keys/{parse.quote(peer, safe="")}')
         except NotFoundError as error:
             raise UnknownPeer(f'{peer} has not published a key at {self._base} yet') from error
-        return base64.b64decode(record['public_key'])
 
     def peer_key(self, peer):
         """`peer`'s public key, pinned the first time it is used. Raises KeyChanged if it changed since."""
         if peer not in self._peer_keys:
-            public_key = self.directory_key(peer)
+            record = self._directory_record(peer)
+            public_key = base64.b64decode(record['public_key'])
             self._keys().pin(peer, public_key)
             self._peer_keys[peer] = public_key
+            self._peer_is_hca[peer] = record.get('hca') is True
         return self._peer_keys[peer]
 
     def _publish_once(self):
@@ -596,17 +607,22 @@ class PortalClient:
                 return self._open_with_peer_key(envelope)
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
-        except (KeyChanged, SealError, TransferError) as error:
+        except (KeyChanged, SealError, TransferError, NotCompliant) as error:
             if all(item['id'] != envelope.id for item in self.refused):
                 log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
                 self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
         return None
 
     def _open_with_peer_key(self, envelope):
+        pairs = self._keys().receiving(self.peer_key(envelope.sender))
         if envelope.kind is Kind.TRANSFER:
             self._open_file(Manifest.from_envelope(envelope))
-            return envelope
-        return open_sealed(self._keys().receiving(self.peer_key(envelope.sender)), envelope)[0]
+            opened = envelope
+        else:
+            opened = open_sealed(pairs, envelope)[0]
+        if self._peer_is_hca[envelope.sender] and (defect := hca_defect(opened.kind, opened.label)):
+            raise NotCompliant(defect)
+        return opened
 
     def ack(self, envelope):
         self.acked.add(envelope.id)

@@ -6,7 +6,8 @@ a token; the portal keeps only its sha256. A client homed at a base has no token
 cloud: its base acts for it.
 
 Every client belongs to one household (`customer`) and may be flagged external (an agent Cloudyfami
-does not run) or service (a platform service such as `mrc`). Consents across households are kept here;
+does not run), service (a platform service such as `mrc`) or hca (a household's HCA, which may not send
+files and must label what it sends; #99). Consents across households are kept here;
 `permission.permitted` decides with them. A base also keeps a copy of the cloud's clients and consents,
 so it can decide offline for clients homed elsewhere.
 
@@ -39,9 +40,10 @@ CREATE TABLE IF NOT EXISTS principals (
     rotated_at REAL
 )
 '''
-# Added by #98. Databases made before it get them in place.
+# Added by #98 and #99. Databases made before them get them in place.
 _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 0',
-                      'service': 'INTEGER NOT NULL DEFAULT 0'}
+                      'service': 'INTEGER NOT NULL DEFAULT 0', 'hca': 'INTEGER NOT NULL DEFAULT 0'}
+_CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0'}
 _CONSENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS consents (
     granter TEXT NOT NULL,
@@ -88,10 +90,11 @@ class Principal:
     customer: str | None = None
     external: bool = False
     service: bool = False
+    hca: bool = False
 
     @property
     def party(self):
-        return Party(self.name, self.customer, self.external, self.service)
+        return Party(self.name, self.customer, self.external, self.service, self.hca)
 
 
 class RegistryError(ValueError):
@@ -108,14 +111,26 @@ def _digest(token):
 
 def _principal(row):
     return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
-                     bool(row['external']), bool(row['service']))
+                     bool(row['external']), bool(row['service']), bool(row['hca']))
 
 
-def _check_flags(role, external, service):
-    if (external or service) and role is not Role.CLIENT:
-        raise RegistryError('only a client can be external or a service')
-    if external and service:
-        raise RegistryError('a service is run by Cloudyfami, so it cannot be external')
+def _check_flags(role, external, service, hca):
+    if (external or service or hca) and role is not Role.CLIENT:
+        raise RegistryError('only a client can be external, a service or an HCA')
+    if external + service + hca > 1:
+        raise RegistryError('a client is at most one of external, service and HCA')
+
+
+def _add_columns(db, table, columns):
+    present = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+    for column, declaration in columns.items():
+        if column not in present:
+            try:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
+            except sqlite3.OperationalError as error:
+                # Another process opening the same old database added it first.
+                if 'duplicate column' not in str(error):
+                    raise
 
 
 class Registry:
@@ -128,26 +143,19 @@ class Registry:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._db.execute(_SCHEMA)
-        present = {row['name'] for row in self._db.execute('PRAGMA table_info(principals)')}
-        for column, declaration in _PRINCIPAL_COLUMNS.items():
-            if column not in present:
-                try:
-                    self._db.execute(f'ALTER TABLE principals ADD COLUMN {column} {declaration}')
-                except sqlite3.OperationalError as error:
-                    # Another process opening the same old database added it first.
-                    if 'duplicate column' not in str(error):
-                        raise
+        _add_columns(self._db, 'principals', _PRINCIPAL_COLUMNS)
         self._db.execute(_CONSENTS_SCHEMA)
         if at_base:
             for statement in _CLOUD_COPY_SCHEMA:
                 self._db.execute(statement)
+            _add_columns(self._db, 'cloud_clients', _CLOUD_CLIENT_COLUMNS)
         self.keys = KeyDirectory(self._db, self._lock, clock)
 
     def close(self):
         with self._lock:
             self._db.close()
 
-    def add(self, name, role, home=None, *, customer=None, external=False, service=False):
+    def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False):
         """Register a principal. Returns its token, or None for a client its base acts for."""
         check_name('name', name)
         role = Role(role)
@@ -159,20 +167,20 @@ class Registry:
             check_name('customer', customer)
             if role is not Role.CLIENT:
                 raise RegistryError('only a client belongs to a household')
-        _check_flags(role, external, service)
+        _check_flags(role, external, service, hca)
         token = None if home else TOKEN_PREFIX + secrets.token_urlsafe(32)
         try:
             with self._lock:
                 self._db.execute(
-                    'INSERT INTO principals (name, role, home, token_sha256, created_at, customer, external, service)'
-                    ' VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO principals (name, role, home, token_sha256, created_at, customer, external, service,'
+                    ' hca) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (name, role.value, home, token and _digest(token), self._clock(), customer, int(external),
-                     int(service)))
+                     int(service), int(hca)))
         except sqlite3.IntegrityError as error:
             raise RegistryError(f'{name} is already registered') from error
         return token
 
-    def set(self, name, *, customer=None, external=None, service=None):
+    def set(self, name, *, customer=None, external=None, service=None, hca=None):
         """Change a client's household or flags. None leaves that one as it is."""
         principal = self._existing(name)
         if principal.role is not Role.CLIENT:
@@ -182,10 +190,11 @@ class Registry:
         customer = principal.customer if customer is None else customer
         external = principal.external if external is None else external
         service = principal.service if service is None else service
-        _check_flags(principal.role, external, service)
+        hca = principal.hca if hca is None else hca
+        _check_flags(principal.role, external, service, hca)
         with self._lock:
-            self._db.execute('UPDATE principals SET customer = ?, external = ?, service = ? WHERE name = ?',
-                             (customer, int(external), int(service), name))
+            self._db.execute('UPDATE principals SET customer = ?, external = ?, service = ?, hca = ? WHERE name = ?',
+                             (customer, int(external), int(service), int(hca), name))
         return self.get(name)
 
     def rotate(self, name):
@@ -270,14 +279,14 @@ class Registry:
         with self._lock:
             return {(row['granter'], row['peer']) for row in self._db.execute('SELECT granter, peer FROM consents')}
 
-    def permission(self, sender, recipient):
-        """The Verdict on `sender` messaging `recipient`."""
+    def permission(self, sender, recipient, kind=None):
+        """The Verdict on `sender` messaging `recipient`, with a message of `kind` if given."""
         parties = {}
         for name in (recipient, sender):
             parties[name] = self.party(name)
             if parties[name] is None:
                 return Verdict(False, UNKNOWN, self._unknown(name))
-        return permitted(parties[sender], parties[recipient], self.consents())
+        return permitted(parties[sender], parties[recipient], self.consents(), kind)
 
     def contacts(self, client):
         """Whom `client` may message and why, and the consents waiting on one side."""
@@ -329,8 +338,10 @@ class Registry:
             try:
                 self._db.execute('DELETE FROM cloud_clients')
                 self._db.execute('DELETE FROM cloud_consents')
-                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service) VALUES (?, ?, ?, ?)',
-                                     [(p.name, p.customer, int(p.external), int(p.service)) for p in parties])
+                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service, hca)'
+                                     ' VALUES (?, ?, ?, ?, ?)',
+                                     [(p.name, p.customer, int(p.external), int(p.service), int(p.hca))
+                                      for p in parties])
                 self._db.executemany('INSERT INTO cloud_consents (granter, peer) VALUES (?, ?)', sorted(consents))
             except BaseException:
                 self._db.execute('ROLLBACK')
@@ -407,7 +418,7 @@ class KeyDirectory:
 
 
 def _cloud_party(row):
-    return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']))
+    return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']), bool(row['hca']))
 
 
 def _published(row):

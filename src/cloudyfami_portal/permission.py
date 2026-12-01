@@ -4,14 +4,14 @@ exchange any message at all.
 Clients of the same household (`customer`) message freely. Across households both sides must have
 consented to the other, like adding a friend; either side withdrawing ends it. An external agent, one
 Cloudyfami does not run, cannot get a consent across households yet. A Cloudyfami platform service such
-as `mrc` is reachable by everyone and may answer anyone.
+as `mrc` is reachable by everyone and may answer anyone. A household's HCA sends no files at all (#99).
 
 `permitted` is the whole rule. It is pure: the registry looks the parties and consents up and hands
 them in. Research mode (#104) plugs in here.
 """
 from dataclasses import dataclass
 
-from .envelope import check_name
+from .envelope import FILE_KINDS, check_name
 
 SERVICE = 'service'
 SAME_HOUSEHOLD = 'same_household'
@@ -19,6 +19,7 @@ MUTUAL = 'mutual'
 EXTERNAL = 'external'
 NO_CONSENT = 'no_consent'
 UNKNOWN = 'unknown'
+HCA_FILE = 'hca_file'
 I_ASKED = 'i_asked'
 ASKED_ME = 'asked_me'
 
@@ -30,9 +31,11 @@ class Party:
     customer: str | None
     external: bool = False
     service: bool = False
+    hca: bool = False
 
     def to_json(self):
-        return {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service}
+        return {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service,
+                'hca': self.hca}
 
     @classmethod
     def from_json(cls, data):
@@ -41,9 +44,9 @@ class Party:
         check_name('name', data['name'])
         if data['customer'] is not None:
             check_name('customer', data['customer'])
-        if not isinstance(data['external'], bool) or not isinstance(data['service'], bool):
-            raise TypeError('external and service must be true or false')
-        return cls(data['name'], data['customer'], data['external'], data['service'])
+        if not all(isinstance(data[flag], bool) for flag in ('external', 'service', 'hca')):
+            raise TypeError('external, service and hca must be true or false')
+        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'])
 
 
 @dataclass(frozen=True)
@@ -61,11 +64,15 @@ class Refused(Exception):
         self.verdict = verdict
 
 
-def permitted(sender, recipient, consents):
+def permitted(sender, recipient, consents, kind=None):
     """May `sender` message `recipient`? Both are Parties; `consents` holds (granter, peer) pairs.
+    With `kind`, may it send a message of that Kind?
 
-    The rule is symmetric: if one may message the other, the other may answer."""
+    Apart from what kind of message, the rule is symmetric: if one may message the other, the other
+    may answer."""
     s, r = sender, recipient
+    if s.hca and kind in FILE_KINDS:
+        return Verdict(False, HCA_FILE, f'{s.name} 是 HCA，不能送檔案類訊息；研究用的錄製檔改由研究模式的客戶端搬運')
     if s.service or r.service:
         return Verdict(True, SERVICE, '平台服務誰都能互傳')
     if s.name == r.name or (s.customer is not None and s.customer == r.customer):

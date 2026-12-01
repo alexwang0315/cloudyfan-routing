@@ -8,19 +8,29 @@ Its key is made on first run and kept in CLOUDYFAMI_PORTAL_STATE_DIR, as for the
 
 Every answer says it is synthetic and labels where each fact would come from, as the HCA spec
 requires: sensing, what a person said, or HCA's guess. Questions it has no entry for get "不知道".
+
+Each answer also carries a label (#99): its data category, and the weakest source among its facts, so
+a recipient that only reads the label never takes a guess for a fact. Register the stand-in with
+`admin add hca-替身 --role client --hca` so recipients hold it to that.
 """
 import argparse
 import json
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from cloudyfami_portal.cli import SettingsError, connect, read_token
+from cloudyfami_portal.envelope import Category, Label, Provenance, Source
 
 SYNTHETIC = '合成資料，不是任何真實住家的紀錄'
+VERSION = 'hca-stub/1'
+CATEGORIES = {'今日摘要': Category.EVENT_SUMMARY, '設備狀態': Category.DEVICE_STATUS, '收藏紀錄': Category.MANUAL_ENTRY,
+              '不知道': Category.GENERAL}
+SOURCES = {'感測': Source.SENSED, '人的陳述': Source.STATED, 'HCA 推測': Source.INFERRED}
 
 ANSWERS = [
     (('摘要', '今天', 'summary'), {
@@ -58,12 +68,17 @@ def answer(question):
             'facts': [{'source': 'HCA 推測', 'text': '手冊與長期記憶裡沒有可以回答這個問題的紀錄'}]}
 
 
+def label(reply):
+    weakest = max((SOURCES[fact['source']] for fact in reply['facts']), key=lambda source: source.value)
+    return Label(CATEGORIES[reply['topic']], Provenance(weakest, int(time.time()), VERSION))
+
+
 def run(client, stop=None, wait=20.0):
     def handle(envelope):
         if envelope.kind.name != 'TEXT':
             return
         reply = answer(envelope.body.decode('utf-8', 'replace'))
-        client.reply(envelope, envelope.sender, json.dumps(reply, ensure_ascii=False))
+        client.reply(envelope, envelope.sender, json.dumps(reply, ensure_ascii=False), label=label(reply))
 
     client.listen(handle, stop=stop or threading.Event(), wait=wait)
 

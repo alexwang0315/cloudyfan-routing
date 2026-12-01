@@ -2,6 +2,7 @@ import sqlite3
 
 import pytest
 
+from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.identity import TOKEN_PREFIX, Registry, RegistryError, _digest
 from cloudyfami_portal.permission import Party, Refused, permitted, relation
 
@@ -116,6 +117,13 @@ def test_flags_and_households_are_checked(registry):
     with pytest.raises(RegistryError):
         registry.set('甲', service=True)
     assert registry.set('甲', external=False, service=True).party == Party('甲', '甲家', service=True)
+    with pytest.raises(RegistryError):
+        registry.set('甲', hca=True)
+    assert registry.set('甲', service=False, hca=True).party == Party('甲', '甲家', hca=True)
+    with pytest.raises(RegistryError):
+        registry.add('乙', 'client', external=True, hca=True)
+    with pytest.raises(RegistryError):
+        registry.add('甲基地', 'base', hca=True)
 
 
 def test_a_base_decides_its_own_clients_from_its_registry_and_others_from_its_copy(tmp_path):
@@ -123,9 +131,10 @@ def test_a_base_decides_its_own_clients_from_its_registry_and_others_from_its_co
     try:
         at_base.add('alice', 'client', customer='甲家')
         at_base.replace_cloud_copy(
-            [Party('alice', '別家'), Party('bob', '乙家'), Party('mrc', None, service=True)],
+            [Party('alice', '別家'), Party('bob', '乙家', hca=True), Party('mrc', None, service=True)],
             {('bob', 'alice'), ('alice', 'bob')})
         assert at_base.party('alice') == Party('alice', '甲家')
+        assert at_base.party('bob').hca and at_base.permission('bob', 'alice', Kind.TRANSFER).reason == 'hca_file'
         assert at_base.contacts('alice')['asked_me'] == ['bob']
         assert not at_base.permission('alice', 'bob').allowed
         at_base.consent('alice', 'bob')
@@ -166,3 +175,19 @@ def test_a_database_from_before_permissions_gains_the_columns_and_keeps_its_toke
     finally:
         first.close()
         second.close()
+
+
+def test_a_base_copy_from_before_hca_flags_gains_the_column(tmp_path):
+    db = tmp_path / 'base.sqlite3'
+    with sqlite3.connect(db) as old:
+        old.execute('CREATE TABLE cloud_clients (name TEXT PRIMARY KEY, customer TEXT, external INTEGER NOT NULL,'
+                    ' service INTEGER NOT NULL)')
+        old.execute("INSERT INTO cloud_clients VALUES ('bob', '乙家', 0, 0)")
+    old.close()
+    at_base = Registry(db, at_base=True)
+    try:
+        assert at_base.party('bob') == Party('bob', '乙家')
+        at_base.replace_cloud_copy([Party('bob', '乙家', hca=True)], set())
+        assert at_base.party('bob').hca
+    finally:
+        at_base.close()

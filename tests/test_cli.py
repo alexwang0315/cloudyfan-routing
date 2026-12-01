@@ -54,6 +54,21 @@ def test_send_and_listen_complete_a_round_trip_with_a_receipt(portal):
     assert received == {**received, 'id': receipt['id'], 'sender': '甲', 'kind': 'text', 'text': '你好'}
 
 
+def test_a_label_sent_from_the_command_line_reaches_the_listener_and_its_handler(portal, tmp_path):
+    portal.token('hca-王家', hca=True)
+    sent = cli(portal, 'hca-王家', 'send', '乙', '晚上 9 點後沒有活動', '--category', 'event_summary',
+               '--source', 'inferred', '--source-version', 'hca/0.3', '--wait-ack', '0')
+    assert sent.returncode == 0, sent.stderr
+    seen = tmp_path / 'seen.txt'
+    listened = cli(portal, '乙', 'listen', '--count', '1', '--wait', '1',
+                   '--exec', f'echo "$CLOUDYFAMI_CATEGORY $CLOUDYFAMI_SOURCE" > {seen}')
+    assert listened.returncode == 0, listened.stderr
+    assert '〈事件摘要｜HCA 推測 hca/0.3〉晚上 9 點後沒有活動' in listened.stdout
+    assert seen.read_text().split() == ['event_summary', 'inferred']
+    unlabelled = cli(portal, 'hca-王家', 'send', '乙', '沒有標示', '--source', 'sensed', '--wait-ack', '0')
+    assert unlabelled.returncode != 0 and '--source needs --category' in unlabelled.stderr
+
+
 def test_send_reads_the_text_from_stdin_when_none_is_given(portal):
     sent = cli(portal, '甲', 'send', '乙', '--wait-ack', '0', stdin='從標準輸入來的訊息')
     assert sent.returncode == 0, sent.stderr
@@ -265,12 +280,14 @@ def test_admin_sets_households_and_flags_and_lists_consents(tmp_path):
                     ('add', 'y', '--role', 'client', '--customer', 'a/b'),
                     ('set', 'mrc', '--external'), ('set', 'nobody', '--customer', '王家')):
         assert admin(db, *refused).returncode == 2, refused
+    assert admin(db, 'add', 'hca-王家', '--role', 'client', '--customer', '王家', '--hca').returncode == 0
+    assert admin(db, *('set', 'hca-王家', '--service')).returncode == 2
     changed = admin(db, 'set', '甲', '--customer', '王家')
     assert changed.returncode == 0 and '甲 client 屬於 王家' in changed.stderr
     assert admin(db, 'set', 'openclaw', '--no-external').returncode == 0
     listed = admin(db, 'list')
-    assert listed.stdout.splitlines() == ['mrc client 平台服務', 'openclaw client 屬於 王家', '乙 client 屬於 李家',
-                                          '甲 client 屬於 王家']
+    assert listed.stdout.splitlines() == ['hca-王家 client 屬於 王家 HCA', 'mrc client 平台服務',
+                                          'openclaw client 屬於 王家', '乙 client 屬於 李家', '甲 client 屬於 王家']
     assert listed.stderr == ''
 
     registry = Registry(db)

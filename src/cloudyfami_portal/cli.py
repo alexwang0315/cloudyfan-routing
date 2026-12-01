@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib import parse
 
 from . import inbox
-from .envelope import EnvelopeError, Kind
+from .envelope import Category, EnvelopeError, Kind, Label, Provenance, Source
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
 from .keys import KeyStore, KeyStoreError
@@ -137,12 +137,43 @@ def cmd_ask(args):
     return 0 if reply.status == 'ok' else 1
 
 
+CATEGORY_TEXT = {Category.GENERAL: '一般訊息', Category.DEVICE_STATUS: '設備狀態', Category.EVENT_SUMMARY: '事件摘要',
+                 Category.MANUAL_ENTRY: '手冊條目', Category.SHORT_SIGNAL: '結構化短訊號'}
+SOURCE_TEXT = {Source.SENSED: '感測', Source.STATED: '人的陳述', Source.INFERRED: 'HCA 推測'}
+
+
+def _label(args):
+    if args.source and not args.category:
+        raise SettingsError('--source needs --category')
+    if bool(args.source) != bool(args.source_version):
+        raise SettingsError('--source and --source-version go together')
+    if not args.category:
+        return None
+    provenance = Provenance(Source[args.source.upper()], int(time.time()), args.source_version) \
+        if args.source else None
+    try:
+        return Label(Category[args.category.upper()], provenance)
+    except EnvelopeError as error:
+        raise SettingsError(f'cannot label: {error}') from error
+
+
+def _describe_label(label):
+    if label is None:
+        return ''
+    text = CATEGORY_TEXT[label.category]
+    if label.provenance:
+        provenance = label.provenance
+        text += f'｜{SOURCE_TEXT[provenance.source]} {provenance.version}'
+    return f'〈{text}〉'
+
+
 def cmd_send(args):
     client = _sealing_client(args)
     kind = Kind.SIGNAL if args.signal else Kind.TEXT
+    label = _label(args)
     text = args.text if args.text is not None else sys.stdin.read()
-    sent = client.reply(args.reply_to, args.recipient, text, kind) if args.reply_to else \
-        client.send(args.recipient, text, kind)
+    sent = client.reply(args.reply_to, args.recipient, text, kind, label=label) if args.reply_to else \
+        client.send(args.recipient, text, kind, label=label)
     state = _wait_for_receipt(client, args, sent.id) or 'queued'
     _print(args, {'id': sent.id, 'recipient': args.recipient, 'size': sent.size, 'state': state},
            f'{sent.id} → {args.recipient}（{sent.size} 位元組）：{state}')
@@ -168,15 +199,19 @@ def cmd_listen(args):
     def handle(envelope):
         record = inbox.store(client, envelope, save_dir)
         if args.exec:
+            label = record.get('label') or {}
             env = {**os.environ, 'CLOUDYFAMI_MESSAGE_ID': envelope.id, 'CLOUDYFAMI_SENDER': envelope.sender,
-                   'CLOUDYFAMI_KIND': record['kind'], 'CLOUDYFAMI_FILE': record.get('file', '')}
+                   'CLOUDYFAMI_KIND': record['kind'], 'CLOUDYFAMI_FILE': record.get('file', ''),
+                   'CLOUDYFAMI_CATEGORY': label.get('category', ''),
+                   'CLOUDYFAMI_SOURCE': (label.get('provenance') or {}).get('source', '')}
             stdin = b'' if 'file' in record else envelope.body
             result = subprocess.run(args.exec, shell=True, input=stdin, env=env, check=False)
             if result.returncode != 0:
                 raise RuntimeError(f'handler exited with {result.returncode}')
         shown = f'檔案 {record["file"]}（{record["size"]} 位元組）' if 'file' in record else record['text']
         stamp = time.strftime('%H:%M:%S', time.localtime(envelope.created_at))
-        _print(args, record, f'{stamp} {envelope.sender} [{record["kind"]}] {envelope.id[:8]} {shown}')
+        _print(args, record, f'{stamp} {envelope.sender} [{record["kind"]}] {envelope.id[:8]} '
+                             f'{_describe_label(envelope.label)}{shown}')
         handled.append(envelope.id)
         if args.count and len(handled) >= args.count:
             stop.set()
@@ -343,8 +378,8 @@ def _describe(principal):
             parts.append(f'屬於 {principal.customer}')
         elif not principal.service:
             parts.append('還沒分戶')
-        parts += [label for flag, label in ((principal.external, '外部代理'), (principal.service, '平台服務'))
-                  if flag]
+        parts += [label for flag, label in ((principal.external, '外部代理'), (principal.service, '平台服務'),
+                                            (principal.hca, 'HCA')) if flag]
     if principal.disabled:
         parts.append('已停用')
     return ' '.join(parts)
@@ -359,7 +394,7 @@ def cmd_admin(args):
     try:
         if args.action == 'add':
             token = registry.add(args.name, args.role, args.home, customer=args.customer,
-                                 external=args.external, service=args.service)
+                                 external=args.external, service=args.service, hca=args.hca)
             if token is None:
                 print(f'已登記 {args.name}：住在 {args.home}，由基地代為收發，沒有自己的憑證。', file=sys.stderr)
             else:
@@ -367,7 +402,8 @@ def cmd_admin(args):
                 print(f'已登記 {args.name}（{args.role}）。上面是它的憑證，只顯示這一次，請現在存好。',
                       file=sys.stderr)
         elif args.action == 'set':
-            changed = registry.set(args.name, customer=args.customer, external=args.external, service=args.service)
+            changed = registry.set(args.name, customer=args.customer, external=args.external, service=args.service,
+                                   hca=args.hca)
             print(f'已更新：{_describe(changed)}', file=sys.stderr)
         elif args.action == 'rotate':
             print(registry.rotate(args.name))
@@ -554,6 +590,11 @@ def build_parser():
     send.add_argument('recipient')
     send.add_argument('text', nargs='?')
     send.add_argument('--signal', action='store_true', help='send as a short signal instead of text')
+    send.add_argument('--category', choices=[item.name.lower() for item in Category],
+                      help='the data category, sealed inside with the message')
+    send.add_argument('--source', choices=[item.name.lower() for item in Source],
+                      help='where what it says came from: sensed, stated by a person, or inferred by HCA')
+    send.add_argument('--source-version', metavar='VERSION', help='the version of what produced it')
     send.add_argument('--reply-to', metavar='MESSAGE_ID',
                       help='answer this message at most once; sending the same reply again keeps one copy '
                            '(use $CLOUDYFAMI_MESSAGE_ID inside listen --exec)')
@@ -626,6 +667,8 @@ def build_parser():
                      help='an agent Cloudyfami does not run; it may not message other households yet')
     add.add_argument('--service', action='store_true',
                      help='a Cloudyfami platform service, such as mrc; every client may message it')
+    add.add_argument('--hca', action='store_true',
+                     help="a household's HCA: it may not send files, and what it sends must carry a full label")
     change = actions.add_parser('set', parents=[on_db], help="change a client's household or flags")
     change.add_argument('name')
     change.add_argument('--customer', help='the household the client belongs to')
@@ -633,6 +676,7 @@ def build_parser():
                         help='an agent Cloudyfami does not run')
     change.add_argument('--service', action=argparse.BooleanOptionalAction, default=None,
                         help='a Cloudyfami platform service')
+    change.add_argument('--hca', action=argparse.BooleanOptionalAction, default=None, help="a household's HCA")
     for action, text in (('rotate', 'issue a new token; the old one stops working'),
                          ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')

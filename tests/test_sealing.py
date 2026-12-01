@@ -6,18 +6,21 @@ import stat
 import pytest
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from cloudyfami_portal.envelope import Envelope, Kind
+from cloudyfami_portal.envelope import Category, Envelope, Kind, Label, Provenance, Source
 from cloudyfami_portal.keys import FingerprintMismatch, KeyChanged, KeyStore, NoKey
 from cloudyfami_portal.sealing import (
     CHUNK,
+    MESSAGE,
     OVERHEAD,
     Pair,
     SealError,
     display_fingerprint,
+    header_aad,
     open_chunk,
     open_sealed,
     public_bytes,
     seal,
+    seal_body,
     seal_chunk,
 )
 
@@ -26,7 +29,11 @@ ALICE = X25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
 BOB = X25519PrivateKey.from_private_bytes(bytes(range(33, 65)))
 VECTOR = Envelope(bytes(range(16)), '甲', '乙', 1_800_000_000, Kind.TEXT, '你好，乙'.encode())
 NONCE = bytes(range(100, 112))
-SEALED = bytes.fromhex('016465666768696a6b6c6d6e6f3967840e6882aa7bafa76bdda01e8d86c04ee60facb0e00fa4a90440')
+SEALED = bytes.fromhex('016465666768696a6b6c6d6e6fdd3e994b289af8289fcf36fdacf31c99617dec705a13f70fc89018ad87')
+LABELED = dataclasses.replace(VECTOR, label=Label(Category.EVENT_SUMMARY,
+                                                  Provenance(Source.INFERRED, 1_800_000_000, 'hca/0.3')))
+SEALED_LABELED = bytes.fromhex('016465666768696a6b6c6d6e6fded94fa21f3f42af4022fd741bd36aad26d79e700c8580038beb57c5'
+                               '60990fa06e7d698f2876d152f25e')
 
 
 def to_bob():
@@ -41,8 +48,24 @@ def test_the_vector_seals_to_the_pinned_bytes_and_opens_again():
     assert public_bytes(ALICE).hex() == '07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c'
     assert public_bytes(BOB).hex() == '5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b'
     sealed = seal(to_bob(), VECTOR, nonce=NONCE)
-    assert sealed.body == SEALED and len(SEALED) == len(VECTOR.body) + OVERHEAD
+    assert sealed.body == SEALED and len(SEALED) == 1 + len(VECTOR.body) + OVERHEAD
     assert open_sealed(at_bob(), sealed)[0] == VECTOR
+
+
+def test_a_label_is_sealed_inside_where_the_platform_cannot_read_it():
+    sealed = seal(to_bob(), LABELED, nonce=NONCE)
+    assert sealed.body == SEALED_LABELED and sealed.label is None
+    assert len(SEALED_LABELED) == len(Label.to_bytes(LABELED.label)) + len(VECTOR.body) + OVERHEAD
+    assert b'hca/0.3' not in sealed.body and 'label' not in sealed.to_json()
+    assert open_sealed(at_bob(), sealed)[0] == LABELED
+
+
+def test_a_sealed_message_whose_label_does_not_read_is_refused():
+    key = to_bob().key(VECTOR.message_id, MESSAGE)
+    aad = header_aad(VECTOR.message_id, VECTOR.sender, VECTOR.recipient, VECTOR.created_at, VECTOR.kind)
+    broken = dataclasses.replace(VECTOR, body=seal_body(key, aad, bytes([9]) + VECTOR.body))
+    with pytest.raises(SealError, match='label'):
+        open_sealed(at_bob(), broken)
 
 
 def test_a_file_chunk_seals_to_the_pinned_bytes_every_time():

@@ -97,7 +97,8 @@ def test_only_bases_and_operators_read_the_whole_directory(portal):
         status, directory = call(portal, 'GET', '/v1/directory', who)
         assert status == 200 and directory['consents'] == [{'granter': '王一', 'peer': '李一'}]
         clients = {item['name']: item for item in directory['clients']}
-        assert clients['mrc'] == {'name': 'mrc', 'customer': None, 'external': False, 'service': True, 'home': None}
+        assert clients['mrc'] == {'name': 'mrc', 'customer': None, 'external': False, 'service': True, 'hca': False,
+                                  'home': None}
         assert clients['王家代理']['external'] and '甲基地' not in clients and '營運' not in clients
 
 

@@ -15,6 +15,8 @@ def store(client, envelope, save_dir):
     """Return a plain description of the message, downloading or writing any file into `save_dir`."""
     record = {'id': envelope.id, 'sender': envelope.sender, 'kind': envelope.kind.name.lower(),
               'size': envelope.size, 'created_at': envelope.created_at}
+    if envelope.label is not None:
+        record['label'] = envelope.label.to_json()
     if envelope.kind is Kind.TRANSFER:
         info = client.file_info(envelope)
         Path(save_dir).mkdir(parents=True, exist_ok=True)

@@ -386,8 +386,13 @@ const pinnedFp = (pinned) => pinned.length === 64 ? displayFp(unhex(pinned)) : s
 function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins:${me}`) || '{}'); } catch (_) { return {}; } }
 function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins:${me}`, JSON.stringify(value)); } catch (_) {} }
 const peerKeys = new Map();
+const peerIsHca = new Map();
 async function directoryKey(peer) {
-  try { return fromBase64((await api('GET', `/v1/keys/${path(peer)}`)).public_key); } catch (error) {
+  try {
+    const record = await api('GET', `/v1/keys/${path(peer)}`);
+    peerIsHca.set(peer, record.hca === true);
+    return fromBase64(record.public_key);
+  } catch (error) {
     if (error.status !== 404) throw error;
     const missing = new Error(`${peer} 還沒有登記金鑰，等對方先上線一次`);
     missing.unknownPeer = true;
@@ -435,7 +440,8 @@ async function pairWith(me, peer, sending) {
 async function sealedEnvelope(id, sender, recipient, kind, plain) {
   const createdAt = Math.floor(Date.now() / 1000);
   const key = await pairKey(await pairWith(sender, recipient, true), unhex(id), 'msg');
-  const body = await sealBody(key, headerAad(id, sender, recipient, createdAt, kind), plain);
+  // The console labels nothing it sends: one 0 byte, Label.to_bytes(None).
+  const body = await sealBody(key, headerAad(id, sender, recipient, createdAt, kind), concat(Uint8Array.of(0), plain));
   return { id, sender, recipient, created_at: createdAt, kind, body: toBase64(body), size: body.length, sha256: await sha256(body) };
 }
 async function openFileInfo(pair, message, manifest) {
@@ -449,7 +455,41 @@ async function openFileInfo(pair, message, manifest) {
       || info.size + TAG * info.chunks.length !== manifest.size) throw new Error('檔案清單和封裝的內容對不起來');
   return { ...info, chunkKey: await pairKey(pair, unhex(manifest.id), 'chunk') };
 }
-// What arrived: { message, plain } opened, { message, manifest, file } for a file, { message, refused } when it
+// The data category and provenance sealed in front of a message (#99), the same bytes as Label.to_bytes in
+// envelope.py: category code, 0 for none | source code, 0 for none | generated_at (4) | version length | version.
+const CATEGORIES = [null, 'general', 'device_status', 'event_summary', 'manual_entry', 'short_signal'];
+const SOURCES = [null, 'sensed', 'stated', 'inferred'];
+const CATEGORY_NAMES = { general: '一般訊息', device_status: '設備狀態', event_summary: '事件摘要',
+  manual_entry: '手冊條目', short_signal: '結構化短訊號' };
+const SOURCE_NAMES = { sensed: '感測', stated: '人的陳述', inferred: 'HCA 推測' };
+function readLabel(raw) {
+  if (raw.length < 1) throw new Error('缺標示欄');
+  if (raw[0] === 0) return { label: null, plain: raw.subarray(1) };
+  const category = CATEGORIES[raw[0]];
+  if (!category || raw.length < 2) throw new Error('資料類別不認得');
+  if (raw[1] === 0) return { label: { category, provenance: null }, plain: raw.subarray(2) };
+  const source = SOURCES[raw[1]];
+  if (!source || raw.length < 7) throw new Error('來源標示不認得');
+  const generatedAt = new DataView(raw.buffer, raw.byteOffset + 2, 4).getUint32(0);
+  const length = raw[6];
+  if (length < 1 || raw.length < 7 + length) throw new Error('來源標示的版本不完整');
+  const version = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(7, 7 + length));
+  return { label: { category, provenance: { source, generated_at: generatedAt, version } }, plain: raw.subarray(7 + length) };
+}
+// Same as envelope.hca_defect: why a message from a household's HCA must not be used, or null.
+function hcaDefect(kind, label) {
+  if (kind === 'receipt') return null;
+  if (kind === 'file' || kind === 'transfer') return 'HCA 不能送檔案類訊息';
+  if (!label) return 'HCA 送出的訊息缺資料類別與來源標示，不合格';
+  if (!label.provenance) return 'HCA 送出的訊息缺來源標示，不合格';
+  return null;
+}
+function labelText(label) {
+  if (!label) return '';
+  const { provenance } = label;
+  return CATEGORY_NAMES[label.category] + (provenance ? `｜${SOURCE_NAMES[provenance.source]} ${provenance.version}` : '');
+}
+// What arrived: { message, plain, label } opened, { message, manifest, file } for a file, { message, refused } when it
 // must not be shown, or { message, waiting } when its sender's key is not here yet and it comes again later.
 async function openIncoming(name, message) {
   const opened = await openWithPeerKey(name, message);
@@ -464,17 +504,26 @@ async function openWithPeerKey(name, message) {
     if (error.keyChanged) return { message, refused: error.message };
     throw error;
   }
+  let opened;
   try {
     const body = fromBase64(message.body);
     if (message.kind === 'transfer') {
       const manifest = JSON.parse(new TextDecoder().decode(body));
-      return { message, manifest, file: await openFileInfo(pair, message, manifest) };
+      opened = { message, manifest, file: await openFileInfo(pair, message, manifest), label: null };
+    } else {
+      const aad = headerAad(message.id, message.sender, message.recipient, message.created_at, message.kind);
+      opened = { message, raw: await openBody(await pairKey(pair, unhex(message.id), 'msg'), aad, body) };
     }
-    const aad = headerAad(message.id, message.sender, message.recipient, message.created_at, message.kind);
-    return { message, plain: await openBody(await pairKey(pair, unhex(message.id), 'msg'), aad, body) };
   } catch (_) {
     return { message, refused: `打不開：內容在途中被改過，或不是 ${message.sender} 封裝的`, unopened: true };
   }
+  if (opened.raw) {
+    try { Object.assign(opened, readLabel(opened.raw)); } catch (error) {
+      return { message, refused: `打得開，但${error.message}` };
+    }
+  }
+  const defect = peerIsHca.get(message.sender) ? hcaDefect(message.kind, opened.label) : null;
+  return defect ? { message, refused: defect } : opened;
 }
 
 // ---- small helpers ----
@@ -837,7 +886,7 @@ function renderRefused(message, reason) {
   const card = el('div', { class: 'msg' },
     el('div', { class: 'meta' }, `${message.sender} →`, chip('已拒收', 'bad'), clock(message.created_at),
       el('span', { class: 'mono' }, message.id.slice(0, 8))),
-    el('div', { class: 'muted' }, `${reason}。內容沒有打開，也不會顯示。`));
+    el('div', { class: 'muted' }, `${reason}。內容不會顯示，也不回條。`));
   $('#inbox').prepend(card);
   return card;
 }
@@ -847,6 +896,7 @@ function render(name, incoming) {
   const actions = el('div', { class: 'row' });
   const card = el('div', { class: 'msg' },
     el('div', { class: 'meta' }, `${message.sender} →`, chip(KIND_NAMES[message.kind] || message.kind),
+      ...(incoming.label ? [chip(labelText(incoming.label), incoming.label.provenance?.source === 'inferred' ? 'warn' : '')] : []),
       clock(message.created_at), el('span', { class: 'mono' }, message.id.slice(0, 8)), ackState),
   );
   let ready = true;

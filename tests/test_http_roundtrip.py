@@ -59,7 +59,7 @@ def test_transmission_log_records_who_what_and_each_state(portal):
     log = [item for item in portal.client('營運').transmissions() if item['id'] == sent.id]
     assert [item['to'] for item in log] == ['queued', 'delivered', 'acked']
     assert {(item['sender'], item['recipient'], item['size'], item['link']) for item in log} == {
-        ('甲', '乙', sent.size + OVERHEAD, 'http')}
+        ('甲', '乙', 1 + sent.size + OVERHEAD, 'http')}
 
 
 def test_malformed_and_unknown_requests_are_reported_not_swallowed(portal):

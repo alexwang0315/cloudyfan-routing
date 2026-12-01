@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 
-from .envelope import Envelope, Kind
+from .envelope import Envelope, EnvelopeError, Kind
 
 SCHEMA_VERSION = 4
 PRESENCE_WINDOW = 60.0
@@ -161,7 +161,12 @@ class Relay:
                     listener(message_id, state)
 
     def submit(self, envelope, link):
-        """Queue a message. Submitting the same message again returns its current state."""
+        """Queue a message. Submitting the same message again returns its current state.
+
+        A label travels sealed inside the body (#99): one in the clear is refused, so the relay never
+        holds what category of data a message is."""
+        if envelope.label is not None:
+            raise EnvelopeError('a label travels sealed inside the body, never in the clear')
         with self.transaction():
             self._sweep()
             row = self._row(envelope.message_id)

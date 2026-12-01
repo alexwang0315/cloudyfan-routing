@@ -12,7 +12,8 @@ fingerprint is the first 8 bytes of the sha256 of a raw public key. `purpose` is
 bodies and b'chunk' for file chunks.
 
 A sealed body is 0x01 | nonce (12) | AES-256-GCM ciphertext and tag (16), with the message header as
-associated data, so a sealed body moved under another header does not open. The nonce is random: a
+associated data. What is sealed is the envelope's label (`Label.to_bytes`, one 0 byte for none) and then
+its body, so the label reaches only the recipient (#99). so a sealed body moved under another header does not open. The nonce is random: a
 reply's id is derived from the message it answers, and a handler that runs again may seal different
 text under that same id. Retries resend the envelope already sealed, byte for byte.
 
@@ -29,7 +30,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .envelope import Kind, check_name
+from .envelope import EnvelopeError, Kind, Label, check_name
 
 VERSION = 1
 NONCE_BYTES = 12
@@ -135,19 +136,25 @@ def _aad(envelope):
 
 
 def seal(pair, envelope, *, nonce=None):
-    """The same envelope with its body sealed for the peer. Receipts are never sealed."""
+    """The same envelope with its label and body sealed for the peer. Receipts are never sealed."""
     if envelope.kind is Kind.RECEIPT:
         raise SealError('receipts are not sealed')
-    body = seal_body(pair.key(envelope.message_id, MESSAGE), _aad(envelope), envelope.body, nonce=nonce)
-    return dataclasses.replace(envelope, body=body)
+    plaintext = Label.to_bytes(envelope.label) + envelope.body
+    body = seal_body(pair.key(envelope.message_id, MESSAGE), _aad(envelope), plaintext, nonce=nonce)
+    return dataclasses.replace(envelope, body=body, label=None)
 
 
 def open_sealed(pairs, envelope):
     """The envelope with its body opened by the first of `pairs` that opens it, and that pair."""
     for pair in pairs:
         try:
-            body = open_body(pair.key(envelope.message_id, MESSAGE), _aad(envelope), envelope.body)
+            plaintext = open_body(pair.key(envelope.message_id, MESSAGE), _aad(envelope), envelope.body)
         except SealError:
             continue
-        return dataclasses.replace(envelope, body=body), pair
+        try:
+            label, at = Label.read(plaintext)
+        except EnvelopeError as error:
+            raise SealError(f'message {envelope.id} from {envelope.sender} opens but its label does not read: '
+                            f'{error}') from error
+        return dataclasses.replace(envelope, body=plaintext[at:], label=label), pair
     raise SealError(f'message {envelope.id} from {envelope.sender} does not open with its pinned key')

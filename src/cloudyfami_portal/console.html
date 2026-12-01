@@ -677,6 +677,10 @@ async function askCompute() {
   await ack(me, answer.message);
   let reply;
   try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
+  if (reply.type !== 'cloudyfami.compute.reply' || reply.request !== id) {
+    status.replaceChildren(chip('回答的格式不對', 'bad'));
+    return;
+  }
   if (reply.status === 'ok') {
     status.replaceChildren(chip('已回答', 'ok'));
     card.append(el('div', { class: 'text' }, reply.text || ''),

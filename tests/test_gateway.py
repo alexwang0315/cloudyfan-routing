@@ -515,3 +515,12 @@ def test_a_base_offline_decides_with_the_directory_it_last_synced(tmp_path, nets
         alice.resend(Envelope.new('alice', 'erin', '名冊上沒有'))
     assert unknown.value.reason == 'unknown' and '同步' in str(unknown.value)
     assert {'carol', 'erin'}.isdisjoint(net.bases['甲基地'].relay.due_recipients())
+
+
+def test_an_hca_flagged_only_at_its_base_is_reported_so_the_cloud_gets_it_too(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地'], edges=[], uplinks=['甲基地'], serve_bases=True,
+               homes={'alice': '甲基地', 'dave': 'cloud'})
+    net.at_base['甲基地'].registry.set('alice', hca=True)
+    net.run(5)
+    failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'directory sync failed']
+    assert len(failures) == 1 and 'alice is an HCA here but not at the cloud' in failures[0]

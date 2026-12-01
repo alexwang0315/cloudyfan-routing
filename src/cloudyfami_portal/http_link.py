@@ -519,7 +519,12 @@ class PortalClient:
         data = self._call('GET', path, extra_timeout=wait)
         fresh = []
         for item in data['messages']:
-            envelope = Envelope.from_json(item)
+            try:
+                envelope = Envelope.from_json(item)
+            except EnvelopeError as error:
+                # One malformed envelope must not hold up the rest; like a refused one, it is not acknowledged.
+                self._refuse(str(item.get('id')) if isinstance(item, dict) else '?', '?', error)
+                continue
             if envelope.kind is Kind.RECEIPT and not self.keep_receipts:
                 self.ack(envelope)
             elif envelope.id in self.acked:
@@ -584,7 +589,12 @@ class PortalClient:
     def _sender_is_hca(self, peer):
         is_hca, looked_up = self._peer_is_hca[peer]
         if not is_hca and time.monotonic() - looked_up >= self.hca_recheck_seconds:
-            is_hca = self._directory_record(peer).get('hca') is True
+            try:
+                is_hca = self._directory_record(peer).get('hca') is True
+            except PortalError as error:
+                # Keep the last answer and look again with the next message, rather than fail the batch.
+                log.warning('cannot check again whether %s is an HCA: %s', peer, error)
+                return is_hca
             self._peer_is_hca[peer] = (is_hca, time.monotonic())
         return is_hca
 
@@ -618,10 +628,13 @@ class PortalClient:
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
         except (KeyChanged, SealError, TransferError, NotCompliant) as error:
-            if all(item['id'] != envelope.id for item in self.refused):
-                log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
-                self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
+            self._refuse(envelope.id, envelope.sender, error)
         return None
+
+    def _refuse(self, message_id, sender, error):
+        if all(item['id'] != message_id for item in self.refused):
+            log.warning('refused message %s from %s: %s', message_id, sender, error)
+            self.refused.append({'id': message_id, 'sender': sender, 'reason': str(error)})
 
     def _open_with_peer_key(self, envelope):
         pairs = self._keys().receiving(self.peer_key(envelope.sender))

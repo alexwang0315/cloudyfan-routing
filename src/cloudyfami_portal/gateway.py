@@ -187,6 +187,13 @@ class Base:
         mine = {pair for pair in self.registry.own_consents() if self.is_local(pair[0])}
         mirrored = {pair for pair in consents if self.is_local(pair[0])}
         problems = set()
+        flagged_at_cloud = {party.name for party in parties if party.hca}
+        for principal in self.registry.list():
+            if principal.hca and self.is_local(principal.name) and principal.name not in flagged_at_cloud:
+                # This base holds it to the HCA rules; the cloud and other bases do not know to.
+                problems.add(self._problem(self._directory_problems, 'directory sync failed',
+                                           f'{principal.name} is an HCA here but not at the cloud; '
+                                           f'set --hca there too'))
         for granter, peer in sorted(mine - mirrored) + sorted(mirrored - mine):
             change, verb = (self.uplink.add_contact, 'consent') if (granter, peer) in mine else \
                 (self.uplink.remove_contact, 'withdrawal')

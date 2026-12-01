@@ -15,7 +15,7 @@ from cloudyfami_portal.envelope import (
     Source,
     hca_defect,
 )
-from cloudyfami_portal.http_link import HttpLink, NotPermitted
+from cloudyfami_portal.http_link import HttpLink, NotPermitted, PortalUnreachable
 from cloudyfami_portal.permission import HCA_FILE, Party, permitted
 from cloudyfami_portal.relay import State
 from cloudyfami_portal.sealing import Pair, open_sealed, public_bytes, seal
@@ -196,3 +196,33 @@ def test_a_base_holds_its_own_client_to_the_hca_rules_if_either_side_flags_it(tm
         relay.close()
         accounts.close()
 
+
+
+def test_one_malformed_envelope_does_not_hold_up_the_rest_of_the_inbox(portal):
+    family = portal.client('王一')
+    collect = family._call
+
+    def with_a_forged_label(method, path, *args, **kwargs):
+        data = collect(method, path, *args, **kwargs)
+        if '/v1/inbox/' in path and data['messages']:
+            data['messages'].insert(0, {**data['messages'][0], 'id': 'ab' * 16, 'label': INFERRED.to_json()})
+        return data
+
+    family._call = with_a_forged_label
+    sent = portal.client('hca-王家').send('王一', '晚上 9 點後沒有活動', label=INFERRED)
+    assert family.receive(wait=2) == [sent] and family.refused[-1]['id'] == 'ab' * 16
+
+
+def test_a_failed_recheck_keeps_the_last_answer_instead_of_failing_the_batch(portal):
+    portal.token('王二', customer='王家')
+    family = portal.client('王一')
+    first = portal.client('王二').send('王一', '第一則')
+    assert family.receive(wait=2) == [first]
+    family.hca_recheck_seconds = 0
+
+    def unreachable(peer):
+        raise PortalUnreachable('cannot reach the portal')
+
+    family._directory_record = unreachable
+    second = portal.client('王二').send('王一', '第二則')
+    assert family.receive(wait=2) == [second]

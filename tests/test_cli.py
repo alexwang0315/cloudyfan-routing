@@ -10,7 +10,7 @@ from support import Accounts, clean_env, free_port, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.cli import SettingsError, build_parser, client_settings
-from cloudyfami_portal.http_link import HttpLink
+from cloudyfami_portal.http_link import HttpLink, PortalClient
 
 
 @pytest.fixture
@@ -177,3 +177,60 @@ def test_reply_to_keeps_only_the_first_reply_to_a_message(portal):
     assert json_lines(first.stdout)[0]['id'] == json_lines(again.stdout)[0]['id']
     received = json_lines(cli(portal, '甲', 'listen', '--timeout', '2', '--json', '--wait', '1').stdout)
     assert [item['text'] for item in received] == ['PONG 第一次']
+
+
+def admin(db, *args):
+    return subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', 'admin', *args, '--db', str(db)],
+                          check=False, capture_output=True, text=True, timeout=30, env=clean_env())
+
+
+def test_admin_registers_rotates_and_disables_clients_of_a_running_portal(tmp_path):
+    db, port = tmp_path / 'portal.sqlite3', free_port()
+    added = admin(db, 'add', '甲', '--role', 'client')
+    assert added.returncode == 0 and '只顯示這一次' in added.stderr
+    token_file = tmp_path / 'token'
+    token_file.write_text(added.stdout)
+    receiver = admin(db, 'add', '乙', '--role', 'client').stdout.strip()
+    homed = admin(db, 'add', 'alice', '--role', 'client', '--home', '甲基地')
+    assert homed.returncode == 0 and homed.stdout == ''
+    assert admin(db, 'add', '甲', '--role', 'client').returncode == 2
+    listed = admin(db, 'list')
+    assert listed.stdout.splitlines() == ['alice client 住在 甲基地', '乙 client', '甲 client']
+    assert added.stdout.strip() not in listed.stdout + listed.stderr
+
+    server = start_server(db, port)
+    url = f'http://127.0.0.1:{port}'
+
+    def send(text, token_file):
+        return subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', 'send', '乙', text, '--url', url,
+                               '--name', '甲', '--token-file', str(token_file), '--wait-ack', '0', '--json'],
+                              check=False, capture_output=True, text=True, timeout=30, env=clean_env())
+
+    try:
+        first = send('第一次', token_file)
+        assert first.returncode == 0, first.stderr
+        rotated = admin(db, 'rotate', '甲')
+        assert send('舊憑證', token_file).returncode == 2
+        token_file.write_text(rotated.stdout)
+        assert send('新憑證', token_file).returncode == 0
+        admin(db, 'disable', '甲')
+        refused = send('停用中', token_file)
+        assert refused.returncode == 2 and 'unauthorized' in refused.stderr
+        admin(db, 'enable', '甲')
+        assert send('恢復', token_file).returncode == 0
+        texts = [envelope.body.decode() for envelope in PortalClient(url, '乙', token=receiver).receive(limit=10)]
+        assert texts == ['第一次', '新憑證', '恢復']
+    finally:
+        server.kill()
+        server.wait()
+
+
+def test_serve_warns_when_no_one_is_registered(tmp_path):
+    server = subprocess.Popen(
+        [sys.executable, '-B', '-m', 'cloudyfami_portal', 'serve', '--db', str(tmp_path / 'empty.sqlite3'),
+         '--port', str(free_port())], env=clean_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        assert 'no one is registered' in server.stderr.readline()
+    finally:
+        server.kill()
+        server.wait()

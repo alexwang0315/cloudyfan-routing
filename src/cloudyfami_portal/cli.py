@@ -13,9 +13,9 @@ from pathlib import Path
 from urllib import parse
 
 from . import inbox
-from .envelope import Kind
+from .envelope import EnvelopeError, Kind
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
-from .identity import Registry, Role
+from .identity import Registry, RegistryError, Role
 from .relay import DeliveryPolicy, Relay, State
 from .transfer import DEFAULT_SPOOL_LIMIT, Transfers
 
@@ -250,6 +250,35 @@ def cmd_demo(args):
     return 0
 
 
+def cmd_admin(args):
+    registry = Registry(args.db)
+    try:
+        if args.action == 'add':
+            token = registry.add(args.name, args.role, args.home)
+            if token is None:
+                print(f'已登記 {args.name}：住在 {args.home}，由基地代為收發，沒有自己的憑證。', file=sys.stderr)
+            else:
+                print(token)
+                print(f'已登記 {args.name}（{args.role}）。上面是它的憑證，只顯示這一次，請現在存好。',
+                      file=sys.stderr)
+        elif args.action == 'rotate':
+            print(registry.rotate(args.name))
+            print(f'{args.name} 換了新憑證，舊的已失效。新憑證只顯示這一次。', file=sys.stderr)
+        elif args.action in ('disable', 'enable'):
+            getattr(registry, args.action)(args.name)
+            print(f'{args.name} 已{"停用" if args.action == "disable" else "啟用"}。', file=sys.stderr)
+        else:
+            for item in registry.list():
+                home = f' 住在 {item.home}' if item.home else ''
+                print(f'{item.name} {item.role.value}{home}{" 已停用" if item.disabled else ""}')
+    except (RegistryError, EnvelopeError) as error:
+        print(f'cloudyfami-portal admin: {error}', file=sys.stderr)
+        return 2
+    finally:
+        registry.close()
+    return 0
+
+
 def _base_config(path):
     from .gateway import BaseConfig
 
@@ -299,6 +328,10 @@ def cmd_serve(args):
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
                             f'({policy.ttl / 86400:g} days)')
     relay, registry = Relay(args.db, policy=policy), Registry(args.db)
+    if not registry.list():
+        print(f'warning: no one is registered in {args.db}, so every request except /health and the console '
+              f'will be refused. Register with: cloudyfami-portal admin add NAME --role client --db {args.db}',
+              file=sys.stderr, flush=True)
     transfers = Transfers(relay, args.spool or f'{args.db}.spool', limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
                   if args.access_log else None)
@@ -447,12 +480,25 @@ def build_parser():
     _client_options(mcp)
     _state_option(mcp)
     mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal', help='where received files are written')
+
+    admin = commands.add_parser('admin', help='register who may use the portal; acts directly on its database')
+    actions = admin.add_subparsers(dest='action', required=True)
+    on_db = argparse.ArgumentParser(add_help=False)
+    on_db.add_argument('--db', required=True, help='the portal database, as given to serve --db')
+    add = actions.add_parser('add', parents=[on_db], help='register a principal and print its token once')
+    add.add_argument('name')
+    add.add_argument('--role', required=True, choices=[role.value for role in Role])
+    add.add_argument('--home', help='the base a client lives at; that base acts for it, so it gets no token')
+    for action, text in (('rotate', 'issue a new token; the old one stops working'),
+                         ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
+        actions.add_parser(action, parents=[on_db], help=text).add_argument('name')
+    actions.add_parser('list', parents=[on_db], help='list principals (never their tokens)')
     return parser
 
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask}
+            'ask': cmd_ask, 'admin': cmd_admin}
 
 
 def main(argv=None):

@@ -267,9 +267,15 @@ class Relay:
 
     def checkpoint(self):
         """Move what the write-ahead log holds into the database and empty the log file, so content
-        cleared since the last checkpoint is gone from the disk too, not only from the database."""
+        cleared since the last checkpoint leaves the log too. It does not wait for another connection
+        still reading: then it returns False, and the caller tries again soon."""
         with self._changed:
-            self._db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            self._db.execute('PRAGMA busy_timeout = 0')
+            try:
+                busy, _, _ = self._db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            finally:
+                self._db.execute('PRAGMA busy_timeout = 5000')
+        return not busy
 
     def settled(self):
         """(id, sender, recipient) of every message that reached a final state."""

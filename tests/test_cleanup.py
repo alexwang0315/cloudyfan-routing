@@ -211,3 +211,29 @@ def test_the_access_log_holds_neither_tokens_nor_content(tmp_path):
         assert accounts.token(name) not in written
     assert 'cfp_' not in written and '不該出現' not in written
     accounts.close()
+
+
+def test_a_transfer_that_never_finished_uploading_loses_its_sealed_details_at_the_next_cleanup(tmp_path, relay, clock):
+    transfers = Transfers(relay, tmp_path / 'spool')
+    source = tmp_path / 'small.bin'
+    source.write_bytes(os.urandom(CHUNK_MIN))
+    manifest = dataclasses.replace(opaque_manifest(source, '甲', '乙', chunk_size=CHUNK_MIN, created_at=int(clock())),
+                                   sealed=os.urandom(120))
+    transfers.create(manifest, 'test')
+    clock.now += HOUR + 1
+    assert transfers.record(manifest.transfer_id)['state'] == 'expired'
+    _keep_tidy(relay, transfers, 0, done())
+    assert len(transfers.manifest(manifest.transfer_id).sealed) == 32
+
+
+def test_emptying_the_write_ahead_log_does_not_wait_for_a_reader(tmp_path, relay):
+    relay.submit(Envelope.new('甲', '乙', 'x'), 'test')
+    reader = sqlite3.connect(tmp_path / 'portal.sqlite3')
+    try:
+        reader.execute('BEGIN')
+        reader.execute('SELECT COUNT(*) FROM messages').fetchone()
+        started = time.monotonic()
+        assert relay.checkpoint() is False and time.monotonic() - started < 1
+    finally:
+        reader.close()
+    assert relay.checkpoint() is True

@@ -423,6 +423,10 @@ class Transfers:
             self._keep_only_a_hash_of_the_manifest(message_id)
             shutil.rmtree(self._spool / message_id.hex(), ignore_errors=True)
 
+    def clear_finished_details(self):
+        """Replace the sealed file details of every finished transfer, however it ended, by their hash."""
+        self._keep_only_a_hash_of_the_manifest()
+
     def _keep_only_a_hash_of_the_manifest(self, transfer_id=None):
         """A finished transfer keeps its manifest with the sealed file details replaced by their hash:
         those are content, gone once the transfer is over (#101). Who sent it to whom stays, and the

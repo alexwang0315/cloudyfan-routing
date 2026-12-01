@@ -502,10 +502,14 @@ def _keep_tidy(relay, transfers, retention, stop):
                 if messages or files:
                     print(f'清理：移除 {messages} 則已結束的訊息、{files} 筆已結束的檔案傳輸'
                           f'（保留 {retention / 86400:g} 天）', flush=True)
-            relay.checkpoint()
+            transfers.clear_finished_details()
+            emptied = relay.checkpoint()
+            if not emptied:
+                logging.getLogger(__name__).warning('write-ahead log busy; emptying it again in a minute')
         except Exception:
+            emptied = True
             logging.getLogger(__name__).exception('cleanup failed')
-        if stop.wait(CLEANUP_EVERY):
+        if stop.wait(CLEANUP_EVERY if emptied else 60):
             return
 
 

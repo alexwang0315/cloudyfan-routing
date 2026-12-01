@@ -117,8 +117,9 @@ class LoRaLink:
     def forget(self, message_id):
         """Drop one message's log entries (hex id) and log nothing more about it, for a base that keeps
         no trace of it (#101). A send already under way still finishes: a base settles a receipt as it
-        hands it over, before it is on the air. Until then the envelope stays in memory, and its 6-byte
-        tag stays a while among the recently finished, against repeats."""
+        hands it over, before it is on the air. Until then the envelope stays in memory. Its id stays
+        among the last LOG_LIMIT forgotten ones, and its 6-byte tag a while among the recently finished,
+        against repeats: in memory only, without sender, recipient or time."""
         self._quiet[message_id] = None
         while len(self._quiet) > LOG_LIMIT:
             self._quiet.popitem(last=False)

@@ -66,6 +66,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
 <header>
   <h1>Cloudyfami 平台主控台</h1>
   <p>直接在瀏覽器當一個平台客戶端：傳訊息、傳檔案、收件、回覆；用營運者憑證還能看誰在線上與傳送紀錄。
+     內容在這個瀏覽器裡加密，平台只轉送看不懂的密文。
      <span id="conn" class="chip">連線中…</span></p>
 </header>
 <main>
@@ -79,6 +80,13 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
         <input type="checkbox" id="autoAck" checked> 收到後自動回條</label>
       <span id="listenState" class="chip">未收件</span>
     </div>
+    <div class="row">
+      <span id="myKey" class="chip">金鑰：填了名稱後顯示</span>
+      <input type="text" id="trustPeer" placeholder="對方名稱" style="max-width:180px" autocomplete="off">
+      <button id="trust" class="ghost">信任對方的新金鑰</button>
+      <span class="muted">對方換了金鑰時，先用電話或當面核對指紋，再按這個</span>
+    </div>
+    <div id="sealingProblem" class="status-line bad" hidden></div>
   </section>
 
   <section class="wide">
@@ -157,7 +165,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
       <div class="row"><button id="sendText">送出</button></div>
     </div>
     <div id="filePane" hidden>
-      <label for="file">檔案（每塊 1 MiB，逐塊核對雜湊值；瀏覽器端上限 200 MB）</label>
+      <label for="file">檔案（每塊 1 MiB，逐塊加密並核對雜湊值；瀏覽器端上限 200 MB）</label>
       <input type="file" id="file">
       <progress id="fileProgress" value="0" max="1" hidden></progress>
       <div class="row"><button id="sendFile">上傳並送出</button></div>
@@ -231,50 +239,14 @@ function fromBase64(text) {
 }
 function randomId() { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return hex(bytes); }
 
-// Browsers only offer crypto.subtle on https or localhost; on a plain-http address use this instead.
-const K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
-function sha256Fallback(data) {
-  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
-  const padded = new Uint8Array(Math.ceil((data.length + 9) / 64) * 64);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padded.length - 8, Math.floor(data.length / 0x20000000));
-  view.setUint32(padded.length - 4, (data.length * 8) >>> 0);
-  const w = new Uint32Array(64);
-  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-  for (let offset = 0; offset < padded.length; offset += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, hh] = h;
-    for (let i = 0; i < 64; i++) {
-      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;
-      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-  }
-  const out = new Uint8Array(32);
-  const outView = new DataView(out.buffer);
-  h.forEach((word, i) => outView.setUint32(i * 4, word));
-  return hex(out);
-}
-async function sha256(bytes) {
-  if (window.crypto && crypto.subtle) return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-  return sha256Fallback(bytes);
-}
+const concat = (...parts) => {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.length; }
+  return out;
+};
+async function digest(bytes) { return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)); }
+async function sha256(bytes) { return hex(await digest(bytes)); }
 // Same rule as Envelope.reply_to: the reply id depends only on what it answers.
 async function replyId(originalId, sender, recipient) {
   const parts = [encoder.encode('cloudyfami-reply'), unhex(originalId), encoder.encode(sender), encoder.encode(recipient)];
@@ -283,6 +255,189 @@ async function replyId(originalId, sender, recipient) {
   let at = 0;
   parts.forEach((part, i) => { if (i) at += 1; key.set(part, at); at += part.length; });
   return (await sha256(key)).slice(0, 32);
+}
+
+// ---- end-to-end sealing: the same bytes as sealing.py, pinned by tests/test_sealing.py ----
+const KINDS = { text: 1, signal: 2, file: 3, transfer: 4, receipt: 5 };
+const TAG = 16;
+const INFO = encoder.encode('cloudyfami-portal/v1/');
+async function fingerprint(publicRaw) { return (await digest(publicRaw)).slice(0, 8); }
+const showFp = (fp) => fp.match(/.{4}/g).join(' ');
+function u64(n) { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n)); return out; }
+function headerAad(id, sender, recipient, createdAt, kind) {
+  const fixed = new Uint8Array(22);
+  fixed[0] = 1;
+  fixed.set(unhex(id), 1);
+  new DataView(fixed.buffer).setUint32(17, createdAt);
+  fixed[21] = KINDS[kind];
+  const s = encoder.encode(sender), r = encoder.encode(recipient);
+  return concat(fixed, Uint8Array.of(s.length), s, Uint8Array.of(r.length), r);
+}
+// pair: { privateKey, myPublic, peerPublic, sending }, my key and the peer's for messages going one way.
+async function pairKey(pair, salt, purpose) {
+  const peer = await crypto.subtle.importKey('raw', pair.peerPublic, { name: 'X25519' }, false, []);
+  const shared = await crypto.subtle.deriveBits({ name: 'X25519', public: peer }, pair.privateKey, 256);
+  const [sender, recipient] = pair.sending ? [pair.myPublic, pair.peerPublic] : [pair.peerPublic, pair.myPublic];
+  const info = concat(INFO, encoder.encode(purpose), await fingerprint(sender), await fingerprint(recipient));
+  const ikm = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, ikm, 256);
+  return crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function sealBody(key, aad, plain, nonce = crypto.getRandomValues(new Uint8Array(12))) {
+  const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, key, plain);
+  return concat(Uint8Array.of(1), nonce, new Uint8Array(box));
+}
+async function openBody(key, aad, sealed) {
+  if (sealed.length < 1 + 12 + TAG || sealed[0] !== 1) throw new Error('沒有封裝');
+  const params = { name: 'AES-GCM', iv: sealed.subarray(1, 13), additionalData: aad };
+  return new Uint8Array(await crypto.subtle.decrypt(params, key, sealed.subarray(13)));
+}
+function chunkParams(transferId, index) {
+  const at = u64(index);
+  return { name: 'AES-GCM', iv: concat(new Uint8Array(4), at), additionalData: concat(unhex(transferId), at) };
+}
+async function sealChunk(key, transferId, index, plain) {
+  return new Uint8Array(await crypto.subtle.encrypt(chunkParams(transferId, index), key, plain));
+}
+async function openChunk(key, transferId, index, sealed) {
+  return new Uint8Array(await crypto.subtle.decrypt(chunkParams(transferId, index), key, sealed));
+}
+
+// One key per name on this device. The private key never leaves the browser: it is not extractable,
+// and IndexedDB keeps it as a CryptoKey.
+let sealingProblem = null;
+async function checkSealing() {
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle) {
+    return '這個網址不是安全連線（https，或在本機用 localhost），瀏覽器不提供加密功能，所以不能收發。請改用 https 網址開啟主控台。';
+  }
+  try { await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']); } catch (_) {
+    return '這個瀏覽器還不支援 X25519 加密（需要 Chrome 133、Safari 17、Firefox 130 或更新的版本），所以不能收發。';
+  }
+  if (!window.indexedDB) return '這個瀏覽器不讓網頁保存金鑰（例如無痕模式），所以不能收發。';
+  return null;
+}
+function keyDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('cloudyfami-keys', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('keys');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+function keyRequest(db, mode, work) {
+  return new Promise((resolve, reject) => {
+    const request = work(db.transaction('keys', mode).objectStore('keys'));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+const identities = new Map();  // name -> promise of { privateKey, publicRaw, publishedWith }
+function myIdentity(name) {
+  if (!identities.has(name)) {
+    identities.set(name, (async () => {
+      const db = await keyDb();
+      let pair = await keyRequest(db, 'readonly', (store) => store.get(name));
+      if (!pair) {
+        pair = await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+        await keyRequest(db, 'readwrite', (store) => store.put(pair, name));
+      }
+      return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)),
+        publishedWith: null };
+    })());
+  }
+  return identities.get(name);
+}
+async function publishedIdentity(name) {
+  const me = await myIdentity(name);
+  if (me.publishedWith !== myToken()) {
+    await api('PUT', `/v1/keys/${path(name)}`, { public_key: toBase64(me.publicRaw) });
+    me.publishedWith = myToken();
+  }
+  return me;
+}
+async function showMyKey() {
+  const name = $('#me').value.trim();
+  if (!name || sealingProblem) return;
+  try { $('#myKey').textContent = `我的金鑰指紋：${showFp(hex(await fingerprint((await myIdentity(name)).publicRaw)))}`; }
+  catch (error) { $('#myKey').textContent = `金鑰無法使用：${error.message}`; }
+}
+
+// Peer keys are pinned the first time they are used (trust on first use), per name on this device.
+function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins:${me}`) || '{}'); } catch (_) { return {}; } }
+function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins:${me}`, JSON.stringify(value)); } catch (_) {} }
+const peerKeys = new Map();
+async function directoryKey(peer) {
+  try { return fromBase64((await api('GET', `/v1/keys/${path(peer)}`)).public_key); } catch (error) {
+    if (error.status !== 404) throw error;
+    const missing = new Error(`${peer} 還沒有登記金鑰，等對方先上線一次`);
+    missing.unknownPeer = true;
+    throw missing;
+  }
+}
+async function peerKey(me, peer) {
+  const cached = `${me}\n${peer}`;
+  if (peerKeys.has(cached)) return peerKeys.get(cached);
+  const raw = await directoryKey(peer);
+  const fp = hex(await fingerprint(raw));
+  const pinned = pins(me);
+  if (!pinned[peer]) savePins(me, { ...pinned, [peer]: fp });
+  else if (pinned[peer] !== fp) {
+    const changed = new Error(`${peer} 的金鑰變了：記下的是 ${showFp(pinned[peer])}，現在是 ${showFp(fp)}。`
+      + `先另外跟對方核對指紋，確認是對方換的，再按「信任對方的新金鑰」`);
+    changed.keyChanged = true;
+    throw changed;
+  }
+  peerKeys.set(cached, raw);
+  return raw;
+}
+async function trustPeer() {
+  const me = myName();
+  const peer = $('#trustPeer').value.trim();
+  if (!peer) throw new Error('請填要信任的對方名稱');
+  const fp = hex(await fingerprint(await directoryKey(peer)));
+  savePins(me, { ...pins(me), [peer]: fp });
+  peerKeys.delete(`${me}\n${peer}`);
+  say(`已信任 ${peer} 的金鑰 ${showFp(fp)}`);
+}
+async function pairWith(me, peer, sending) {
+  const mine = await publishedIdentity(me);
+  return { privateKey: mine.privateKey, myPublic: mine.publicRaw, peerPublic: await peerKey(me, peer), sending };
+}
+async function sealedEnvelope(id, sender, recipient, kind, plain) {
+  const createdAt = Math.floor(Date.now() / 1000);
+  const key = await pairKey(await pairWith(sender, recipient, true), unhex(id), 'msg');
+  const body = await sealBody(key, headerAad(id, sender, recipient, createdAt, kind), plain);
+  return { id, sender, recipient, created_at: createdAt, kind, body: toBase64(body), size: body.length, sha256: await sha256(body) };
+}
+async function openFileInfo(pair, message, manifest) {
+  if (manifest.id !== message.id) throw new Error('檔案清單不屬於這則訊息');
+  const aad = headerAad(manifest.id, manifest.sender, manifest.recipient, manifest.created_at, 'transfer');
+  const raw = await openBody(await pairKey(pair, unhex(manifest.id), 'msg'), aad, fromBase64(manifest.sealed || ''));
+  const info = JSON.parse(new TextDecoder().decode(raw));
+  if (info.chunks.length !== manifest.chunks.length || info.chunk_size + TAG !== manifest.chunk_size
+      || info.size + TAG * info.chunks.length !== manifest.size) throw new Error('檔案清單和封裝的內容對不起來');
+  return { ...info, chunkKey: await pairKey(pair, unhex(manifest.id), 'chunk') };
+}
+// What arrived: { message, plain } opened, { message, manifest, file } for a file, { message, refused } when it
+// must not be shown, or { message, waiting } when its sender's key is not here yet and it comes again later.
+async function openIncoming(name, message) {
+  let pair;
+  try { pair = await pairWith(name, message.sender, false); } catch (error) {
+    if (error.unknownPeer) return { message, waiting: error.message };
+    if (error.keyChanged) return { message, refused: error.message };
+    throw error;
+  }
+  try {
+    const body = fromBase64(message.body);
+    if (message.kind === 'transfer') {
+      const manifest = JSON.parse(new TextDecoder().decode(body));
+      return { message, manifest, file: await openFileInfo(pair, message, manifest) };
+    }
+    const aad = headerAad(message.id, message.sender, message.recipient, message.created_at, message.kind);
+    return { message, plain: await openBody(await pairKey(pair, unhex(message.id), 'msg'), aad, body) };
+  } catch (_) {
+    return { message, refused: `打不開：內容在途中被改過，或不是 ${message.sender} 封裝的` };
+  }
 }
 
 // ---- small helpers ----
@@ -372,10 +527,8 @@ async function sendText() {
   if (!text) throw new Error('內容是空的');
   const original = $('#replyTo').value.trim().toLowerCase();
   if (original && !/^[0-9a-f]{32}$/.test(original)) throw new Error('原訊息代號要是 32 個十六進位字元');
-  const body = encoder.encode(text);
   const id = original ? await replyId(original, sender, recipient) : randomId();
-  const envelope = { id, sender, recipient, created_at: Math.floor(Date.now() / 1000), kind: $('#kind').value,
-    body: toBase64(body), size: body.length, sha256: await sha256(body) };
+  const envelope = await sealedEnvelope(id, sender, recipient, $('#kind').value, encoder.encode(text));
   try {
     await api('POST', '/v1/messages', envelope);
   } catch (error) {
@@ -401,19 +554,28 @@ async function sendFile() {
   const count = Math.ceil(data.length / CHUNK);
   progress.max = count * 2;
   progress.value = 0;
-  const chunks = [];
+  const id = randomId();
+  const createdAt = Math.floor(Date.now() / 1000);
+  const pair = await pairWith(sender, recipient, true);
+  const chunkKey = await pairKey(pair, unhex(id), 'chunk');
+  const plainHashes = [], sealedChunks = [], sealedHashes = [];
   for (let i = 0; i < count; i++) {
-    say(`核對雜湊值 ${i + 1}/${count}`);
-    chunks.push(await sha256(data.subarray(i * CHUNK, (i + 1) * CHUNK)));
+    say(`加密並核對雜湊值 ${i + 1}/${count}`);
+    const piece = data.subarray(i * CHUNK, (i + 1) * CHUNK);
+    plainHashes.push(await sha256(piece));
+    sealedChunks.push(await sealChunk(chunkKey, id, i, piece));
+    sealedHashes.push(await sha256(sealedChunks[i]));
     progress.value = i + 1;
   }
-  const id = randomId();
-  const manifest = { id, sender, recipient, created_at: Math.floor(Date.now() / 1000), size: data.length,
-    sha256: await sha256(data), chunk_size: CHUNK, chunks, name: file.name };
+  const info = { name: file.name, size: data.length, sha256: await sha256(data), chunk_size: CHUNK, chunks: plainHashes };
+  const sealed = await sealBody(await pairKey(pair, unhex(id), 'msg'), headerAad(id, sender, recipient, createdAt, 'transfer'),
+    encoder.encode(JSON.stringify(info)));
+  const manifest = { id, sender, recipient, created_at: createdAt, size: data.length + TAG * count,
+    sha256: await sha256(concat(...sealedChunks)), chunk_size: CHUNK + TAG, chunks: sealedHashes, sealed: toBase64(sealed) };
   const record = await api('POST', '/v1/transfers', manifest);
   for (const [n, index] of record.missing.entries()) {
     say(`上傳 ${n + 1}/${record.missing.length}`);
-    await api('PUT', `/v1/transfers/${id}/chunks/${index}`, data.slice(index * CHUNK, (index + 1) * CHUNK));
+    await api('PUT', `/v1/transfers/${id}/chunks/${index}`, sealedChunks[index]);
     progress.value = count + n + 1;
   }
   progress.hidden = true;
@@ -424,11 +586,11 @@ async function sendFile() {
 // ---- asking for compute (docs/compute.md) ----
 const pendingAnswers = new Map();  // reply id -> resolve; the inbox loop may pick the reply up first
 const ASK_TIMEOUT = 180;
-function settleAnswer(message) {
-  const resolve = pendingAnswers.get(message.id);
+function settleAnswer(incoming) {
+  const resolve = pendingAnswers.get(incoming.message.id);
   if (!resolve) return false;
-  pendingAnswers.delete(message.id);
-  resolve(message);
+  pendingAnswers.delete(incoming.message.id);
+  resolve(incoming);
   return true;
 }
 async function waitForAnswer(name, replyId, timeout = ASK_TIMEOUT) {
@@ -439,7 +601,10 @@ async function waitForAnswer(name, replyId, timeout = ASK_TIMEOUT) {
     while (pendingAnswers.has(replyId) && Date.now() < deadline) {
       try {
         const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&only=${replyId}`);
-        if (data.messages.length) { settleAnswer(data.messages[0]); return; }
+        if (data.messages.length) {
+          const incoming = await openIncoming(name, data.messages[0]);
+          if (incoming.waiting) await sleep(3000); else { settleAnswer(incoming); return; }
+        }
       } catch (error) {
         if (error.status === 401 || error.status === 403) { pendingAnswers.delete(replyId); throw error; }
         await sleep(3000);
@@ -460,10 +625,8 @@ async function askCompute() {
   const request = { type: 'cloudyfami.compute.request', v: 1, prompt, system: '',
     data_class: $('#askCare').checked ? 'care' : 'general', prefer: $('#askPrefer').value,
     max_cost_usd: maxCost, max_output_tokens: 1024 };
-  const body = encoder.encode(JSON.stringify(request));
   const id = randomId();
-  await api('POST', '/v1/messages', { id, sender: me, recipient: worker, created_at: Math.floor(Date.now() / 1000),
-    kind: 'text', body: toBase64(body), size: body.length, sha256: await sha256(body) });
+  await api('POST', '/v1/messages', await sealedEnvelope(id, me, worker, 'text', encoder.encode(JSON.stringify(request))));
   const status = el('span', {}, chip('等待回答…', 'warn'));
   const card = el('div', { class: 'msg answer' },
     el('div', { class: 'meta' }, `問 ${worker}`, el('span', { class: 'mono' }, id.slice(0, 8)), status),
@@ -471,16 +634,17 @@ async function askCompute() {
   $('#answers').prepend(card);
   $('#askPrompt').value = '';
   const started = Date.now();
-  let message;
-  try { message = await waitForAnswer(me, await replyId(id, worker, me)); } catch (error) {
+  let answer;
+  try { answer = await waitForAnswer(me, await replyId(id, worker, me)); } catch (error) {
     status.replaceChildren(chip(`等不到回答：${error.message}`, 'bad'));
     return;
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
-  if (!message) { status.replaceChildren(chip(`${ASK_TIMEOUT} 秒內沒有回答`, 'bad')); return; }
-  await ack(me, message);
+  if (!answer) { status.replaceChildren(chip(`${ASK_TIMEOUT} 秒內沒有回答`, 'bad')); return; }
+  await ack(me, answer.message);
+  if (answer.refused) { status.replaceChildren(chip(`回答被拒收：${answer.refused}`, 'bad')); return; }
   let reply;
-  try { reply = JSON.parse(new TextDecoder().decode(fromBase64(message.body))); } catch (_) { reply = {}; }
+  try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
   if (reply.status === 'ok') {
     status.replaceChildren(chip('已回答', 'ok'));
     card.append(el('div', { class: 'text' }, reply.text || ''),
@@ -502,15 +666,15 @@ async function mrcRequest(request) {
   const me = myName();
   const body = encoder.encode(JSON.stringify({ type: 'cloudyfami.mrc.settings.request', v: 1, ...request }));
   const id = randomId();
-  await api('POST', '/v1/messages', { id, sender: me, recipient: MRC, created_at: Math.floor(Date.now() / 1000),
-    kind: 'text', body: toBase64(body), size: body.length, sha256: await sha256(body) });
-  const message = await waitForAnswer(me, await replyId(id, MRC, me), 60);
-  if (!message) throw new Error('MRC 60 秒內沒有回覆，可能沒有在線');
-  await ack(me, message);
-  // Anyone could post a message under the predictable reply id; only one MRC itself sent counts.
-  if (message.sender !== MRC) throw new Error(`收到的回覆不是 ${MRC} 寄的（寄件者：${message.sender}），已忽略`);
+  await api('POST', '/v1/messages', await sealedEnvelope(id, me, MRC, 'text', body));
+  const answer = await waitForAnswer(me, await replyId(id, MRC, me), 60);
+  if (!answer) throw new Error('MRC 60 秒內沒有回覆，可能沒有在線');
+  // Anyone could post a message under the predictable reply id; only one MRC itself sealed counts.
+  if (answer.message.sender !== MRC) throw new Error(`收到的回覆不是 ${MRC} 寄的（寄件者：${answer.message.sender}），已忽略`);
+  if (answer.refused) throw new Error(`MRC 的回覆被拒收：${answer.refused}`);
+  await ack(me, answer.message);
   let reply;
-  try { reply = JSON.parse(new TextDecoder().decode(fromBase64(message.body))); } catch (_) { reply = {}; }
+  try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
   if (reply.type !== 'cloudyfami.mrc.settings' || reply.request !== id) throw new Error('MRC 的回覆格式不對');
   return reply;
 }
@@ -594,27 +758,39 @@ function download(bytes, name) {
   const link = el('a', { href: url, download: name }, `儲存 ${name}`);
   return link;
 }
-async function fetchTransfer(manifest, status) {
-  const parts = [];
+async function fetchTransfer(manifest, info, status) {
+  const whole = new Uint8Array(info.size);
+  let at = 0;
   for (let index = 0; index < manifest.chunks.length; index++) {
     let data;
     for (let attempt = 0; attempt < 3; attempt++) {
-      status.textContent = `下載 ${index + 1}/${manifest.chunks.length}`;
+      status.textContent = `下載並解密 ${index + 1}/${manifest.chunks.length}`;
       data = await api('GET', `/v1/transfers/${manifest.id}/chunks/${index}`);
       if (await sha256(data) === manifest.chunks[index]) break;
       data = null;
     }
     if (!data) throw new Error(`第 ${index + 1} 塊三次核對都不符`);
-    parts.push(data);
+    let plain;
+    try { plain = await openChunk(info.chunkKey, manifest.id, index, data); } catch (_) {
+      throw new Error(`第 ${index + 1} 塊打不開：被改過，或不是 ${manifest.sender} 封裝的`);
+    }
+    if (await sha256(plain) !== info.chunks[index]) throw new Error(`第 ${index + 1} 塊解密後雜湊值不符`);
+    whole.set(plain, at);
+    at += plain.length;
   }
-  const whole = new Uint8Array(manifest.size);
-  let at = 0;
-  for (const part of parts) { whole.set(part, at); at += part.length; }
-  if (await sha256(whole) !== manifest.sha256) throw new Error('整個檔案的雜湊值不符');
+  if (await sha256(whole) !== info.sha256) throw new Error('整個檔案的雜湊值不符');
   return whole;
 }
-function render(name, message) {
-  const body = fromBase64(message.body);
+function renderRefused(message, reason) {
+  const card = el('div', { class: 'msg' },
+    el('div', { class: 'meta' }, `${message.sender} →`, chip('已拒收', 'bad'), clock(message.created_at),
+      el('span', { class: 'mono' }, message.id.slice(0, 8))),
+    el('div', { class: 'muted' }, `${reason}。內容沒有打開，也不會顯示。`));
+  $('#inbox').prepend(card);
+  return card;
+}
+function render(name, incoming) {
+  const { message } = incoming;
   const ackState = el('span', { class: 'ackState' }, chip('未回條', 'warn'));
   const actions = el('div', { class: 'row' });
   const card = el('div', { class: 'msg' },
@@ -623,22 +799,22 @@ function render(name, message) {
   );
   let ready = true;
   if (message.kind === 'transfer') {
-    const manifest = JSON.parse(new TextDecoder().decode(body));
+    const { manifest, file } = incoming;
     const status = el('span', { class: 'muted' });
-    card.append(el('div', { class: 'text' }, `檔案：${manifest.name || manifest.id}（${sizeText(manifest.size)}，${manifest.chunks.length} 塊）`));
+    card.append(el('div', { class: 'text' }, `檔案：${file.name || manifest.id}（${sizeText(file.size)}，${file.chunks.length} 塊）`));
     ready = false;
     actions.append(el('button', { onclick: async (event) => {
       event.target.disabled = true;
       try {
-        const bytes = await fetchTransfer(manifest, status);
-        status.replaceChildren('雜湊值一致 ', download(bytes, manifest.name || manifest.id));
+        const bytes = await fetchTransfer(manifest, file, status);
+        status.replaceChildren('解密完成、雜湊值一致 ', download(bytes, file.name || manifest.id));
         if ($('#autoAck').checked) await ack(name, message, card);
       } catch (error) { status.textContent = `下載失敗：${error.message}`; event.target.disabled = false; }
     } }, '下載'), status);
   } else if (message.kind === 'file') {
-    card.append(el('div', { class: 'text' }, '小檔案 '), download(body, `${message.id.slice(0, 8)}.bin`));
+    card.append(el('div', { class: 'text' }, '小檔案 '), download(incoming.plain, `${message.id.slice(0, 8)}.bin`));
   } else {
-    card.append(el('div', { class: 'text' }, new TextDecoder().decode(body)));
+    card.append(el('div', { class: 'text' }, new TextDecoder().decode(incoming.plain)));
   }
   actions.append(
     el('button', { class: 'ghost', onclick: () => {
@@ -652,10 +828,19 @@ function render(name, message) {
 }
 async function handle(name, message) {
   if (message.kind === 'receipt') { await ack(name, message); return; }
-  if (settleAnswer(message)) return;  // an answer to a question asked above; that section shows it
-  if (ackedSet(name).has(message.id)) { await ack(name, message); return; }  // receipt was lost; no repeat
-  if (shown.has(message.id)) return;  // handed out again before we acknowledged it
-  const { card, ready } = render(name, message);
+  if (!pendingAnswers.has(message.id)) {
+    if (ackedSet(name).has(message.id)) { await ack(name, message); return; }  // receipt was lost; no repeat
+    if (shown.has(message.id)) return;  // handed out again before we acknowledged it
+  }
+  const incoming = await openIncoming(name, message);
+  if (incoming.waiting) return;  // handed out again later, once its sender's key is here
+  if (settleAnswer(incoming)) return;  // an answer to a question asked above; that section shows it
+  if (incoming.refused) {
+    shown.set(message.id, renderRefused(message, incoming.refused));
+    await ack(name, message);
+    return;
+  }
+  const { card, ready } = render(name, incoming);
   shown.set(message.id, card);
   if (ready && $('#autoAck').checked) await ack(name, message, card);
 }
@@ -667,6 +852,7 @@ async function listenLoop() {
   $('#inboxHint').textContent = `收件者「${name}」`;
   while (listening && mine === generation) {
     try {
+      await publishedIdentity(name);  // others can only write to this name once its key is published
       const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&limit=10`);
       for (const message of data.messages) await handle(name, message);
     } catch (error) {
@@ -766,6 +952,7 @@ for (const [button, action] of [[$('#mrcLoad'), loadMrc], [$('#mrcSave'), saveMr
     try { await action(); } catch (error) { mrcSay(error.message, true); } finally { button.disabled = false; }
   });
 }
+guarded($('#trust'), trustPeer);
 $('#askSend').addEventListener('click', () => {
   // Several questions may be waiting at once, so the button does not stay disabled.
   $('#askStatus').textContent = '';
@@ -775,6 +962,7 @@ $('#listen').addEventListener('click', toggleListening);
 try { $('#me').value = localStorage.getItem('cloudyfami-me') || ''; } catch (_) {}
 $('#me').addEventListener('change', () => {
   try { localStorage.setItem('cloudyfami-me', $('#me').value.trim()); } catch (_) {}
+  showMyKey();
   if (listening) { generation++; listenLoop(); }
 });
 // sessionStorage, not localStorage: a credential should not outlive this browser session.
@@ -784,6 +972,15 @@ $('#token').addEventListener('change', () => {
   if (listening) { generation++; listenLoop(); }
   refreshClients();
   refreshLog();
+});
+checkSealing().then((problem) => {
+  sealingProblem = problem;
+  if (problem) {
+    $('#sealingProblem').textContent = `${problem} 營運者的總覽（誰在線上、傳送紀錄、查訊息）照常可用。`;
+    $('#sealingProblem').hidden = false;
+    $('#myKey').textContent = '金鑰：無法使用';
+    for (const id of ['#listen', '#sendText', '#sendFile', '#askSend', '#mrcLoad', '#mrcSave', '#trust']) $(id).disabled = true;
+  } else showMyKey();
 });
 api('GET', '/health').catch(() => {});
 refreshClients();

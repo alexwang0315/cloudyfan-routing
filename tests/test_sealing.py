@@ -7,7 +7,17 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from cloudyfami_portal.envelope import Envelope, Kind
 from cloudyfami_portal.keys import KeyChanged, KeyStore, NoKey
-from cloudyfami_portal.sealing import OVERHEAD, Pair, SealError, open_sealed, public_bytes, seal
+from cloudyfami_portal.sealing import (
+    CHUNK,
+    OVERHEAD,
+    Pair,
+    SealError,
+    open_chunk,
+    open_sealed,
+    public_bytes,
+    seal,
+    seal_chunk,
+)
 
 # The interop vector: console.html must turn the same inputs into the same bytes.
 ALICE = X25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
@@ -31,6 +41,16 @@ def test_the_vector_seals_to_the_pinned_bytes_and_opens_again():
     sealed = seal(to_bob(), VECTOR, nonce=NONCE)
     assert sealed.body == SEALED and len(SEALED) == len(VECTOR.body) + OVERHEAD
     assert open_sealed(at_bob(), sealed)[0] == VECTOR
+
+
+def test_a_file_chunk_seals_to_the_pinned_bytes_every_time():
+    key = to_bob().key(VECTOR.message_id, CHUNK)
+    sealed = seal_chunk(key, VECTOR.message_id, 3, '第四塊'.encode())
+    assert sealed.hex() == '7616947b95492e98a6e5873c723e25ac85e221ad1da27f68e3'
+    assert seal_chunk(key, VECTOR.message_id, 3, '第四塊'.encode()) == sealed
+    assert open_chunk(at_bob()[0].key(VECTOR.message_id, CHUNK), VECTOR.message_id, 3, sealed) == '第四塊'.encode()
+    with pytest.raises(SealError):
+        open_chunk(key, VECTOR.message_id, 4, sealed)
 
 
 def test_sealing_twice_gives_different_bytes_that_both_open():

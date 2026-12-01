@@ -4,7 +4,9 @@
 # restart-relay restarts only the relay and keeps the address.
 # Cloudflare sometimes refuses a new quick tunnel (429 Too Many Requests); start then waits and tries
 # again, after the seconds listed in CLOUDYFAMI_TUNNEL_RETRY_DELAYS (default "15 30 60 120").
-#   scripts/cloud-tunnel start | stop | restart-relay | status | url | logs
+# Who may use the portal is registered with admin, which runs `cloudyfami_portal admin` on this relay's
+# database, e.g. `scripts/cloud-tunnel admin add 甲 --role client` (the token is printed once).
+#   scripts/cloud-tunnel start | stop | restart-relay | status | url | logs | admin ...
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -87,5 +89,6 @@ case "${1:-}" in
   status) status ;;
   url) url ;;
   logs) tail -n 50 "$DATA/relay.log" "$DATA/tunnel.log" 2>/dev/null ;;
-  *) echo "usage: $0 start|stop|restart-relay|status|url|logs" >&2; exit 2 ;;
+  admin) shift; PYTHONPATH="$ROOT/src" exec "$PYTHON" -B -m cloudyfami_portal admin "$@" --db "$DATA/cloud.sqlite3" ;;
+  *) echo "usage: $0 start|stop|restart-relay|status|url|logs|admin ACTION ..." >&2; exit 2 ;;
 esac

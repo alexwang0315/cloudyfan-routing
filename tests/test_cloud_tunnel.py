@@ -28,11 +28,11 @@ def tunnel(tmp_path):
     fake.chmod(0o755)
     port = free_port()
 
-    def run(command, *, fail_times=0, delays=''):
+    def run(command, *args, fail_times=0, delays=''):
         env = clean_env(CLOUDYFAMI_PORTAL_DATA=str(tmp_path / 'data'), CLOUDYFAMI_PORTAL_PORT=str(port),
                         PYTHON=sys.executable, CLOUDFLARED=str(fake), COUNTER=str(tmp_path / 'starts'),
                         FAIL_TIMES=str(fail_times), CLOUDYFAMI_TUNNEL_RETRY_DELAYS=delays)
-        return subprocess.run(['bash', str(SCRIPT), command], env=env, capture_output=True, text=True,
+        return subprocess.run(['bash', str(SCRIPT), command, *args], env=env, capture_output=True, text=True,
                               timeout=60, check=False)
 
     yield run
@@ -53,3 +53,10 @@ def test_start_gives_up_after_the_listed_retries(tmp_path, tunnel):
     assert result.returncode == 1
     assert 'tunnel failed: rate limited by Cloudflare (429), 2 attempts' in result.stderr
     assert not (tmp_path / 'data' / 'tunnel.pid').exists()
+
+
+def test_admin_registers_principals_in_the_relay_database(tmp_path, tunnel):
+    added = tunnel('admin', 'add', '甲', '--role', 'client')
+    assert added.returncode == 0 and added.stdout.startswith('cfp_'), added.stderr
+    assert (tmp_path / 'data' / 'cloud.sqlite3').exists()
+    assert tunnel('admin', 'list').stdout == '甲 client\n'

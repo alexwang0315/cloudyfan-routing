@@ -24,10 +24,13 @@ record of its own clients' consents match its own. Offline, it decides with the 
 
 A base keeps nothing about other households' messages once they settle (#101, ADR 0039 decision 2,
 rule 10): a message neither sent nor received by one of its own clients is forgotten as soon as it is
-acknowledged, expires or fails, metadata, history, hop count and log entries included. Should a copy
-arrive again later by another path, the base carries it again; the recipient's home keeps only one.
-The base's own event log and its LoRa link's are kept in memory, the latest LOG_LIMIT entries each.
+acknowledged, expires or fails, metadata, history, hop count and log entries included, at the start of
+the base's next step (on its own thread, since a message may settle on an HTTP request's thread). Those
+settled before the base last stopped are forgotten when it starts. Should a copy arrive again later by
+another path, the base carries it again; the recipient's home keeps only one. The base's own event log
+and its LoRa link's are kept in memory, the latest LOG_LIMIT entries each.
 """
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -147,6 +150,8 @@ class Base:
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = deque(maxlen=LOG_LIMIT)
         self.log_listeners = []
+        self._log_lock = threading.Lock()
+        self._to_forget = deque()
         self.now = 0
         self._refused = set()
         self._key_problems = set()
@@ -156,6 +161,8 @@ class Base:
         relay.settle_listeners.append(self._settled)
         if lora is not None:
             lora.on_message = self._from_lora
+        self._to_forget.extend(message_id for message_id, sender, recipient in relay.settled()
+                               if not self.is_local(sender) and not self.is_local(recipient))
 
     @property
     def name(self):
@@ -170,6 +177,8 @@ class Base:
 
     def step(self, now):
         self.now = now
+        while self._to_forget:
+            self._forget(self._to_forget.popleft())
         if self.uplink is not None:
             before = self.connectivity.mode
             self.connectivity = self.connectivity.observe(self.uplink.probe())
@@ -401,7 +410,7 @@ class Base:
             db.execute('DELETE FROM base_hops WHERE message_id = ?', (message_id,))
         record = self.relay.status(message_id)
         if not self.is_local(record['sender']) and not self.is_local(record['recipient']):
-            self._forget(message_id)
+            self._to_forget.append(message_id)
             return
         if state is State.ACKED and record['kind'] != Kind.RECEIPT.name.lower() \
                 and self.is_local(record['recipient']) and not self.is_local(record['sender']):
@@ -411,9 +420,10 @@ class Base:
         """Forget a message carried for other households: relay, log and LoRa link keep no trace."""
         self.relay.forget(message_id)
         gone = message_id.hex()
-        kept = [entry for entry in self.log if entry['id'] != gone]
-        self.log.clear()
-        self.log.extend(kept)
+        with self._log_lock:
+            kept = [entry for entry in self.log if entry['id'] != gone]
+            self.log.clear()
+            self.log.extend(kept)
         if self.lora is not None:
             self.lora.forget(gone)
 
@@ -425,6 +435,7 @@ class Base:
     def _record(self, envelope, event, detail):
         entry = {'tick': self.now, 'base': self.name, 'id': envelope.id if envelope else None,
                  'event': event, 'detail': detail}
-        self.log.append(entry)
+        with self._log_lock:
+            self.log.append(entry)
         for listener in self.log_listeners:
             listener(entry)

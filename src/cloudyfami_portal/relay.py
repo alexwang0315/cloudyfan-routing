@@ -136,6 +136,10 @@ class Relay:
             raise RuntimeError(f'{path} has schema version {version}, expected {SCHEMA_VERSION}')
         self._db.executescript(_SCHEMA)
         self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+        # Messages that settled before content was cleared on settling (#101) lose it now.
+        terminal = tuple(state.value for state in TERMINAL)
+        self._db.execute(f"UPDATE messages SET body = x'' WHERE state IN ({','.join('?' * len(terminal))})"
+                         ' AND length(body) > 0', terminal)
 
     @property
     def now(self):
@@ -260,6 +264,20 @@ class Relay:
             db.executemany('DELETE FROM transmissions WHERE message_id = ?', ids)
             db.executemany('DELETE FROM messages WHERE message_id = ?', ids)
         return len(ids)
+
+    def checkpoint(self):
+        """Move what the write-ahead log holds into the database and empty the log file, so content
+        cleared since the last checkpoint is gone from the disk too, not only from the database."""
+        with self._changed:
+            self._db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    def settled(self):
+        """(id, sender, recipient) of every message that reached a final state."""
+        terminal = tuple(state.value for state in TERMINAL)
+        with self._changed:
+            rows = self._db.execute(f'SELECT message_id, sender, recipient FROM messages'
+                                    f' WHERE state IN ({",".join("?" * len(terminal))})', terminal).fetchall()
+        return [(bytes(row['message_id']), row['sender'], row['recipient']) for row in rows]
 
     def forget(self, message_id):
         """Forget one settled message entirely, metadata and history included. A base does this for the

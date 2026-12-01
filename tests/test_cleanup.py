@@ -1,7 +1,10 @@
+import base64
+import dataclasses
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -9,8 +12,9 @@ from support import clean_env, opaque_manifest
 from test_offline_redelivery import Clock
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
+from cloudyfami_portal.cli import _keep_tidy
 from cloudyfami_portal.http_link import AccessLog
-from cloudyfami_portal.relay import NotFound
+from cloudyfami_portal.relay import Conflict, NotFound
 from cloudyfami_portal.transfer import CHUNK_MIN, Transfers
 
 HOUR = 3600
@@ -114,10 +118,58 @@ def test_content_is_gone_once_a_message_settles_and_its_metadata_stays(tmp_path,
             state, '甲', envelope.size, envelope.sha256)
     assert relay.submit(acked, 'test').value == 'acked'
     with sqlite3.connect(tmp_path / 'portal.sqlite3') as db:
-        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
         assert db.execute('SELECT COUNT(*) FROM messages WHERE length(body) > 0').fetchone()[0] == 0
+    db.close()
+    _keep_tidy(relay, Transfers(relay, tmp_path / 'spool'), 0, done())
     stored = b''.join(path.read_bytes() for path in tmp_path.glob('portal.sqlite3*'))
     assert acked.message_id in stored and acked.body not in stored and expired.body not in stored
+
+
+def done():
+    stop = threading.Event()
+    stop.set()
+    return stop
+
+
+def test_content_settled_before_this_version_is_cleared_when_the_database_opens(tmp_path, clock):
+    path = tmp_path / 'old.sqlite3'
+    relay = Relay(path, clock=clock)
+    old = Envelope.new('甲', '乙', '舊版就結束的')
+    relay.submit(old, 'test')
+    relay.claim('乙', 'test')
+    relay.ack('乙', old.message_id, 'test')
+    with relay.transaction() as db:
+        db.execute('UPDATE messages SET body = ? WHERE message_id = ?', (old.body, old.message_id))
+    relay.close()
+    reopened = Relay(path, clock=clock)
+    try:
+        with reopened.transaction() as db:
+            assert db.execute('SELECT body FROM messages').fetchone()['body'] == b''
+        assert reopened.status(old.message_id)['state'] == 'acked'
+    finally:
+        reopened.close()
+
+
+def test_a_finished_transfer_keeps_who_and_a_hash_but_not_its_sealed_file_details(tmp_path, relay, clock):
+    transfers = Transfers(relay, tmp_path / 'spool')
+    source = tmp_path / 'small.bin'
+    source.write_bytes(os.urandom(CHUNK_MIN))
+    manifest = dataclasses.replace(opaque_manifest(source, '甲', '乙', chunk_size=CHUNK_MIN, created_at=int(clock())),
+                                   sealed=os.urandom(120))
+    transfers.create(manifest, 'test')
+    transfers.put_chunk(manifest.transfer_id, 0, source.read_bytes(), 'test')
+    [envelope] = relay.claim('乙', 'test')
+    relay.ack('乙', envelope.message_id, 'test')
+    kept = transfers.manifest(manifest.transfer_id)
+    assert (kept.sender, kept.recipient, kept.size) == ('甲', '乙', manifest.size)
+    assert kept.sealed != manifest.sealed and len(kept.sealed) == 32
+    with relay.transaction() as db:
+        stored = b''.join(bytes(row['manifest']) for row in db.execute('SELECT manifest FROM transfers'))
+    assert base64.b64encode(manifest.sealed) not in stored
+    assert transfers.create(manifest, 'test')['state'] == 'done'
+    with pytest.raises(Conflict):
+        transfers.create(dataclasses.replace(manifest, sealed=b'other' * 10), 'test')
+
 
 
 def test_metadata_is_kept_for_365_days_by_default_and_then_forgotten(relay, clock):

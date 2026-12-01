@@ -493,13 +493,16 @@ CLEANUP_EVERY = 3600.0
 
 
 def _keep_tidy(relay, transfers, retention, stop):
-    """Forget long-settled messages and transfers now and then every `CLEANUP_EVERY` seconds."""
+    """Every `CLEANUP_EVERY` seconds, and now: forget long-settled messages and transfers unless
+    `retention` is 0, and empty the write-ahead log, so cleared content is gone from the disk too."""
     while True:
         try:
-            messages, files = relay.prune(retention), transfers.prune(retention)
-            if messages or files:
-                print(f'清理：移除 {messages} 則已結束的訊息、{files} 筆已結束的檔案傳輸'
-                      f'（保留 {retention / 86400:g} 天）', flush=True)
+            if retention:
+                messages, files = relay.prune(retention), transfers.prune(retention)
+                if messages or files:
+                    print(f'清理：移除 {messages} 則已結束的訊息、{files} 筆已結束的檔案傳輸'
+                          f'（保留 {retention / 86400:g} 天）', flush=True)
+            relay.checkpoint()
         except Exception:
             logging.getLogger(__name__).exception('cleanup failed')
         if stop.wait(CLEANUP_EVERY):
@@ -533,8 +536,7 @@ def cmd_serve(args):
     stop = threading.Event()
     worker = None
     tidy = threading.Thread(target=_keep_tidy, args=(relay, transfers, retention, stop), daemon=True)
-    if retention:
-        tidy.start()
+    tidy.start()
     if args.role == 'base':
         from .gateway import Base, HttpUplink
 

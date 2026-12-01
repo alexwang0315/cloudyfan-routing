@@ -9,6 +9,7 @@ the hashes of its plaintext are a `FileInfo`, sealed inside the manifest's `seal
 """
 import base64
 import binascii
+import dataclasses
 import hashlib
 import json
 import math
@@ -243,6 +244,7 @@ class Transfers:
         self._spool.mkdir(parents=True, exist_ok=True)
         self.limit = limit
         relay.settle_listeners.append(self._settled)
+        self._keep_only_a_hash_of_the_manifest()
 
     def create(self, manifest, link):
         """Register a transfer and reserve spool space. Registering it again reports what is missing."""
@@ -250,7 +252,7 @@ class Transfers:
         with self._relay.transaction() as db:
             self._expire_stale(db)
             row = db.execute('SELECT * FROM transfers WHERE transfer_id = ?', (manifest.transfer_id,)).fetchone()
-            if row is not None and bytes(row['manifest']) != manifest.to_bytes():
+            if row is not None and not _same_manifest(bytes(row['manifest']), manifest):
                 raise Conflict(f'transfer {manifest.id} already exists with a different manifest')
             if row is None or row['state'] == 'rejected':
                 used = db.execute(
@@ -264,7 +266,7 @@ class Transfers:
                     state = 'uploading'
                 db.execute(
                     'INSERT INTO transfers (transfer_id, manifest, size, chunk_count, state, reason, started_at)'
-                    ' VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (transfer_id) DO UPDATE SET'
+                    ' VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (transfer_id) DO UPDATE SET manifest = excluded.manifest,'
                     ' state = excluded.state, reason = excluded.reason, started_at = excluded.started_at',
                     (manifest.transfer_id, manifest.to_bytes(), manifest.size, manifest.chunk_count, state, full,
                      self._relay.now))
@@ -418,7 +420,36 @@ class Transfers:
                 f' AND state IN ({",".join("?" * len(_LIVE))})',
                 (_SETTLED[state], self._relay.now, message_id, *_LIVE)).rowcount
         if changed:
+            self._keep_only_a_hash_of_the_manifest(message_id)
             shutil.rmtree(self._spool / message_id.hex(), ignore_errors=True)
+
+    def _keep_only_a_hash_of_the_manifest(self, transfer_id=None):
+        """A finished transfer keeps its manifest with the sealed file details replaced by their hash:
+        those are content, gone once the transfer is over (#101). Who sent it to whom stays, and the
+        hash still tells a resent manifest from a different one. With no `transfer_id`, every finished
+        transfer."""
+        query = f'SELECT transfer_id, manifest FROM transfers WHERE state NOT IN ({",".join("?" * len(_LIVE))})'
+        args = _LIVE
+        if transfer_id is not None:
+            query, args = query + ' AND transfer_id = ?', (*_LIVE, transfer_id)
+        with self._relay.transaction() as db:
+            for row in db.execute(query, args).fetchall():
+                manifest = Manifest.from_json(json.loads(row['manifest']))
+                if len(manifest.sealed) != _DIGEST_BYTES:
+                    db.execute('UPDATE transfers SET manifest = ? WHERE transfer_id = ?',
+                               (_without_sealed(manifest).to_bytes(), row['transfer_id']))
+
+
+_DIGEST_BYTES = 32
+
+
+def _without_sealed(manifest):
+    return dataclasses.replace(manifest, sealed=hashlib.sha256(manifest.sealed).digest())
+
+
+def _same_manifest(stored, manifest):
+    """Whether `stored` is `manifest`, or `manifest` after its transfer finished (`_without_sealed`)."""
+    return stored in (manifest.to_bytes(), _without_sealed(manifest).to_bytes())
 
 
 def _record(row, missing):

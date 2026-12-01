@@ -195,3 +195,12 @@ def test_sealing_leaves_124_bytes_of_text_in_one_packet_between_alice_and_bob():
         return len([frame for _, _, frame in channel.on_air if frame[0] == 1])
 
     assert frames(124) == 1 and frames(125) == 2
+
+
+def test_a_message_its_base_forgot_still_goes_out_but_leaves_nothing_in_the_log():
+    link = LoRaLink('乙基地')
+    envelope = Envelope.new('alice', 'carol', b'x' * 400)
+    link.send(envelope, 0, hops=2)
+    link.forget(envelope.id)
+    sent = [frame for now in range(60) for frame in link.poll(now)]
+    assert sent and all(entry['id'] != envelope.id for entry in link.log)

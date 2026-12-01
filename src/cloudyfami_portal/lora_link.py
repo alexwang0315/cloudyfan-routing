@@ -106,6 +106,7 @@ class LoRaLink:
         self.on_delivered = on_delivered or (lambda envelope: None)
         self.on_failed = on_failed or (lambda envelope, reason: None)
         self.log = deque(maxlen=LOG_LIMIT)
+        self._quiet = OrderedDict()
         self._order = itertools.count()
         self._outgoing = {}
         self._queue = []
@@ -114,7 +115,13 @@ class LoRaLink:
         self._finished = OrderedDict()
 
     def forget(self, message_id):
-        """Drop the log entries of one message (hex id), for a base that keeps no trace of it (#101)."""
+        """Drop one message's log entries (hex id) and log nothing more about it, for a base that keeps
+        no trace of it (#101). A send already under way still finishes: a base settles a receipt as it
+        hands it over, before it is on the air. Until then the envelope stays in memory, and its 6-byte
+        tag stays a while among the recently finished, against repeats."""
+        self._quiet[message_id] = None
+        while len(self._quiet) > LOG_LIMIT:
+            self._quiet.popitem(last=False)
         kept = [entry for entry in self.log if entry['id'] != message_id]
         self.log.clear()
         self.log.extend(kept)
@@ -269,4 +276,6 @@ class LoRaLink:
             self._control.append(frame)
 
     def _record(self, now, message_id, event, detail):
+        if message_id in self._quiet:
+            return
         self.log.append({'tick': now, 'link': self.name, 'id': message_id, 'event': event, 'detail': detail})

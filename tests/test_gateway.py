@@ -574,3 +574,34 @@ def test_a_base_keeps_no_trace_of_another_households_message_once_it_is_delivere
         assert db.execute('SELECT COUNT(*) FROM base_hops').fetchone()[0] == 0
     assert middle.relay.status(own.message_id)['state'] == 'acked'
     assert net.bases['甲基地'].relay.status(passing.message_id)['state'] == 'acked'
+
+
+def test_a_base_forgets_another_households_message_that_expired_and_old_ones_when_it_restarts(tmp_path):
+    relay = Relay(tmp_path / '乙基地.sqlite3', policy=DeliveryPolicy(ack_timeout=30, ttl=100))
+    transfers = Transfers(relay, tmp_path / 'spool')
+    config = BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}, max_hops=3)
+    try:
+        base = Base(config, relay, transfers, lora=RecordingLoRa())
+        passing = Envelope.new('alice', 'carol', '沒人收')
+        base._from_lora(passing, 3)
+        own = Envelope.new('bob', 'carol', '乙家自己的')
+        relay.submit(own, 'http')
+        relay.settle_listeners.remove(base._settled)
+        with relay.transaction() as db:
+            db.execute('UPDATE messages SET queued_at = queued_at - 200')
+        relay.sweep()
+        assert relay.exists(passing.message_id)
+
+        restarted = Base(config, relay, transfers, lora=RecordingLoRa())
+        restarted.step(1)
+        assert not relay.exists(passing.message_id) and relay.status(own.message_id)['state'] == 'expired'
+
+        later = Envelope.new('carol', 'alice', '也沒人收')
+        restarted._from_lora(later, 3)
+        with relay.transaction() as db:
+            db.execute('UPDATE messages SET queued_at = queued_at - 200 WHERE message_id = ?', (later.message_id,))
+        relay.sweep()
+        restarted.step(2)
+        assert not relay.exists(later.message_id)
+    finally:
+        relay.close()

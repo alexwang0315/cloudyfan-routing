@@ -116,15 +116,12 @@ def test_a_changed_key_is_refused_until_trusted(portal):
     assert bob.receive() == [before]
 
 
-def test_a_message_written_longer_ago_than_a_relay_keeps_one_is_refused_as_a_replay(portal):
+def test_a_sender_whose_clock_is_days_behind_still_gets_through(portal):
     alice, now = portal.client('甲'), time.time()
-    replayed = Envelope.new('甲', '乙', '九天前寫的', clock=lambda: now - 9 * 24 * 3600)
-    late = Envelope.new('甲', '乙', '六天前寫的', clock=lambda: now - 6 * 24 * 3600)
-    for envelope in (replayed, late):
-        alice.resend(alice.seal(envelope))
+    slow = Envelope.new('甲', '乙', '時鐘慢了九天', clock=lambda: now - 9 * 24 * 3600)
+    alice.resend(alice.seal(slow))
     bob = portal.client('乙')
-    assert bob.receive(wait=2) == [late]
-    assert [item['id'] for item in bob.refused] == [replayed.id] and 'replay' in bob.refused[0]['reason']
+    assert bob.receive(wait=2) == [slow] and not bob.refused
 
 
 def test_a_running_client_notices_a_peers_new_key_and_opens_its_messages_once_trusted(portal):

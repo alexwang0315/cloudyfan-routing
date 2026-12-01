@@ -10,6 +10,7 @@ import pytest
 from support import Accounts, clean_env, free_port, opaque_manifest, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
+from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
 from cloudyfami_portal.http_link import HttpLink
 from cloudyfami_portal.identity import Role
@@ -431,3 +432,12 @@ def test_a_key_the_cloud_refuses_is_logged_once_and_the_others_still_sync(tmp_pa
     failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'key sync failed']
     assert len(failures) == 1 and 'alice' in failures[0] and '403' in failures[0]
     assert net.accounts.registry.keys.get('alice') is None
+
+
+def test_a_malformed_file_manifest_does_not_hold_up_the_rest_of_the_round(nets, tmp_path):
+    net = nets(tmp_path, bases=['A'], edges=[], homes={'alice': 'A', 'dave': 'cloud'}, uplinks=['A'])
+    bad = Envelope.new('alice', 'dave', b'not a manifest', Kind.TRANSFER)
+    net.bases['A'].relay.submit(bad, 'http')
+    good = net.send('A', 'alice', 'dave', '照常送出')
+    net.run_until(lambda: net.cloud.exists(good.message_id), limit=20)
+    assert any(event == 'held' and 'malformed' in detail for _, event, detail in net.events(bad))

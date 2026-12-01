@@ -382,22 +382,12 @@ def _verified_chunks(info, partial, whole):
     return count
 
 
-# A relay keeps a message at most its time to live, 7 days, so one written longer ago than that plus a
-# day of clock skew is a replay, not a delivery.
-MAX_MESSAGE_AGE = 8 * 24 * 3600
-
-
-class TooOld(ValueError):
-    """A message written longer ago than MAX_MESSAGE_AGE."""
-
-
 class PortalClient:
     """A client that dials out to the portal.
 
     Everything it sends is sealed for the recipient, and everything it hands to its caller was opened
     and checked first (see `sealing`). A message that is not sealed, does not open, or comes from a
-    sender whose key no longer matches the pinned one, or that was written more than MAX_MESSAGE_AGE
-    ago, is refused: never returned, logged once with the
+    sender whose key no longer matches the pinned one is refused: never returned, logged once with the
     reason in `refused`, and left unacknowledged. The portal hands it out again until it runs out of
     attempts and fails, which its sender can see. One refused for a changed key opens on a later
     delivery once that key is trusted.
@@ -409,7 +399,7 @@ class PortalClient:
     """
 
     def __init__(self, base_url, name, *, token, keys=None, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS,
-                 sleep=time.sleep, acked_file=None, clock=time.time):
+                 sleep=time.sleep, acked_file=None):
         """`token` is the credential the portal issued for `name`, or for the base acting on its behalf.
 
         `keys` is this client's `KeyStore`. Its public key is put in the directory at this client's
@@ -424,7 +414,6 @@ class PortalClient:
         self._timeout = timeout
         self._retry_delays = tuple(retry_delays)
         self._sleep = sleep
-        self._clock = clock
         self.acked = AckedIds(acked_file)
         self.connectivity = Connectivity(mode=Mode.ONLINE)
         self.keep_receipts = False
@@ -529,9 +518,6 @@ class PortalClient:
 
         A file transfer stays as it is, a manifest; `file_info` and `fetch` read what is sealed in it."""
         try:
-            if envelope.created_at + MAX_MESSAGE_AGE < self._clock():
-                raise TooOld(f'written {(self._clock() - envelope.created_at) / 86400:.1f} days ago, longer than '
-                             f'a relay keeps a message: a replay')
             try:
                 return self._open_with_peer_key(envelope)
             except SealError:
@@ -541,7 +527,7 @@ class PortalClient:
                 return self._open_with_peer_key(envelope)
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
-        except (KeyChanged, SealError, TransferError, TooOld) as error:
+        except (KeyChanged, SealError, TransferError) as error:
             if all(item['id'] != envelope.id for item in self.refused):
                 log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
                 self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})

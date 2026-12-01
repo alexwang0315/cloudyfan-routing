@@ -25,7 +25,7 @@ from .envelope import Envelope, Kind
 from .http_link import Forbidden, PortalClient, PortalError, PortalUnreachable, Unauthorized
 from .lora_link import RefusedOnLink
 from .relay import Conflict, DeliveryPolicy, NotFound, State
-from .transfer import Manifest
+from .transfer import Manifest, TransferError
 
 CLOUD = 'cloud'
 FORWARD = 'forward'
@@ -211,6 +211,10 @@ class Base:
                 self.connectivity = self.connectivity.observe(False)
                 self._record(envelope, 'held', f'cloud unreachable: {error}')
                 return
+            except TransferError as error:
+                # A malformed manifest must not stop the rest of this round; the relay fails it after its attempts.
+                self._record(envelope, 'held', f'malformed file manifest: {error}')
+                return
             except (Unauthorized, Forbidden) as error:
                 self._record(envelope, 'held', f'cloud refused: {error}')
                 return
@@ -244,7 +248,8 @@ class Base:
                 continue
             self._refused.discard(client)
             for envelope in incoming:
-                self._arrived(envelope, CLOUD, self.config.max_hops)
+                if not self._arrived(envelope, CLOUD, self.config.max_hops):
+                    continue
                 try:
                     self.uplink.ack(client, envelope)
                 except PortalUnreachable:
@@ -255,19 +260,24 @@ class Base:
         self._arrived(envelope, 'lora', hops)
 
     def _arrived(self, envelope, via, hops):
+        """Take in a message from the cloud or LoRa. False when it is refused and must not be acknowledged."""
         if envelope.kind is Kind.RECEIPT:
             self._receipt(envelope, via, hops)
-            return
+            return True
         if self.relay.exists(envelope.message_id):
             record = self.relay.status(envelope.message_id)
             if record['state'] == State.ACKED.value and self.is_local(envelope.recipient):
                 self._send_receipt(record)
-            return
+            return True
         if not self.is_local(envelope.recipient) and via == 'lora' and hops <= 1:
             self._record(envelope, 'expired', f'hop limit reached at {self.name}; not forwarded')
-            return
+            return True
         if envelope.kind is Kind.TRANSFER and via == CLOUD:
-            self._copy_transfer(envelope)
+            try:
+                self._copy_transfer(envelope)
+            except TransferError as error:
+                self._record(envelope, 'refused', f'malformed file manifest: {error}')
+                return False
         else:
             self.relay.submit(envelope, via)
         if not self.is_local(envelope.recipient):
@@ -275,6 +285,7 @@ class Base:
             self._record(envelope, 'relaying', via)
         else:
             self._record(envelope, 'received', via)
+        return True
 
     def _copy_transfer(self, envelope):
         manifest = Manifest.from_envelope(envelope)

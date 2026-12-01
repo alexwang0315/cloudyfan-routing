@@ -420,9 +420,15 @@ async function openFileInfo(pair, message, manifest) {
       || info.size + TAG * info.chunks.length !== manifest.size) throw new Error('檔案清單和封裝的內容對不起來');
   return { ...info, chunkKey: await pairKey(pair, unhex(manifest.id), 'chunk') };
 }
+// A relay keeps a message at most 7 days; one written longer ago than that plus a day of clock skew is a replay.
+const MAX_MESSAGE_AGE = 8 * 24 * 3600;
 // What arrived: { message, plain } opened, { message, manifest, file } for a file, { message, refused } when it
 // must not be shown, or { message, waiting } when its sender's key is not here yet and it comes again later.
 async function openIncoming(name, message) {
+  const age = Date.now() / 1000 - message.created_at;
+  if (age > MAX_MESSAGE_AGE) {
+    return { message, refused: `${(age / 86400).toFixed(1)} 天前寫的，超過平台保留訊息的期限，可能是重播` };
+  }
   let pair;
   try { pair = await pairWith(name, message.sender, false); } catch (error) {
     if (error.unknownPeer) return { message, waiting: error.message };

@@ -126,7 +126,8 @@ def test_a_research_client_at_a_base_is_refused_over_http_when_writing_to_the_ot
     from cloudyfami_portal.sealing import public_bytes
 
     db = tmp_path / 'base.sqlite3'
-    relay, accounts = Relay(db), Accounts(db, at_base=True, cast=())
+    # Keys of its own: other tests' alice may have pinned another dave in the shared state folder.
+    relay, accounts = Relay(db), Accounts(db, at_base=True, cast=(), state_dir=tmp_path / 'state')
     link = HttpLink(relay, registry=accounts.registry).start()
     accounts.url = link.url
     try:

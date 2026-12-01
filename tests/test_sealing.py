@@ -1,0 +1,108 @@
+import dataclasses
+import os
+import stat
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+from cloudyfami_portal.envelope import Envelope, Kind
+from cloudyfami_portal.keys import KeyChanged, KeyStore, NoKey
+from cloudyfami_portal.sealing import OVERHEAD, Pair, SealError, open_sealed, public_bytes, seal
+
+# The interop vector: console.html must turn the same inputs into the same bytes.
+ALICE = X25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
+BOB = X25519PrivateKey.from_private_bytes(bytes(range(33, 65)))
+VECTOR = Envelope(bytes(range(16)), '甲', '乙', 1_800_000_000, Kind.TEXT, '你好，乙'.encode())
+NONCE = bytes(range(100, 112))
+SEALED = bytes.fromhex('016465666768696a6b6c6d6e6f3967840e6882aa7bafa76bdda01e8d86c04ee60facb0e00fa4a90440')
+
+
+def to_bob():
+    return Pair(ALICE, public_bytes(BOB), True)
+
+
+def at_bob():
+    return [Pair(BOB, public_bytes(ALICE), False)]
+
+
+def test_the_vector_seals_to_the_pinned_bytes_and_opens_again():
+    assert public_bytes(ALICE).hex() == '07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c'
+    assert public_bytes(BOB).hex() == '5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b'
+    sealed = seal(to_bob(), VECTOR, nonce=NONCE)
+    assert sealed.body == SEALED and len(SEALED) == len(VECTOR.body) + OVERHEAD
+    assert open_sealed(at_bob(), sealed)[0] == VECTOR
+
+
+def test_sealing_twice_gives_different_bytes_that_both_open():
+    first, second = seal(to_bob(), VECTOR), seal(to_bob(), VECTOR)
+    assert first.body != second.body and VECTOR.body not in first.body
+    assert open_sealed(at_bob(), first)[0] == open_sealed(at_bob(), second)[0] == VECTOR
+
+
+@pytest.mark.parametrize('position', range(len(SEALED)))
+def test_any_flipped_byte_is_refused(position):
+    body = bytearray(SEALED)
+    body[position] ^= 0x01
+    with pytest.raises(SealError):
+        open_sealed(at_bob(), dataclasses.replace(VECTOR, body=bytes(body)))
+
+
+@pytest.mark.parametrize('change', [
+    {'message_id': bytes(16)}, {'sender': '丙'}, {'recipient': '丙'}, {'created_at': 1_800_000_001},
+    {'kind': Kind.SIGNAL},
+])
+def test_a_sealed_body_moved_under_another_header_is_refused(change):
+    moved = dataclasses.replace(seal(to_bob(), VECTOR), **change)
+    with pytest.raises(SealError):
+        open_sealed(at_bob(), moved)
+
+
+def test_a_body_sealed_by_anyone_but_the_named_sender_is_refused():
+    mallory = X25519PrivateKey.generate()
+    forged = seal(Pair(mallory, public_bytes(BOB), True), VECTOR)
+    with pytest.raises(SealError):
+        open_sealed(at_bob(), forged)
+    with pytest.raises(SealError):
+        open_sealed([Pair(mallory, public_bytes(ALICE), False)], seal(to_bob(), VECTOR))
+
+
+def test_receipts_are_never_sealed():
+    with pytest.raises(SealError):
+        seal(to_bob(), dataclasses.replace(VECTOR, kind=Kind.RECEIPT))
+
+
+def test_a_new_key_is_private_to_its_owner(tmp_path):
+    store = KeyStore(tmp_path, '甲')
+    with pytest.raises(NoKey):
+        store.sending(public_bytes(ALICE))
+    assert store.create() and not store.create()
+    [key_file] = (tmp_path / 'keys').glob('*.key')
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / 'keys').stat().st_mode) == 0o700
+    assert KeyStore(tmp_path, '甲').public_key == store.public_key
+
+
+def test_a_message_sealed_to_the_key_before_rotation_still_opens(tmp_path):
+    bob = KeyStore(tmp_path, '乙')
+    bob.create()
+    before = seal(Pair(ALICE, bob.public_key, True), VECTOR)
+    old_public = bob.public_key
+    bob.rotate()
+    assert bob.public_key != old_public
+    after = seal(Pair(ALICE, bob.public_key, True), dataclasses.replace(VECTOR, message_id=os.urandom(16)))
+    for sealed in (before, after):
+        assert open_sealed(bob.receiving(public_bytes(ALICE)), sealed)[0].body == VECTOR.body
+
+
+def test_a_peer_key_is_pinned_on_first_use_and_a_new_one_needs_trust(tmp_path):
+    bob = KeyStore(tmp_path, '乙')
+    first, second = public_bytes(ALICE), public_bytes(X25519PrivateKey.generate())
+    bob.pin('甲', first)
+    bob.pin('甲', first)
+    with pytest.raises(KeyChanged) as changed:
+        bob.pin('甲', second)
+    assert (changed.value.peer, changed.value.old_fp) == ('甲', bob.peers()['甲'])
+    assert 'keys trust 甲' in str(changed.value)
+    assert bob.trust('甲', second) == changed.value.old_fp
+    bob.pin('甲', second)
+    assert KeyStore(tmp_path, '乙').peers() == {'甲': changed.value.new_fp}

@@ -3,7 +3,7 @@ name = "cloudyfami-portal"
 version = "0.0.1"
 description = "Cloudyfami platform relay: link-agnostic message delivery between clients"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["cryptography>=42"]
 
 [project.scripts]
 cloudyfami-portal = "cloudyfami_portal.cli:main"

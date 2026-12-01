@@ -586,11 +586,15 @@ class PortalClient:
             self._peer_is_hca[peer] = (record.get('hca') is True, time.monotonic())
         return self._peer_keys[peer]
 
+    def peer_is_hca(self, peer):
+        """Whether the directory at this client's home says `peer` is a household's HCA, looked up now."""
+        return self._directory_record(peer).get('hca') is True
+
     def _sender_is_hca(self, peer):
         is_hca, looked_up = self._peer_is_hca[peer]
         if not is_hca and time.monotonic() - looked_up >= self.hca_recheck_seconds:
             try:
-                is_hca = self._directory_record(peer).get('hca') is True
+                is_hca = self.peer_is_hca(peer)
             except PortalError as error:
                 # Keep the last answer and look again with the next message, rather than fail the batch.
                 log.warning('cannot check again whether %s is an HCA: %s', peer, error)

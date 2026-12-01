@@ -9,6 +9,7 @@ from support import Accounts
 
 from cloudyfami_portal import Relay
 from cloudyfami_portal.envelope import Category, Source
+from cloudyfami_portal.home_gate import HomeGate
 from cloudyfami_portal.http_link import HttpLink
 
 spec = importlib.util.spec_from_file_location('hca_stub', Path(__file__).resolve().parents[1] / 'examples/hca_stub.py')
@@ -23,11 +24,16 @@ def portal(tmp_path):
     accounts.url = link.url
     stop = threading.Event()
     accounts.token('hca-替身', hca=True)
-    worker = threading.Thread(target=hca_stub.run, args=(accounts.client('hca-替身'), stop, 1.0))
+    gate = HomeGate(tmp_path / 'gate.sqlite3', version=hca_stub.VERSION)
+    gate.set_member('甲')
+    for category in Category:
+        gate.grant('openclaw', category, hca_stub.PURPOSE, time.time() + 3600, subjects={'甲'}, consented_by={'甲'})
+    worker = threading.Thread(target=hca_stub.run, args=(accounts.client('hca-替身'), gate, stop, 1.0))
     worker.start()
     yield accounts
     stop.set()
     worker.join(timeout=30)
+    gate.close()
     link.stop()
     relay.close()
     accounts.close()

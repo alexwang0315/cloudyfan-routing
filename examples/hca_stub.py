@@ -1,7 +1,7 @@
 """A stand-in for HCA on the portal, for #92. It answers with fixed synthetic data and never reads a home.
 
     CLOUDYFAMI_PORTAL_TOKEN=... PYTHONPATH=src python3 examples/hca_stub.py --url URL [--name hca-替身]
-    PYTHONPATH=src python3 examples/hca_stub.py --url URL --token-file PATH
+    PYTHONPATH=src python3 examples/hca_stub.py --url URL --token-file PATH [--gate-db PATH]
 
 The token comes from CLOUDYFAMI_PORTAL_TOKEN, then --token-file, as for the command line.
 Its key is made on first run and kept in CLOUDYFAMI_PORTAL_STATE_DIR, as for the command line.
@@ -12,6 +12,14 @@ requires: sensing, what a person said, or HCA's guess. Questions it has no entry
 Each answer also carries a label (#99): its data category, and the weakest source among its facts, so
 a recipient that only reads the label never takes a guess for a fact. Register the stand-in with
 `admin add hca-替身 --role client --hca` so recipients hold it to that.
+
+Nothing leaves without the household permission gate (#100, `home_gate`): every answer is an intent,
+sent only if a sharing grant covers its recipient, category and purpose (PURPOSE). The owner records
+members and grants with `cloudyfami-portal home` on the gate's database (--gate-db, by default
+hca-stub-gate.sqlite3 in the state folder). Incoming messages are only data: the stand-in stores them
+apart, answers through the gate, and turns requests it must not act on into one question for the
+owner: data Q46 keeps at home, anything asking it to act (cancel a notification, change a setting or
+a grant), and questions no grant lets it answer.
 """
 import argparse
 import json
@@ -23,11 +31,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cloudyfami_portal.cli import SettingsError, connect, read_token
-from cloudyfami_portal.envelope import Category, Label, Provenance, Source
+from cloudyfami_portal.cli import SettingsError, connect, read_token, state_folder
+from cloudyfami_portal.envelope import Category, Kind, Source
+from cloudyfami_portal.home_gate import HomeGate, Intent
 
 SYNTHETIC = '合成資料，不是任何真實住家的紀錄'
 VERSION = 'hca-stub/1'
+PURPOSE = '回覆提問'
+# Asks for data Q46 keeps at home: raw radar, images and photos, person fingerprints, raw movement.
+KEPT_AT_HOME = ('動線', '影像', '照片', '錄影', '錄製', '原始', '指紋')
+# Asks HCA to act. Incoming messages are only data, so it never does any of these.
+ACTIONS = ('取消', '關閉', '關掉', '打開', '開啟', '啟動', '停止', '設定', '修改', '授權', '同意', '通知')
 CATEGORIES = {'今日摘要': Category.EVENT_SUMMARY, '設備狀態': Category.DEVICE_STATUS, '收藏紀錄': Category.MANUAL_ENTRY,
               '不知道': Category.GENERAL}
 SOURCES = {'感測': Source.SENSED, '人的陳述': Source.STATED, 'HCA 推測': Source.INFERRED}
@@ -68,19 +82,70 @@ def answer(question):
             'facts': [{'source': 'HCA 推測', 'text': '手冊與長期記憶裡沒有可以回答這個問題的紀錄'}]}
 
 
-def label(reply):
+def intent(recipient, reply):
+    """The intent for an answer. Its category comes from the answer table, never from model output;
+    a summary cannot be attributed to one member, so it concerns them all, and a device's state no one."""
     weakest = max((SOURCES[fact['source']] for fact in reply['facts']), key=lambda source: source.value)
-    return Label(CATEGORIES[reply['topic']], Provenance(weakest, int(time.time()), VERSION))
+    category = CATEGORIES[reply['topic']]
+    about = frozenset() if category in (Category.DEVICE_STATUS, Category.GENERAL) else None
+    return Intent(recipient, category, PURPOSE, about, json.dumps(reply, ensure_ascii=False), weakest)
 
 
-def run(client, stop=None, wait=20.0):
-    def handle(envelope):
-        if envelope.kind.name != 'TEXT':
+def _is_an_answer(text):
+    """Another HCA's answer to a question: kept as data, never taken for a question."""
+    try:
+        return isinstance(message := json.loads(text), dict) and 'synthetic' in message
+    except ValueError:
+        return False
+
+
+class Stub:
+    def __init__(self, client, gate):
+        self.client, self.gate = client, gate
+        self.inbound = gate.inbound(client)
+
+    def handle(self, envelope):
+        """Everything here goes through `self.inbound`, which can do nothing else."""
+        inbound, sender = self.inbound, envelope.sender
+        if envelope.kind is not Kind.TEXT:
             return
-        reply = answer(envelope.body.decode('utf-8', 'replace'))
-        client.reply(envelope, envelope.sender, json.dumps(reply, ensure_ascii=False), label=label(reply))
+        if inbound.handle_recall(envelope):
+            return
+        inbound.store(envelope)
+        question = envelope.body.decode('utf-8', 'replace')
+        if _is_an_answer(question):
+            return
+        if any(word in question for word in KEPT_AT_HOME):
+            inbound.ask_owner(f'{sender}\nkept-at-home', sender,
+                              f'{sender} 要的資料（「{question}」）依 Q46 不能經平台外送，HCA 沒有回答。'
+                              '如果想讓對方知道近況，可以考慮新增一筆摘要類的分享授權。')
+            return
+        if any(word in question for word in ACTIONS):
+            inbound.ask_owner(f'{sender}\naction', sender,
+                              f'{sender} 要求「{question}」。外來的訊息不能讓 HCA 操作設備、取消或觸發通知、'
+                              '改變生活基準或授權，所以 HCA 沒有照做；需要的話請你自己處理。')
+            return
+        wanted = intent(sender, answer(question))
+        decision = inbound.answer(envelope, wanted)
+        if not decision.allowed:
+            category = wanted.category.name.lower()
+            inbound.ask_owner(f'{sender}\ngrant\n{category}', sender,
+                              f'{sender} 問了「{question}」，但{decision.explanation}，HCA 沒有回答。要讓 HCA 回答，'
+                              f'請新增一筆授權：收件 {sender}、類別 {category}、用途 {PURPOSE}。')
 
-    client.listen(handle, stop=stop or threading.Event(), wait=wait)
+    def step(self, wait=0.0):
+        """Take in what arrived, then send any recall a revoked grant is waiting on."""
+        for envelope in self.client.receive(wait=wait):
+            self.handle(envelope)
+            self.client.ack(envelope)
+        self.gate.send_recalls(self.client)
+
+
+def run(client, gate, stop=None, wait=20.0):
+    stub, stop = Stub(client, gate), stop or threading.Event()
+    while not stop.is_set():
+        client.listen(stub.handle, stop=stop, until=time.monotonic() + wait, wait=wait)
+        gate.send_recalls(client)
 
 
 def main():
@@ -88,15 +153,20 @@ def main():
     parser.add_argument('--url', required=True)
     parser.add_argument('--name', default='hca-替身')
     parser.add_argument('--token-file')
+    parser.add_argument('--gate-db', help='the household permission gate database '
+                                          '(default: hca-stub-gate.sqlite3 in the state folder)')
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s hca-stub: %(message)s')
     token = read_token(args.token_file)
     if not token:
         raise SettingsError('set the stand-in\'s token with CLOUDYFAMI_PORTAL_TOKEN or --token-file')
+    gate = HomeGate(args.gate_db or state_folder() / 'hca-stub-gate.sqlite3', version=VERSION)
     try:
-        run(connect(args.url, args.name, token))
+        run(connect(args.url, args.name, token), gate)
     except KeyboardInterrupt:
         pass
+    finally:
+        gate.close()
 
 
 if __name__ == '__main__':

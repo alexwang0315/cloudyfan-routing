@@ -524,3 +524,26 @@ def test_an_hca_flagged_only_at_its_base_is_reported_so_the_cloud_gets_it_too(tm
     net.run(5)
     failures = [entry['detail'] for entry in net.bases['甲基地'].log if entry['event'] == 'directory sync failed']
     assert len(failures) == 1 and 'alice is an HCA here but not at the cloud' in failures[0]
+
+
+def test_edge_case_6_a_neighbours_message_crosses_my_base_sealed(tmp_path, nets):
+    """ADR 0039 edge case 6, the part that exists: my base carries a neighbour's message over LoRa and
+    never holds it in the clear. Putting my own HCA's signals first and forgetting the neighbour's
+    metadata once delivered are #103 and #101."""
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               uplinks=['甲基地', '乙基地', '丙基地'], serve_bases=True,
+               homes={'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'},
+               households={'alice': '王家', 'bob': '鮑家', 'carol': '王家'})
+    alice, carol = net.at_base['甲基地'].client('alice'), net.at_base['丙基地'].client('carol')
+    net.run_until(lambda: net.at_base['甲基地'].registry.keys.get('carol') and net.at_base['甲基地'].registry.party('carol'))
+    net.cut()
+    net.run_until(lambda: not any(base.online for base in net.bases.values()))
+    sent = alice.send('carol', '斷網時經過鄰居家的基地')
+    arrived = []
+    net.run_until(lambda: arrived.extend(carol.receive()) or arrived)
+    assert arrived == [sent]
+    assert ('乙基地', 'relaying', 'lora') in net.events(sent)
+    held = net.bases['乙基地'].relay.status(sent.message_id)
+    assert held['sender'] == 'alice' and held['recipient'] == 'carol'
+    stored = b''.join(path.read_bytes() for path in tmp_path.glob('*.sqlite3*'))
+    assert sent.message_id in stored and sent.body not in stored

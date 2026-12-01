@@ -389,6 +389,43 @@ NO_HOUSEHOLD_NOTE = ('還沒分戶的客戶端不和任何人同戶，只能和�
                      '用 admin set NAME --customer 戶名 分戶。')
 
 
+def cmd_home(args):
+    from .home_gate import GateError, HomeGate
+
+    gate = HomeGate(args.db, version='owner')
+    try:
+        if args.action == 'member':
+            gate.set_member(args.name, may_consent=not args.cannot_consent)
+            print(f'已記錄成員 {args.name}{"（目前不能自己同意）" if args.cannot_consent else ""}', file=sys.stderr)
+        elif args.action == 'members':
+            for name, may_consent in gate.members().items():
+                print(name if may_consent else f'{name} 不能自己同意')
+        elif args.action == 'grant':
+            subjects = args.subject if args.subject is not None else args.consent
+            made = gate.grant(args.recipient, Category[args.category.upper()], args.purpose,
+                              time.time() + args.days * 86400, subjects=subjects, consented_by=args.consent)
+            print(json.dumps(made.to_json(), ensure_ascii=False))
+        elif args.action == 'grants':
+            for grant in gate.grants():
+                print(json.dumps(grant.to_json(), ensure_ascii=False))
+        elif args.action == 'revoke':
+            print(json.dumps(gate.revoke(args.grant_id).to_json(), ensure_ascii=False))
+            print('已撤銷，之後不再放行。收件者若是另一戶的 HCA，HCA 下次連上平台時會要求對方刪除並回報。', file=sys.stderr)
+        elif args.action == 'audit':
+            for entry in gate.audit():
+                print(json.dumps(entry, ensure_ascii=False))
+        else:
+            for question in gate.owner_questions():
+                stamp = time.strftime('%m-%d %H:%M', time.localtime(question['asked_at']))
+                print(f'{stamp} {question["text"]}')
+    except (GateError, EnvelopeError) as error:
+        print(f'cloudyfami-portal home: {error}', file=sys.stderr)
+        return 2
+    finally:
+        gate.close()
+    return 0
+
+
 def cmd_admin(args):
     registry = Registry(args.db)
     try:
@@ -653,6 +690,34 @@ def build_parser():
     trust.add_argument('peer')
     trust.add_argument('fingerprint', help='the fingerprint the peer read out from `keys show`; spaces are optional')
 
+    home = commands.add_parser('home', help="the household permission gate: members, sharing grants, audit "
+                                            "(acts directly on the gate's database, in the home)")
+    home_actions = home.add_subparsers(dest='action', required=True)
+    on_gate = argparse.ArgumentParser(add_help=False)
+    on_gate.add_argument('--db', required=True, help="the gate's database, as given to HCA")
+    member = home_actions.add_parser('member', parents=[on_gate], help='record a household member')
+    member.add_argument('name')
+    member.add_argument('--cannot-consent', action='store_true',
+                        help='this member cannot consent for themselves; no grant may cover them')
+    home_actions.add_parser('members', parents=[on_gate], help='list recorded members')
+    grant = home_actions.add_parser('grant', parents=[on_gate],
+                                    help='record a sharing grant the members named by --consent agree to now')
+    grant.add_argument('recipient')
+    grant.add_argument('--category', required=True,
+                       choices=[item.name.lower() for item in Category])
+    grant.add_argument('--purpose', required=True)
+    grant.add_argument('--days', type=float, required=True, help='the grant expires after this many days')
+    grant.add_argument('--consent', action='append', required=True, metavar='MEMBER',
+                       help='a member who consents now; repeat for each')
+    grant.add_argument('--subject', action='append', metavar='MEMBER',
+                       help='a member the shared data may concern (default: those who consent); '
+                            'data that cannot be attributed concerns every member')
+    home_actions.add_parser('grants', parents=[on_gate], help='list sharing grants')
+    revoke = home_actions.add_parser('revoke', parents=[on_gate], help='revoke a sharing grant now')
+    revoke.add_argument('grant_id', type=int)
+    home_actions.add_parser('audit', parents=[on_gate], help='every decision the gate made')
+    home_actions.add_parser('questions', parents=[on_gate], help='questions HCA is waiting to ask the owner')
+
     admin = commands.add_parser('admin', help='register who may use the portal; acts directly on its database')
     actions = admin.add_subparsers(dest='action', required=True)
     on_db = argparse.ArgumentParser(add_help=False)
@@ -687,7 +752,7 @@ def build_parser():
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask, 'admin': cmd_admin, 'keys': cmd_keys, 'contacts': cmd_contacts}
+            'ask': cmd_ask, 'admin': cmd_admin, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts}
 
 
 def main(argv=None):

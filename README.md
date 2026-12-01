@@ -2,7 +2,7 @@
 
 Cloudyfami 平台的平台轉送：把一個客戶端的訊息送給另一個客戶端，兩端各自連到平台，不必在同一個網路。依據 [ADR 0039](../docs/adr/0039-platform-relay-of-hca-summaries-to-granted-clients.md) 與 [ADR 0040](../docs/adr/0040-cloudyfami-platform-one-software-two-deployments.md)，整體規格見 [Cloudyfami 平台規格 v0.1](../docs/cloudyfami-portal-spec-v0.1-2026-11-27.md)。
 
-目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。從 [#97](https://github.com/alexwang0315/cloudyfan-routing/issues/97) 起，訊息與檔案端對端加密：平台與沿途的基地只轉送看不懂的密文，收件人能確認是署名的寄件人送的（見「端對端加密」）。從 [#98](https://github.com/alexwang0315/cloudyfan-routing/issues/98) 起，平台檢查誰能寄給誰：同一戶隨時能互傳，不同戶要雙方都同意，平台服務（例如 `mrc`）誰都能找（見「通訊許可」）。照護資料的分享授權（#100）還沒做。
+目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。從 [#97](https://github.com/alexwang0315/cloudyfan-routing/issues/97) 起，訊息與檔案端對端加密：平台與沿途的基地只轉送看不懂的密文，收件人能確認是署名的寄件人送的（見「端對端加密」）。從 [#98](https://github.com/alexwang0315/cloudyfan-routing/issues/98) 起，平台檢查誰能寄給誰：同一戶隨時能互傳，不同戶要雙方都同意，平台服務（例如 `mrc`）誰都能找（見「通訊許可」）。從 [#100](https://github.com/alexwang0315/cloudyfan-routing/issues/100) 起，HCA 送出任何東西都先經過家中的權限閘：對照分享授權表放行，每次判斷都留稽核紀錄；進來的訊息只當資料（見 [docs/home_gate.md](docs/home_gate.md)）。
 
 ## 執行
 
@@ -62,6 +62,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `lora_link.py` | LoRa 這條鏈路：分段、重組、只補傳缺的段、優先順序、拒送過大的內容 |
 | `lora_sim.py` | 模擬的空中通道，會故意掉包、重複、亂序，可設定誰聽得到誰。不發射任何無線電 |
 | `gateway.py` | 基地角色：探測雲端、上下傳、斷網時經 LoRa 轉送、跳數上限、端對端回條 |
+| `home_gate.py` | 家中權限閘：成員、分享授權表、放行判斷與稽核紀錄、外來訊息另存、撤銷後要求對方刪除（在家中執行，不是平台的一部分） |
 
 ## 訊息信封
 
@@ -106,7 +107,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
   - 收件端從公鑰目錄（`GET /v1/keys/<名稱>` 的 `hca` 欄位）得知對方是不是 HCA，和公鑰一起查。查到「不是 HCA」的，一分鐘後再查一次，所以營運者之後才標成 HCA 的客戶端，長時間執行的收件端不必重開也會照規則擋。
   - 住在基地的 HCA，雲端與基地兩邊的資料庫都要加 `--hca`。只有一邊加了，那個基地仍以「是 HCA」處理：擋檔案，也在它的公鑰目錄回 `hca: true`。但只標在基地時，雲端與其他基地不知道，向它們查公鑰的收件人會收下沒標示的訊息；基地每一輪同步名冊時發現這種情況，會在紀錄寫一次 `directory sync failed`，提醒去雲端補標。
 - **一則摘要混了幾種來源時：** 整則標成最弱的那一種（有推測就標推測），內容裡再逐條註明來源。HCA 替身範例（`examples/hca_stub.py`）就是這樣做的。
-- **誰來填：** 規則上 HCA 的模型不能自己填資料類別，要由家中的權限閘依分享授權表決定（決定二第四條，#100，還沒做）。目前程式只負責把標示帶到收件端、並檢查有沒有填。
+- **誰來填：** HCA 的模型不能自己填資料類別。HCA 把意圖交給家中的權限閘，類別由產生資料的確定性程式決定，權限閘依分享授權表放行後才組成標示送出（決定二第四條，#100，見 [docs/home_gate.md](docs/home_gate.md)）。
 - **命令列：** `send --category event_summary --source inferred --source-version hca/0.3` 附上標示，產生時間取送出當下。`listen` 會顯示標示，`--exec` 的處理程式從 `CLOUDYFAMI_CATEGORY` 與 `CLOUDYFAMI_SOURCE` 讀到類別與來源。
 - **MCP 送不出標示：** `portal_send` 沒有標示參數，因為代理的模型不能自己填類別（第四條）。所以 HCA 不能透過 MCP 送訊息，否則每一則都會被判不合格。
 - **檔案沒有標示：** 檔案傳輸的清單裡沒有放標示的地方。HCA 本來就不能送檔案；研究模式搬運的錄製檔（#104）要標類別時再另外設計。
@@ -184,7 +185,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 
 ## 通訊許可
 
-兩個客戶端能不能互傳，由平台在收下訊息時判斷（ADR 0039 決定二第二條的第一層，#98）。照護資料要分享給誰是另一層（#100），還沒做。
+兩個客戶端能不能互傳，由平台在收下訊息時判斷（ADR 0039 決定二第二條的第一層，#98）。照護資料要分享給誰是另一層，由家中的權限閘決定（#100，見 [docs/home_gate.md](docs/home_gate.md)），平台不經手。
 
 - **同一戶隨時能互傳：** 每個客戶端屬於一戶（`customer`，例如「王家」），由營運者用 `admin add --customer` 或 `admin set --customer` 設定。同一戶的手機、HCA、代理不用另外同意。
 - **不同戶要雙方都同意：** 像加好友。甲同意乙、乙也同意甲，兩邊才能互傳；任一方收回，雙方都不能再傳。同意由客戶端自己做（命令列 `contacts add`、主控台的「通訊對象」）。

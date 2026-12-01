@@ -338,3 +338,25 @@ def test_demo_completes_a_round_trip():
                           text=True, timeout=60, env=clean_env())
     assert demo.returncode == 0, demo.stderr
     assert '乙 核對雜湊值：一致' in demo.stdout and demo.stdout.count('查到回條：acked') == 2
+
+
+def test_the_owner_records_members_and_grants_and_reads_the_audit_from_the_command_line(tmp_path):
+    db = str(tmp_path / 'gate.sqlite3')
+
+    def home(*args):
+        return subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', 'home', *args, '--db', db],
+                              check=False, capture_output=True, text=True, timeout=30, env=clean_env())
+
+    assert home('member', '王一').returncode == 0
+    assert home('member', '王奶奶', '--cannot-consent').returncode == 0
+    assert home('members').stdout.splitlines() == ['王一', '王奶奶 不能自己同意']
+    refused = home('grant', 'hca-李家', '--category', 'event_summary', '--purpose', '家人關心', '--days', '30',
+                   '--consent', '王一', '--subject', '王一', '--subject', '王奶奶')
+    assert refused.returncode == 2 and '代為同意的規則還沒訂' in refused.stderr
+    made = home('grant', 'hca-李家', '--category', 'event_summary', '--purpose', '家人關心', '--days', '30',
+                '--consent', '王一')
+    assert made.returncode == 0, made.stderr
+    grant = json.loads(made.stdout)
+    assert grant['subjects'] == ['王一'] and grant['revoked_at'] is None
+    assert json.loads(home('revoke', str(grant['id'])).stdout)['recall'] == 'pending'
+    assert [json.loads(line)['event'] for line in home('audit').stdout.splitlines()] == ['granted', 'revoked']

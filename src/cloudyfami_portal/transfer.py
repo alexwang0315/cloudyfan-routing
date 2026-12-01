@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .envelope import Envelope, EnvelopeError, Kind, check_name
+from .quota import check_spool
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, MESSAGE, TAG_BYTES, SealError, header_aad, open_body, seal_body, seal_chunk
 
@@ -246,14 +247,19 @@ class Transfers:
         relay.settle_listeners.append(self._settled)
         self._keep_only_a_hash_of_the_manifest()
 
-    def create(self, manifest, link):
-        """Register a transfer and reserve spool space. Registering it again reports what is missing."""
+    def create(self, manifest, link, *, quota=None):
+        """Register a transfer and reserve spool space. Registering it again reports what is missing.
+
+        With `quota`, the sender's `Quota` (#105): the spool its transfers on their way may hold, checked
+        in the same transaction that reserves it, so two at once cannot both slip under it."""
         full = None
         with self._relay.transaction() as db:
             self._expire_stale(db)
             row = db.execute('SELECT * FROM transfers WHERE transfer_id = ?', (manifest.transfer_id,)).fetchone()
             if row is not None and not _same_manifest(bytes(row['manifest']), manifest):
                 raise Conflict(f'transfer {manifest.id} already exists with a different manifest')
+            if quota is not None and (row is None or row['state'] == 'rejected'):
+                check_spool(manifest.sender, self._in_use(db, manifest.sender), manifest.size, quota)
             if row is None or row['state'] == 'rejected':
                 used = db.execute(
                     f'SELECT COALESCE(SUM(size), 0) FROM transfers WHERE state IN ({",".join("?" * len(_LIVE))})',
@@ -432,8 +438,12 @@ class Transfers:
     def in_use(self, sender):
         """Bytes of spool held by `sender`'s transfers still on their way."""
         with self._relay.transaction() as db:
-            rows = db.execute(f'SELECT manifest, size FROM transfers WHERE state IN ({",".join("?" * len(_LIVE))})',
-                              _LIVE).fetchall()
+            return self._in_use(db, sender)
+
+    @staticmethod
+    def _in_use(db, sender):
+        rows = db.execute(f'SELECT manifest, size FROM transfers WHERE state IN ({",".join("?" * len(_LIVE))})',
+                          _LIVE).fetchall()
         return sum(row['size'] for row in rows if json.loads(row['manifest'])['sender'] == sender)
 
     def clear_finished_details(self):

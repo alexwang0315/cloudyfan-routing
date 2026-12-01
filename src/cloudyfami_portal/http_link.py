@@ -18,7 +18,7 @@ from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError
 from .keys import KeyChanged, NoKey, UnknownPeer
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
-from .quota import QuotaExceeded, RateLimiter, check_message_size, check_spool
+from .quota import QuotaExceeded, RateLimiter, check_message_size
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, SealError, open_chunk, open_sealed, seal, seal_chunk
 from .transfer import (
@@ -183,6 +183,7 @@ def _handler(relay, transfers, registry, access_log, rate):
             except QuotaExceeded as exc:
                 over = exc.code
                 status, payload = exc.status, {'error': str(exc), 'code': exc.code}
+                log.warning('refused over quota (%s): %s', exc.code, exc)
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -231,9 +232,7 @@ def _handler(relay, transfers, registry, access_log, rate):
                     # The same message or transfer again, after a lost answer: it costs nothing more.
                     return
                 quota = registry.quota(sender)
-                if kind is Kind.TRANSFER:
-                    check_spool(sender, transfers.in_use(sender), size, quota)
-                else:
+                if kind is not Kind.TRANSFER:
                     check_message_size(sender, size, quota)
                 rate.take(sender, quota.per_minute)
 
@@ -244,6 +243,8 @@ def _handler(relay, transfers, registry, access_log, rate):
                     return 200, _Page(CONSOLE.read_bytes())
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
+                    if envelope.kind is Kind.TRANSFER:
+                        raise BadRequest('file transfers are registered with POST /v1/transfers')
                     allow_submit(envelope.kind, envelope.sender, envelope.recipient, envelope.size,
                                  retry=relay.exists(envelope.message_id))
                     return 200, {'state': relay.submit(envelope, LINK).value}
@@ -303,7 +304,7 @@ def _handler(relay, transfers, registry, access_log, rate):
                     manifest = Manifest.from_json(self._json())
                     allow_submit(Kind.TRANSFER, manifest.sender, manifest.recipient, manifest.size,
                                  retry=transfers.accepted(manifest.transfer_id))
-                    return 200, transfers.create(manifest, LINK)
+                    return 200, transfers.create(manifest, LINK, quota=registry.quota(manifest.sender))
                 case 'GET', ['v1', 'transfers', transfer_id] if transfers:
                     transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)
                     return 200, transfers.record(transfer_id)

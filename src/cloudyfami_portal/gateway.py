@@ -36,7 +36,15 @@ from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, Kind, check_name
-from .http_link import Forbidden, NotPermitted, PortalClient, PortalError, PortalUnreachable, Unauthorized
+from .http_link import (
+    Forbidden,
+    NotPermitted,
+    OverQuota,
+    PortalClient,
+    PortalError,
+    PortalUnreachable,
+    Unauthorized,
+)
 from .lora_link import RefusedOnLink
 from .permission import Party
 from .relay import Conflict, DeliveryPolicy, NotFound, State
@@ -154,6 +162,7 @@ class Base:
         self._to_forget = deque()
         self.now = 0
         self._refused = set()
+        self._slowed = set()
         self._key_problems = set()
         self._directory_problems = set()
         with relay.transaction() as db:
@@ -177,6 +186,7 @@ class Base:
 
     def step(self, now):
         self.now = now
+        self._slowed = set()
         while self._to_forget:
             self._forget(self._to_forget.popleft())
         if self.uplink is not None:
@@ -283,7 +293,7 @@ class Base:
 
     def _can_send_now(self, envelope):
         if self.online:
-            return True
+            return envelope.sender not in self._slowed
         return self.lora is not None and self.lora.accepts(envelope)
 
     def _send_on(self, envelope):
@@ -306,6 +316,16 @@ class Base:
                 return
             except (Unauthorized, Forbidden, NotPermitted) as error:
                 self._record(envelope, 'held', f'cloud refused: {error}')
+                return
+            except OverQuota as error:
+                if error.code == 'rate_limited':
+                    # Over the sender's messages a minute at the cloud: the rest of its this round waits too.
+                    self._slowed.add(envelope.sender)
+                    self._record(envelope, 'held', f'cloud over quota ({error.code}): {error}')
+                else:
+                    # Too large, or over the sender's spool: sending it again will not help.
+                    self.relay.fail(envelope.message_id, CLOUD)
+                    self._record(envelope, 'failed', f'cloud over quota ({error.code}): {error}')
                 return
             self._record(envelope, 'forwarded', 'cloud')
             if envelope.kind is Kind.RECEIPT or self.config.home_of(recipient) == CLOUD:

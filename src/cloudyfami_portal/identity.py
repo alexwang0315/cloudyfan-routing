@@ -31,7 +31,17 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import check_name
-from .permission import EXTERNAL, RESEARCH_BOUNDARY, UNKNOWN, Party, Refused, Verdict, permitted, relation
+from .permission import (
+    DISABLED,
+    EXTERNAL,
+    RESEARCH_BOUNDARY,
+    UNKNOWN,
+    Party,
+    Refused,
+    Verdict,
+    permitted,
+    relation,
+)
 from .quota import DEFAULT_QUOTA, Quota
 from .sealing import KEY_BYTES, display_fingerprint
 
@@ -329,6 +339,9 @@ class Registry:
             parties[name] = self.party(name)
             if parties[name] is None:
                 return Verdict(False, UNKNOWN, self._unknown(name))
+            principal = self.get(name)
+            if principal is not None and principal.disabled:
+                return Verdict(False, DISABLED, f'{name} 已停用')
             if mode is not None and parties[name].research != mode:
                 return Verdict(False, RESEARCH_BOUNDARY, f'{name} 是{_kind(parties[name].research)}的客戶端，'
                                                          f'不屬於這個{_kind(mode)}')

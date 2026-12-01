@@ -26,6 +26,7 @@ UNKNOWN = 'unknown'
 HCA_FILE = 'hca_file'
 RESEARCH = 'research'
 RESEARCH_BOUNDARY = 'research_boundary'
+DISABLED = 'disabled'
 I_ASKED = 'i_asked'
 ASKED_ME = 'asked_me'
 

@@ -402,7 +402,8 @@ def test_a_client_the_cloud_refuses_does_not_hold_up_the_others(tmp_path, nets):
     net.accounts.publish('alice')
     net.accounts.publish('carol')
     dave = net.accounts.client('dave')
-    dave.send('alice', '給已停用的 alice')
+    with pytest.raises(NotPermitted, match='已停用'):
+        dave.send('alice', '給已停用的 alice')
     to_carol = dave.send('carol', '給 carol')
     received = []
     net.run_until(lambda: received.extend(net.take('甲基地', 'carol')) or received)
@@ -605,3 +606,19 @@ def test_a_base_forgets_another_households_message_that_expired_and_old_ones_whe
         assert not relay.exists(later.message_id)
     finally:
         relay.close()
+
+
+def test_a_base_holds_what_the_cloud_rate_limits_and_gives_up_on_what_it_never_will_take(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地'], edges=[], uplinks=['甲基地'], homes={'alice': '甲基地', 'dave': 'cloud'})
+    net.accounts.registry.set_quota('alice', per_minute=2)
+    queued = [net.send('甲基地', 'alice', 'dave', f'第 {n} 則') for n in range(5)]
+    net.run(5)
+    states = [net.state('甲基地', envelope) for envelope in queued]
+    assert states.count('acked') == 2
+    held = [entry for entry in net.history if entry['event'] == 'held' and 'rate_limited' in entry['detail']]
+    assert held and all(entry['base'] == '甲基地' for entry in held)
+
+    net.accounts.registry.set_quota('alice', max_message_bytes=10)
+    too_big = net.send('甲基地', 'alice', 'dave', '這一則比十個位元組還長')
+    net.run_until(lambda: net.state('甲基地', too_big) == 'failed', limit=200)
+    assert any(event == 'failed' and 'too_large' in detail for _, event, detail in net.events(too_big))

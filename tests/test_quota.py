@@ -8,7 +8,9 @@ import pytest
 from support import Accounts, clean_env
 
 from cloudyfami_portal import Envelope, Relay
-from cloudyfami_portal.http_link import AccessLog, HttpLink, OverQuota, Unauthorized
+from cloudyfami_portal.envelope import Kind
+from cloudyfami_portal.http_link import AccessLog, HttpLink, OverQuota, PortalError, Unauthorized
+from cloudyfami_portal.identity import Role
 from cloudyfami_portal.quota import DEFAULT_QUOTA, RateLimiter
 from cloudyfami_portal.transfer import CHUNK_MIN, Transfers
 
@@ -99,3 +101,47 @@ def test_the_operator_sets_and_resets_a_clients_limits(tmp_path):
                        'spool_bytes': 2048 * 1024 * 1024}
     assert json.loads(admin('甲', '--reset').stdout) == {'name': '甲', **DEFAULT_QUOTA.to_json()}
     assert admin('甲', '--per-minute', '0').returncode == 2
+
+
+def test_files_registered_at_once_cannot_together_pass_the_senders_spool(portal, tmp_path):
+    import threading
+
+    from support import opaque_manifest
+
+    portal.registry.set_quota('甲', spool_bytes=CHUNK_MIN + 1000)
+    alice, results = portal.client('甲'), []
+    manifests = []
+    for n in range(6):
+        source = tmp_path / f'{n}.bin'
+        source.write_bytes(os.urandom(CHUNK_MIN))
+        manifests.append(opaque_manifest(source, '甲', '乙', chunk_size=CHUNK_MIN, created_at=n))
+
+    def register(manifest):
+        try:
+            alice._call('POST', '/v1/transfers', manifest.to_json())
+            results.append('ok')
+        except OverQuota:
+            results.append('over')
+
+    threads = [threading.Thread(target=register, args=(manifest,)) for manifest in manifests]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == ['ok'] + ['over'] * 5
+
+
+def test_a_transfer_kind_envelope_cannot_come_in_as_a_message(portal):
+    portal.registry.set_quota('甲', max_message_bytes=100)
+    alice = portal.client('甲')
+    sneaky = Envelope.new('甲', '乙', b'x' * 5000, Kind.TRANSFER)
+    with pytest.raises(PortalError, match='400'):
+        alice._call('POST', '/v1/messages', sneaky.to_json())
+
+
+def test_a_disabled_client_homed_at_a_base_is_refused_even_when_its_base_sends_for_it(portal):
+    portal.token('甲基地', Role.BASE)
+    portal.token('住基地的', home='甲基地')
+    portal.registry.disable('住基地的')
+    assert portal.registry.permission('住基地的', '乙').reason == 'disabled'
+    assert portal.registry.permission('乙', '住基地的').reason == 'disabled'

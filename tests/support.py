@@ -39,13 +39,13 @@ class Accounts:
     as on one device; a test that changes keys passes a folder of its own.
     """
 
-    def __init__(self, db, url=None, *, state_dir=None, at_base=False):
+    def __init__(self, db, url=None, *, state_dir=None, at_base=False, cast=CAST):
         self.registry = Registry(db, at_base=at_base)
         self.url = url
         self.state_dir = state_dir or STATE_DIR
         self._tokens = {}
         self.token(OPERATOR, Role.OPERATOR)
-        for name in CAST:
+        for name in cast:
             self.token(name)
 
     def token(self, name, role=Role.CLIENT, home=None, **flags):

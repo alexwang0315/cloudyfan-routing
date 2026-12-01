@@ -529,6 +529,17 @@ def _keep_tidy(relay, transfers, retention, stop):
             return
 
 
+def _claim_spool(spool, db):
+    """Each instance keeps a spool folder of its own (#104): two sharing one would delete each other's
+    files when tidying, and mix research recordings with households' files."""
+    spool.mkdir(parents=True, exist_ok=True)
+    owner, mine = spool / '.owner', str(db.expanduser().resolve())
+    if owner.exists() and owner.read_text(encoding='utf-8').strip() != mine:
+        raise SettingsError(f'暫存資料夾 {spool} 已經屬於 {owner.read_text(encoding="utf-8").strip()}；'
+                            '每個實例要用自己的暫存資料夾')
+    owner.write_text(mine + '\n', encoding='utf-8')
+
+
 def cmd_serve(args):
     if args.role == 'base' and not args.base_config:
         raise SettingsError('--role base needs --base-config')
@@ -545,21 +556,19 @@ def cmd_serve(args):
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
                             f'({policy.ttl / 86400:g} days)')
     registry = Registry(args.db, at_base=args.role == 'base')
-    clients = [principal for principal in registry.list() if principal.role is Role.CLIENT]
-    wrong = sorted(principal.name for principal in clients if principal.research != args.research)
-    if wrong:
+    try:
+        registry.claim_mode(args.research)
+    except RegistryError as error:
         registry.close()
-        if args.research:
-            raise SettingsError(f'serve --research 只服務研究模式的客戶端，但 {args.db} 裡有一般客戶端：'
-                                f'{"、".join(wrong)}。研究模式要用另一個資料庫')
-        raise SettingsError(f'{args.db} 裡有研究模式的客戶端：{"、".join(wrong)}。它們要放在另一個資料庫，'
-                            '用 serve --research 另外啟動')
+        raise SettingsError(f'{args.db}：{error}') from error
+    spool = Path(args.spool or f'{args.db}.spool')
+    _claim_spool(spool, Path(args.db))
     relay = Relay(args.db, policy=policy)
     if not registry.list():
         print(f'warning: no one is registered in {args.db}, so every request except /health and the console '
               f'will be refused. Register with: cloudyfami-portal admin add NAME --role client --db {args.db}',
               file=sys.stderr, flush=True)
-    transfers = Transfers(relay, args.spool or f'{args.db}.spool', limit=args.spool_limit)
+    transfers = Transfers(relay, spool, limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
                   if args.access_log else None)
     link = HttpLink(relay, args.host, args.port, registry=registry, transfers=transfers, access_log=access_log)

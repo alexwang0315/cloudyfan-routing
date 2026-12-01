@@ -206,13 +206,21 @@ class Base:
         mine = {pair for pair in self.registry.own_consents() if self.is_local(pair[0])}
         mirrored = {pair for pair in consents if self.is_local(pair[0])}
         problems = set()
-        flagged_at_cloud = {party.name for party in parties if party.hca}
+        at_cloud = {party.name: party for party in parties}
         for principal in self.registry.list():
-            if principal.hca and self.is_local(principal.name) and principal.name not in flagged_at_cloud:
+            if not self.is_local(principal.name):
+                continue
+            cloud = at_cloud.get(principal.name)
+            if principal.hca and not (cloud and cloud.hca):
                 # This base holds it to the HCA rules; the cloud and other bases do not know to.
                 problems.add(self._problem(self._directory_problems, 'directory sync failed',
                                            f'{principal.name} is an HCA here but not at the cloud; '
                                            f'set --hca there too'))
+            if cloud is not None and cloud.research != principal.research:
+                problems.add(self._problem(self._directory_problems, 'directory sync failed',
+                                           f'{principal.name} is {"" if principal.research else "not "}in research '
+                                           f'mode here but {"" if cloud.research else "not "}at the cloud; a research '
+                                           'base belongs with a research cloud'))
         for granter, peer in sorted(mine - mirrored) + sorted(mirrored - mine):
             change, verb = (self.uplink.add_contact, 'consent') if (granter, peer) in mine else \
                 (self.uplink.remove_contact, 'withdrawal')
@@ -350,6 +358,13 @@ class Base:
             if record['state'] == State.ACKED.value and self.is_local(envelope.recipient):
                 self._send_receipt(record)
             return True
+        if self.registry is not None and self.is_local(envelope.recipient):
+            # Decided again here, with this base's own record, before one of its clients gets it: a cloud
+            # set up differently (one of this base's clients research there but not here) must not decide.
+            verdict = self.registry.permission(envelope.sender, envelope.recipient, envelope.kind)
+            if not verdict.allowed:
+                self._record(envelope, 'refused', f'{verdict.reason}: {verdict.explanation}')
+                return False
         if not self.is_local(envelope.recipient) and via == 'lora' and hops <= 1:
             self._record(envelope, 'expired', f'hop limit reached at {self.name}; not forwarded')
             return True

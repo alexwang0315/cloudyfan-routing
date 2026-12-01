@@ -405,8 +405,8 @@ class NotCompliant(Exception):
 class NotPermitted(PortalError):
     """Messaging permission (#98) does not let these two clients exchange messages, or link up.
 
-    The message is the portal's explanation. `reason` is its code: `no_consent`, `external` or
-    `unknown`. Sending again will not help until the consents or the households change."""
+    The message is the portal's explanation. `reason` is its code: `no_consent`, `external`, `unknown`,
+    `hca_file` or `research_boundary`. Sending again will not help until the consents or the households change."""
 
     def __init__(self, explanation, reason=None):
         super().__init__(explanation)

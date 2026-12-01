@@ -11,7 +11,7 @@ openness among themselves (any of them may send anything, files included, to any
 a research client and any other client nothing passes, either way.
 
 `permitted` is the whole rule. It is pure: the registry looks the parties and consents up and hands
-them in. Research mode (#104) plugs in here.
+them in.
 """
 from dataclasses import dataclass
 
@@ -51,9 +51,11 @@ class Party:
         check_name('name', data['name'])
         if data['customer'] is not None:
             check_name('customer', data['customer'])
-        if not all(isinstance(data[flag], bool) for flag in ('external', 'service', 'hca', 'research')):
+        # A portal from before research mode sends no `research`, and has no research clients.
+        research = data.get('research', False)
+        if not all(isinstance(value, bool) for value in (data['external'], data['service'], data['hca'], research)):
             raise TypeError('external, service, hca and research must be true or false')
-        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'], data['research'])
+        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'], research)
 
 
 @dataclass(frozen=True)

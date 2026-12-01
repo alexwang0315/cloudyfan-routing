@@ -8,7 +8,12 @@ cloud: its base acts for it.
 Every client belongs to one household (`customer`) and may be flagged external (an agent Cloudyfami
 does not run), service (a platform service such as `mrc`) or hca (a household's HCA, which may not send
 files and must label what it sends; #99), or research (the researcher's own, fully open among themselves
-and cut off from everyone else; #104). Only the operator sets these: no request a client makes can. Consents across households are kept here;
+and cut off from everyone else; #104). Only the operator sets these: no request a client makes can.
+
+A database belongs to one kind of instance, research or not (#104). The first client registered, or the
+first `serve`, decides which, and it is written down: from then on a client of the other kind cannot be
+registered or switched over, the other kind of `serve` refuses it, and a party of the other kind, say
+one in a base's copy of a cloud of the other kind, may message no one here. Consents across households are kept here;
 `permission.permitted` decides with them. A base also keeps a copy of the cloud's clients and consents,
 so it can decide offline for clients homed elsewhere.
 
@@ -69,6 +74,7 @@ CREATE TABLE IF NOT EXISTS cloud_consents (
     PRIMARY KEY (granter, peer)
 )
 ''')
+_SETTINGS_SCHEMA = 'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'
 _KEYS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS public_keys (
     name TEXT PRIMARY KEY,
@@ -118,6 +124,10 @@ def _principal(row):
                      bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']))
 
 
+def _kind(research):
+    return '研究實例' if research else '一般實例'
+
+
 def _check_flags(role, external, service, hca, research=False):
     if (external or service or hca or research) and role is not Role.CLIENT:
         raise RegistryError('only a client can be external, a service, an HCA or in research mode')
@@ -149,6 +159,7 @@ class Registry:
         self._db.execute(_SCHEMA)
         _add_columns(self._db, 'principals', _PRINCIPAL_COLUMNS)
         self._db.execute(_CONSENTS_SCHEMA)
+        self._db.execute(_SETTINGS_SCHEMA)
         if at_base:
             for statement in _CLOUD_COPY_SCHEMA:
                 self._db.execute(statement)
@@ -159,10 +170,28 @@ class Registry:
         with self._lock:
             self._db.close()
 
+    @property
+    def research(self):
+        """True for a research instance's database, False for a normal one, None if nothing decided it yet."""
+        with self._lock:
+            row = self._db.execute("SELECT value FROM settings WHERE key = 'research'").fetchone()
+        return None if row is None else row['value'] == '1'
+
+    def claim_mode(self, research):
+        """Make sure this database is for the given kind of instance, writing it down if nothing did yet."""
+        kinds = {principal.research for principal in self.list() if principal.role is Role.CLIENT}
+        if self.research not in (None, research) or kinds - {research}:
+            raise RegistryError(f'這個資料庫是{_kind(not research)}的，不能放{_kind(research)}的客戶端，'
+                                f'也不能當{_kind(research)}用；{_kind(research)}要用另一個資料庫')
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('research', ?)", (str(int(research)),))
+
     def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False, research=False):
         """Register a principal. Returns its token, or None for a client its base acts for."""
         check_name('name', name)
         role = Role(role)
+        if role is Role.CLIENT:
+            self.claim_mode(research)
         if home is not None:
             check_name('home', home)
             if role is not Role.CLIENT:
@@ -195,6 +224,8 @@ class Registry:
         external = principal.external if external is None else external
         service = principal.service if service is None else service
         hca = principal.hca if hca is None else hca
+        if research is not None and research != principal.research:
+            self.claim_mode(research)
         research = principal.research if research is None else research
         _check_flags(principal.role, external, service, hca, research)
         with self._lock:
@@ -291,11 +322,14 @@ class Registry:
 
     def permission(self, sender, recipient, kind=None):
         """The Verdict on `sender` messaging `recipient`, with a message of `kind` if given."""
-        parties = {}
+        parties, mode = {}, self.research
         for name in (recipient, sender):
             parties[name] = self.party(name)
             if parties[name] is None:
                 return Verdict(False, UNKNOWN, self._unknown(name))
+            if mode is not None and parties[name].research != mode:
+                return Verdict(False, RESEARCH_BOUNDARY, f'{name} 是{_kind(parties[name].research)}的客戶端，'
+                                                         f'不屬於這個{_kind(mode)}')
         return permitted(parties[sender], parties[recipient], self.consents(), kind)
 
     def contacts(self, client):

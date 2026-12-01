@@ -8,34 +8,49 @@ decision, allowed or not, goes into the audit log.
 The category of an intent comes from the deterministic code that produced the data (a summary
 generator, the device monitor), never from model output: the model may only propose sending.
 
+Three objects, so that each part of the program holds only what it may do:
+
+- `HomeGate` is the owner's side: household members, sharing grants, revocation, and reading the
+  audit log, foreign messages and owner questions. Only the owner's tooling (`cloudyfami-portal home`,
+  later HCA's consent screens) holds it.
+- `HcaGate` (`HomeGate.for_hca`) is what the HCA program holds: send an intent through the gate, send
+  the recalls revoked grants wait on, and hand incoming messages to `inbound`. It cannot record or
+  change a member or a grant.
+- `Inbound` is all a handler of incoming messages gets: store a message apart, ask the owner, answer
+  through the gate, honour a recall. It has nothing that operates a device, cancels or triggers a
+  notification, changes the living baseline or widens a grant.
+
 A sharing grant names one recipient, one data category, one purpose and an expiry. It is made only
 with the consent, given then, of every recorded member it covers. Data that cannot be attributed to
-anyone covers every recorded member of the household. A member who cannot consent (for example an
-elder with cognitive decline; who consents for them is undecided) can be covered by no grant, so data
-about them, and data that cannot be attributed, is never shared.
-
-Messages coming in are only data. A handler of incoming messages gets an `Inbound`, which can store a
-message apart from the household's own records, ask the owner a question, answer through the gate,
-and honour a recall. It has nothing that operates a device, cancels or triggers a notification,
-changes the living baseline or widens a grant, so no message can make HCA do those things.
+anyone covers every recorded member. A member who cannot consent (for example an elder with
+cognitive decline; who consents for them is undecided) can be covered by no grant, so data about them
+and data that cannot be attributed is never shared; a grant covering a member who later loses that
+ability stops letting anything through.
 
 Revoking a grant stops it at once. If the recipient is another household's HCA, the gate asks it to
-delete what it stored from this household in that category and report back; any other recipient
-cannot be made to delete anything, and the audit log says so.
+delete what it stored from this household in that category and report back, matched by the request's
+id; any other recipient cannot be made to delete anything, and the audit log says so. Recall requests
+and reports are the one thing HCA sends without a grant: their content is fixed (a category, the
+request's id, a count) and each is audited.
 """
 import json
+import math
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import Category, EnvelopeError, Label, Provenance, Source, check_name
-from .http_link import PortalError
-from .keys import UnknownPeer
+from .http_link import NotPermitted, PortalError, PortalUnreachable
+from .keys import KeyStoreError
 
 RECALL_REQUEST = 'cloudyfami.recall.request'
 RECALL_REPORT = 'cloudyfami.recall.report'
+MAX_GRANT_DAYS = 3650
+MAX_QUESTION_CHARS = 500
+MAX_REPORTED_DELETIONS = 10**9
 
 _SCHEMA = ('''
 CREATE TABLE IF NOT EXISTS members (
@@ -53,7 +68,8 @@ CREATE TABLE IF NOT EXISTS grants (
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
     revoked_at REAL,
-    recall TEXT
+    recall TEXT,
+    recall_request TEXT
 )
 ''', '''
 CREATE TABLE IF NOT EXISTS audit (
@@ -74,19 +90,34 @@ CREATE TABLE IF NOT EXISTS foreign_messages (
     id TEXT PRIMARY KEY,
     sender TEXT NOT NULL,
     received_at REAL NOT NULL,
+    created_at INTEGER NOT NULL,
     category TEXT,
     source TEXT,
     body BLOB NOT NULL
 )
 ''', '''
+CREATE TABLE IF NOT EXISTS recalls_honoured (
+    request_id TEXT PRIMARY KEY,
+    sender TEXT NOT NULL,
+    category TEXT NOT NULL,
+    before INTEGER NOT NULL,
+    deleted INTEGER NOT NULL,
+    at REAL NOT NULL
+)
+''', '''
 CREATE TABLE IF NOT EXISTS owner_questions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    key TEXT NOT NULL UNIQUE,
+    key TEXT NOT NULL,
     asked_at REAL NOT NULL,
     sender TEXT NOT NULL,
-    text TEXT NOT NULL
+    text TEXT NOT NULL,
+    answered_at REAL
 )
 ''')
+
+# Recall states of a revoked grant.
+PENDING, REQUESTED, CONFIRMED, CANNOT_RECALL, NOT_PERMITTED = (
+    'pending', 'requested', 'confirmed', 'cannot_recall', 'not_permitted')
 
 
 class GateError(ValueError):
@@ -147,6 +178,7 @@ class Grant:
     expires_at: float
     revoked_at: float | None
     recall: str | None
+    recall_request: str | None
 
     def to_json(self):
         return {'id': self.id, 'recipient': self.recipient, 'category': self.category.name.lower(),
@@ -186,34 +218,94 @@ def decide(intent, grants, members, now):
     return Decision(True, None, candidates[0].id)
 
 
+def _plain(text, limit=MAX_QUESTION_CHARS):
+    """Text from someone else, safe to show the owner: no control characters, at most `limit` characters."""
+    text = ''.join(ch if ch.isprintable() or ch == '\n' else ' ' for ch in text)
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+class _Store:
+    """The gate's database, shared by the three objects. One connection, one lock."""
+
+    def __init__(self, path, version, clock):
+        self.version = version
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        for statement in _SCHEMA:
+            self.db.execute(statement)
+
+    @contextmanager
+    def transaction(self):
+        with self.lock:
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                yield self.db
+            except BaseException:
+                self.db.execute('ROLLBACK')
+                raise
+            self.db.execute('COMMIT')
+
+    def read(self, query, args=()):
+        with self.lock:
+            return self.db.execute(query, args).fetchall()
+
+    def audit(self, db, event, *, recipient=None, category=None, purpose=None, about=None, reason=None,
+              grant_id=None, message_id=None, detail=None):
+        """Write one audit record inside the caller's transaction, so it lands with what it records."""
+        db.execute(
+            'INSERT INTO audit (at, event, recipient, category, purpose, about, reason, grant_id, message_id,'
+            ' detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (self.clock(), event, recipient, category and category.name.lower(), purpose,
+             None if about is None else json.dumps(sorted(about), ensure_ascii=False), reason, grant_id,
+             message_id, detail))
+
+    def record(self, event, **fields):
+        with self.transaction() as db:
+            self.audit(db, event, **fields)
+
+    def members(self):
+        return {row['name']: bool(row['may_consent']) for row in self.read('SELECT * FROM members ORDER BY name')}
+
+    def grants(self):
+        return [_grant(row) for row in self.read('SELECT * FROM grants ORDER BY id')]
+
+    def grant(self, grant_id):
+        rows = self.read('SELECT * FROM grants WHERE id = ?', (grant_id,))
+        if not rows:
+            raise GateError(f'no grant {grant_id}')
+        return _grant(rows[0])
+
+    def label(self, source):
+        return Label(Category.GENERAL, Provenance(source, int(self.clock()), self.version))
+
+
 class HomeGate:
+    """The owner's side of the gate. See the module docstring."""
+
     def __init__(self, path, *, version, clock=time.time):
         """`version` names what produces the data (HCA's version); it goes into every provenance."""
-        self.version = version
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
-        self._db.row_factory = sqlite3.Row
-        for statement in _SCHEMA:
-            self._db.execute(statement)
+        self._store = _Store(path, version, clock)
 
     def close(self):
-        with self._lock:
-            self._db.close()
+        with self._store.lock:
+            self._store.db.close()
 
-    # ---- members and grants: what the owner does ----
+    def for_hca(self, client):
+        """What the HCA program holds: send through the gate, send recalls, take in messages."""
+        return HcaGate(self._store, client)
 
     def set_member(self, name, *, may_consent=True):
         """Record a household member, or change whether they may consent."""
         check_name('member', name)
-        with self._lock:
-            self._db.execute('INSERT INTO members (name, may_consent) VALUES (?, ?) ON CONFLICT (name)'
-                             ' DO UPDATE SET may_consent = excluded.may_consent', (name, int(may_consent)))
+        with self._store.transaction() as db:
+            db.execute('INSERT INTO members (name, may_consent) VALUES (?, ?) ON CONFLICT (name)'
+                       ' DO UPDATE SET may_consent = excluded.may_consent', (name, int(may_consent)))
+            self._store.audit(db, 'member', detail=f'{name} {"may" if may_consent else "cannot"} consent')
 
     def members(self):
-        with self._lock:
-            rows = self._db.execute('SELECT * FROM members ORDER BY name').fetchall()
-        return {row['name']: bool(row['may_consent']) for row in rows}
+        return self._store.members()
 
     def grant(self, recipient, category, purpose, expires_at, *, subjects, consented_by):
         """Record a sharing grant the owner just consented to. Every member it covers must be recorded,
@@ -224,201 +316,255 @@ class HomeGate:
         if not isinstance(purpose, str) or not purpose.strip():
             raise GateError('a grant needs a purpose')
         subjects, consented_by = frozenset(subjects), frozenset(consented_by)
-        members, now = self.members(), self._clock()
         if not consented_by:
             raise GateError('someone in the household has to consent to a grant')
-        if unknown := sorted((subjects | consented_by) - set(members)):
-            raise GateError(f'{"、".join(unknown)} 不是已記錄的成員')
-        if unable := sorted(name for name in subjects | consented_by if not members[name]):
-            raise GateError(f'{"、".join(unable)} 目前不能自己同意；代為同意的規則還沒訂，所以不能建立涉及他的授權')
-        if missing := sorted(subjects - consented_by):
-            raise GateError(f'授權涉及 {"、".join(missing)}，要他本人也同意')
-        if not expires_at > now:
-            raise GateError('a grant must expire later than now')
-        with self._lock:
-            cursor = self._db.execute(
+        now = self._store.clock()
+        if not (isinstance(expires_at, (int, float)) and math.isfinite(expires_at)
+                and now < expires_at <= now + MAX_GRANT_DAYS * 86400):
+            raise GateError(f'a grant must expire later than now and within {MAX_GRANT_DAYS} days')
+        with self._store.transaction() as db:
+            members = {row['name']: bool(row['may_consent']) for row in db.execute('SELECT * FROM members')}
+            if unknown := sorted((subjects | consented_by) - set(members)):
+                raise GateError(f'{"、".join(unknown)} 不是已記錄的成員')
+            if unable := sorted(name for name in subjects | consented_by if not members[name]):
+                raise GateError(f'{"、".join(unable)} 目前不能自己同意；代為同意的規則還沒訂，所以不能建立涉及他的授權')
+            if missing := sorted(subjects - consented_by):
+                raise GateError(f'授權涉及 {"、".join(missing)}，要他本人也同意')
+            grant_id = db.execute(
                 'INSERT INTO grants (recipient, category, purpose, subjects, consented_by, created_at, expires_at)'
                 ' VALUES (?, ?, ?, ?, ?, ?, ?)',
                 (recipient, category.name.lower(), purpose, json.dumps(sorted(subjects), ensure_ascii=False),
-                 json.dumps(sorted(consented_by), ensure_ascii=False), now, float(expires_at)))
-        made = self.get_grant(cursor.lastrowid)
-        self._audit('granted', recipient=recipient, category=category, purpose=purpose, grant_id=made.id,
-                    detail=f'consented by {"、".join(sorted(consented_by))}')
-        return made
+                 json.dumps(sorted(consented_by), ensure_ascii=False), now, float(expires_at))).lastrowid
+            self._store.audit(db, 'granted', recipient=recipient, category=category, purpose=purpose, about=subjects,
+                              grant_id=grant_id, detail=f'consented by {"、".join(sorted(consented_by))}')
+        return self._store.grant(grant_id)
 
     def revoke(self, grant_id):
-        """Stop a grant now. The recall of what it let through goes out with `send_recalls`."""
-        grant = self.get_grant(grant_id)
-        if grant.revoked_at is not None:
-            return grant
-        with self._lock:
-            self._db.execute("UPDATE grants SET revoked_at = ?, recall = 'pending' WHERE id = ?",
-                             (self._clock(), grant_id))
-        self._audit('revoked', recipient=grant.recipient, category=grant.category, purpose=grant.purpose,
-                    grant_id=grant_id)
-        return self.get_grant(grant_id)
+        """Stop a grant now. The recall of what it let through goes out with `HcaGate.send_recalls`."""
+        with self._store.transaction() as db:
+            row = db.execute('SELECT * FROM grants WHERE id = ?', (grant_id,)).fetchone()
+            if row is None:
+                raise GateError(f'no grant {grant_id}')
+            if row['revoked_at'] is None:
+                db.execute('UPDATE grants SET revoked_at = ?, recall = ? WHERE id = ?',
+                           (self._store.clock(), PENDING, grant_id))
+                grant = _grant(row)
+                self._store.audit(db, 'revoked', recipient=grant.recipient, category=grant.category,
+                                  purpose=grant.purpose, grant_id=grant_id)
+        return self._store.grant(grant_id)
 
     def get_grant(self, grant_id):
-        with self._lock:
-            row = self._db.execute('SELECT * FROM grants WHERE id = ?', (grant_id,)).fetchone()
-        if row is None:
-            raise GateError(f'no grant {grant_id}')
-        return _grant(row)
+        return self._store.grant(grant_id)
 
     def grants(self):
-        with self._lock:
-            return [_grant(row) for row in self._db.execute('SELECT * FROM grants ORDER BY id')]
-
-    # ---- outgoing: what HCA does ----
+        return self._store.grants()
 
     def decide(self, intent):
-        """The Decision on `intent`, written to the audit log."""
-        decision = decide(intent, self.grants(), self.members(), self._clock())
-        self._audit('allowed' if decision.allowed else 'refused', recipient=intent.recipient,
-                    category=intent.category, purpose=intent.purpose, about=intent.about,
-                    reason=decision.reason and decision.reason.value, grant_id=decision.grant_id)
-        return decision
+        """The Decision on `intent`, written to the audit log, without sending anything."""
+        return HcaGate(self._store, None).decide(intent)
 
-    def send(self, client, intent, *, reply_to=None):
-        """Send `intent` through `client` if a grant covers it. Returns the Decision and the envelope
-        sent, or None. With `reply_to`, the message answers that one at most once."""
-        decision = self.decide(intent)
-        if not decision.allowed:
-            return decision, None
-        label = Label(intent.category, Provenance(intent.source, int(self._clock()), self.version))
-        if reply_to is None:
-            sent = client.send(intent.recipient, intent.body, label=label)
-        else:
-            sent = client.reply(reply_to, intent.recipient, intent.body, label=label)
-        self._audit('sent', recipient=intent.recipient, category=intent.category, purpose=intent.purpose,
-                    grant_id=decision.grant_id, message_id=sent.id)
-        return decision, sent
-
-    def send_recalls(self, client):
-        """For each revoked grant whose recall is pending: ask the recipient to delete what it got if it
-        is another household's HCA, otherwise record that nothing can be recalled. A portal that cannot
-        be reached leaves it pending for the next call."""
-        for grant in self.grants():
-            if grant.recall != 'pending':
-                continue
-            try:
-                recipient_is_hca = client.peer_is_hca(grant.recipient)
-                if recipient_is_hca:
-                    body = json.dumps({'type': RECALL_REQUEST, 'v': 1, 'category': grant.category.name.lower()})
-                    sent = client.send(grant.recipient, body, label=self._protocol_label(Source.STATED))
-            except (PortalError, UnknownPeer) as error:
-                self._audit('recall_pending', recipient=grant.recipient, grant_id=grant.id, detail=str(error))
-                continue
-            state = 'requested' if recipient_is_hca else 'cannot_recall'
-            with self._lock:
-                self._db.execute('UPDATE grants SET recall = ? WHERE id = ?', (state, grant.id))
-            self._audit('recall_requested' if recipient_is_hca else 'cannot_recall', recipient=grant.recipient,
-                        category=grant.category, grant_id=grant.id,
-                        message_id=sent.id if recipient_is_hca else None,
-                        detail=None if recipient_is_hca else '收件者不是 HCA，送出的資料收不回來')
-
-    def _protocol_label(self, source):
-        return Label(Category.GENERAL, Provenance(source, int(self._clock()), self.version))
-
-    # ---- incoming ----
-
-    def inbound(self, client):
-        """What a handler of incoming messages may do; see `Inbound`."""
-        return Inbound(self, client)
+    def answered(self, question_id):
+        """Mark an owner question handled; the same request may then be asked again."""
+        with self._store.transaction() as db:
+            db.execute('UPDATE owner_questions SET answered_at = ? WHERE id = ? AND answered_at IS NULL',
+                       (self._store.clock(), question_id))
 
     def foreign_messages(self, sender=None):
         query, args = 'SELECT * FROM foreign_messages', ()
         if sender is not None:
             query, args = query + ' WHERE sender = ?', (sender,)
-        with self._lock:
-            return [dict(row) for row in self._db.execute(query + ' ORDER BY received_at', args)]
+        return [dict(row) for row in self._store.read(query + ' ORDER BY received_at', args)]
 
-    def owner_questions(self):
-        with self._lock:
-            return [dict(row) for row in self._db.execute('SELECT * FROM owner_questions ORDER BY id')]
+    def owner_questions(self, *, open_only=False):
+        query = 'SELECT * FROM owner_questions' + (' WHERE answered_at IS NULL' if open_only else '')
+        return [dict(row) for row in self._store.read(query + ' ORDER BY id')]
 
     def audit(self):
-        with self._lock:
-            rows = self._db.execute('SELECT * FROM audit ORDER BY id').fetchall()
-        return [{**dict(row), 'about': json.loads(row['about']) if row['about'] else row['about']} for row in rows]
+        return [{**dict(row), 'about': json.loads(row['about']) if row['about'] else row['about']}
+                for row in self._store.read('SELECT * FROM audit ORDER BY id')]
 
-    def _audit(self, event, *, recipient=None, category=None, purpose=None, about=(), reason=None, grant_id=None,
-               message_id=None, detail=None):
-        about_text = None if about == () else json.dumps(None if about is None else sorted(about), ensure_ascii=False)
-        with self._lock:
-            self._db.execute(
-                'INSERT INTO audit (at, event, recipient, category, purpose, about, reason, grant_id, message_id,'
-                ' detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                (self._clock(), event, recipient, category and category.name.lower(), purpose, about_text, reason,
-                 grant_id, message_id, detail))
+
+class HcaGate:
+    """What the HCA program holds. See the module docstring."""
+
+    def __init__(self, store, client):
+        self._store, self._client = store, client
+        self._reported = set()
+
+    @property
+    def inbound(self):
+        return Inbound(self)
+
+    def decide(self, intent):
+        store = self._store
+        members, now = store.members(), store.clock()
+        decision = decide(intent, store.grants(), members, now)
+        about = frozenset(members) if intent.about is None else intent.about
+        store.record('allowed' if decision.allowed else 'refused', recipient=intent.recipient,
+                     category=intent.category, purpose=intent.purpose, about=about,
+                     reason=decision.reason and decision.reason.value, grant_id=decision.grant_id,
+                     detail='無法歸屬到人，算涉及全戶' if intent.about is None else None)
+        return decision
+
+    def send(self, intent, *, reply_to=None):
+        """Send `intent` if a grant covers it. Returns the Decision and the envelope sent, or None.
+        With `reply_to`, the message answers that one at most once."""
+        decision = self.decide(intent)
+        if not decision.allowed:
+            return decision, None
+        store = self._store
+        label = Label(intent.category, Provenance(intent.source, int(store.clock()), store.version))
+        try:
+            if reply_to is None:
+                sent = self._client.send(intent.recipient, intent.body, label=label)
+            else:
+                sent = self._client.reply(reply_to, intent.recipient, intent.body, label=label)
+        except Exception as error:
+            store.record('send_failed', recipient=intent.recipient, category=intent.category,
+                         purpose=intent.purpose, grant_id=decision.grant_id, detail=f'{type(error).__name__}: {error}')
+            raise
+        store.record('sent', recipient=intent.recipient, category=intent.category, purpose=intent.purpose,
+                     grant_id=decision.grant_id, message_id=sent.id)
+        return decision, sent
+
+    def send_recalls(self):
+        """For each revoked grant whose recall is pending: ask the recipient to delete what it got if it
+        is another household's HCA, otherwise record that nothing can be recalled.
+
+        An unreachable portal ends the round; the rest wait for the next call. A portal that refuses
+        because the two no longer may message each other ends that recall. Any other failure leaves it
+        pending. Each failure is audited once per grant, not on every round."""
+        store = self._store
+        for grant in store.grants():
+            if grant.recall != PENDING:
+                continue
+            try:
+                is_hca = self._client.peer_is_hca(grant.recipient)
+                sent = None
+                if is_hca:
+                    body = json.dumps({'type': RECALL_REQUEST, 'v': 1, 'category': grant.category.name.lower()})
+                    sent = self._client.send(grant.recipient, body, label=store.label(Source.STATED))
+            except PortalUnreachable as error:
+                self._report_once(grant, 'recall_pending', f'portal unreachable: {error}')
+                return
+            except NotPermitted as error:
+                self._settle_recall(grant, NOT_PERMITTED, None, 'recall_not_permitted',
+                                    f'刪除要求送不出去：平台不讓兩邊互傳了（{error.reason}）')
+                continue
+            except (PortalError, KeyStoreError) as error:
+                self._report_once(grant, 'recall_pending', f'{type(error).__name__}: {error}')
+                continue
+            if is_hca:
+                self._settle_recall(grant, REQUESTED, sent.id, 'recall_requested', None)
+            else:
+                self._settle_recall(grant, CANNOT_RECALL, None, 'cannot_recall', '收件者不是 HCA，送出的資料收不回來')
+
+    def _report_once(self, grant, event, detail):
+        if (grant.id, detail) not in self._reported:
+            self._reported.add((grant.id, detail))
+            self._store.record(event, recipient=grant.recipient, category=grant.category, grant_id=grant.id,
+                               detail=detail)
+
+    def _settle_recall(self, grant, state, request_id, event, detail):
+        with self._store.transaction() as db:
+            db.execute('UPDATE grants SET recall = ?, recall_request = ? WHERE id = ?', (state, request_id, grant.id))
+            self._store.audit(db, event, recipient=grant.recipient, category=grant.category, grant_id=grant.id,
+                              message_id=request_id, detail=detail)
 
 
 class Inbound:
     """Everything a handler of incoming messages may do (rule 6). Nothing here operates a device,
     cancels or triggers a notification, changes the baseline or widens a grant."""
 
-    def __init__(self, gate, client):
-        self._gate, self._client = gate, client
+    def __init__(self, hca):
+        self._hca, self._store = hca, hca._store
 
     def store(self, envelope):
-        """Keep the message apart from the household's manual, baseline and long-term memory."""
+        """Keep the message apart from the household's manual, baseline and long-term memory. One the
+        sender already recalled (sent before its recall) is not kept. Returns whether it was kept."""
         label = envelope.label
-        with self._gate._lock:
-            self._gate._db.execute(
-                'INSERT OR IGNORE INTO foreign_messages (id, sender, received_at, category, source, body)'
-                ' VALUES (?, ?, ?, ?, ?, ?)',
-                (envelope.id, envelope.sender, self._gate._clock(), label and label.category.name.lower(),
+        category = label and label.category.name.lower()
+        with self._store.transaction() as db:
+            recalled = db.execute('SELECT 1 FROM recalls_honoured WHERE sender = ? AND category = ? AND before >= ?',
+                                  (envelope.sender, category, envelope.created_at)).fetchone()
+            if recalled:
+                return False
+            db.execute(
+                'INSERT OR IGNORE INTO foreign_messages (id, sender, received_at, created_at, category, source, body)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (envelope.id, envelope.sender, self._store.clock(), envelope.created_at, category,
                  label and label.provenance and label.provenance.source.name.lower(), envelope.body))
+        return True
 
     def ask_owner(self, key, sender, text):
-        """Queue one question for the owner. A question with the same key is asked once."""
-        with self._gate._lock:
-            cursor = self._gate._db.execute(
-                'INSERT OR IGNORE INTO owner_questions (key, asked_at, sender, text) VALUES (?, ?, ?, ?)',
-                (key, self._gate._clock(), sender, text))
-        return cursor.rowcount == 1
+        """Queue one question for the owner, unless the same request (`key`) is still waiting for them.
+        `text` is shown as plain text, without control characters and cut short."""
+        with self._store.transaction() as db:
+            if db.execute('SELECT 1 FROM owner_questions WHERE key = ? AND answered_at IS NULL', (key,)).fetchone():
+                return False
+            db.execute('INSERT INTO owner_questions (key, asked_at, sender, text) VALUES (?, ?, ?, ?)',
+                       (key, self._store.clock(), sender, _plain(text)))
+            self._store.audit(db, 'asked_owner', recipient=sender, detail=key.split('\n')[-1])
+        return True
 
     def answer(self, original, intent):
         """Answer `original` with `intent`, through the gate. Returns the Decision."""
-        return self._gate.send(self._client, intent, reply_to=original)[0]
+        return self._hca.send(intent, reply_to=original)[0]
 
     def handle_recall(self, envelope):
-        """Honour a recall request or record a recall report. True if `envelope` was one of them."""
+        """Honour a recall request or take a recall report. True if `envelope` was one of them."""
         try:
             message = json.loads(envelope.body)
         except (ValueError, UnicodeDecodeError):
             return False
-        if not isinstance(message, dict) or message.get('v') != 1:
-            return False
-        kind, category = message.get('type'), message.get('category')
-        if kind not in (RECALL_REQUEST, RECALL_REPORT):
+        if not isinstance(message, dict) or message.get('v') != 1 \
+                or message.get('type') not in (RECALL_REQUEST, RECALL_REPORT):
             return False
         try:
-            category = Label.from_json({'category': category}).category
+            category = Label.from_json({'category': message.get('category')}).category
         except EnvelopeError:
-            return False
-        gate = self._gate
-        if kind == RECALL_REQUEST:
-            with gate._lock:
-                deleted = gate._db.execute('DELETE FROM foreign_messages WHERE sender = ? AND category = ?',
-                                           (envelope.sender, category.name.lower())).rowcount
-            report = json.dumps({'type': RECALL_REPORT, 'v': 1, 'category': category.name.lower(),
-                                 'deleted': deleted})
-            self._client.reply(envelope, envelope.sender, report, label=gate._protocol_label(Source.SENSED))
-            gate._audit('recall_honoured', recipient=envelope.sender, category=category,
-                        detail=f'deleted {deleted} message(s) from {envelope.sender}')
+            return True
+        if message['type'] == RECALL_REQUEST:
+            self._honour(envelope, category)
         else:
-            deleted = message.get('deleted')
-            with gate._lock:
-                gate._db.execute("UPDATE grants SET recall = 'confirmed' WHERE recipient = ? AND category = ?"
-                                 " AND recall = 'requested'", (envelope.sender, category.name.lower()))
-            gate._audit('recall_confirmed', recipient=envelope.sender, category=category,
-                        detail=f'{envelope.sender} deleted {deleted} message(s)')
+            self._take_report(envelope, category, message)
         return True
+
+    def _honour(self, request, category):
+        store, name = self._store, category.name.lower()
+        with store.transaction() as db:
+            done = db.execute('SELECT deleted FROM recalls_honoured WHERE request_id = ?', (request.id,)).fetchone()
+            if done:
+                deleted = done['deleted']
+            else:
+                deleted = db.execute('DELETE FROM foreign_messages WHERE sender = ? AND category = ?',
+                                     (request.sender, name)).rowcount
+                db.execute('INSERT INTO recalls_honoured (request_id, sender, category, before, deleted, at)'
+                           ' VALUES (?, ?, ?, ?, ?, ?)',
+                           (request.id, request.sender, name, request.created_at, deleted, store.clock()))
+                store.audit(db, 'recall_honoured', recipient=request.sender, category=category,
+                            message_id=request.id, detail=f'deleted {deleted} message(s) from {request.sender}')
+        report = json.dumps({'type': RECALL_REPORT, 'v': 1, 'category': name, 'request': request.id,
+                             'deleted': deleted})
+        self._hca._client.reply(request, request.sender, report, label=store.label(Source.SENSED))
+
+    def _take_report(self, report, category, message):
+        deleted, request_id = message.get('deleted'), message.get('request')
+        if isinstance(deleted, bool) or not isinstance(deleted, int) or not 0 <= deleted <= MAX_REPORTED_DELETIONS \
+                or not isinstance(request_id, str):
+            return
+        store = self._store
+        with store.transaction() as db:
+            row = db.execute('SELECT id FROM grants WHERE recall = ? AND recall_request = ? AND recipient = ?'
+                             ' AND category = ?', (REQUESTED, request_id, report.sender, category.name.lower())).fetchone()
+            if row is None:
+                return
+            db.execute('UPDATE grants SET recall = ? WHERE id = ?', (CONFIRMED, row['id']))
+            store.audit(db, 'recall_confirmed', recipient=report.sender, category=category, grant_id=row['id'],
+                        message_id=request_id, detail=f'{report.sender} deleted {deleted} message(s)')
 
 
 def _grant(row):
     return Grant(row['id'], row['recipient'], Category[row['category'].upper()], row['purpose'],
                  frozenset(json.loads(row['subjects'])), frozenset(json.loads(row['consented_by'])),
-                 row['created_at'], row['expires_at'], row['revoked_at'], row['recall'])
-
+                 row['created_at'], row['expires_at'], row['revoked_at'], row['recall'], row['recall_request'])

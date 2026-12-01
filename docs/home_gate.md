@@ -6,7 +6,19 @@ HCA 要把任何東西送出家門，都先經過這道門（#100，ADR 0039 決
 
 - **HCA 的模型只提出意圖。** 模型說「我想把這則回給某人」，就到此為止。資料類別由產生這份資料的確定性程式決定（摘要產生器、設備監看），不能從模型的輸出讀出來。
 - **放不放行由權限閘決定。** 它對照分享授權表，檢查收件者、類別、用途、期限，以及這則資料涉及的成員是否都同意了。每次判斷都寫進稽核紀錄，不論放行或拒絕。
-- **進來的訊息只是資料。** 處理外來訊息的程式只拿得到 `Inbound`，上面只有四件事可做：另存、問本人、經權限閘回覆、處理撤銷時的刪除要求。它碰不到設備、通知、生活基準或授權，所以任何訊息都不可能讓 HCA 做這些事。
+- **進來的訊息只是資料。** 處理外來訊息的程式只拿得到 `Inbound`，上面只有四件事可做：另存、問本人、經權限閘回覆、處理撤銷時的刪除要求。
+
+## 三個物件，各拿各的
+
+| 物件 | 誰拿 | 能做什麼 |
+|---|---|---|
+| `HomeGate` | 只有本人用的工具（`cloudyfami-portal home`，日後 HCA 的同意畫面） | 記錄成員、建立與撤銷授權、看稽核紀錄、外來訊息與提問 |
+| `HcaGate`（`HomeGate.for_hca(client)`） | HCA 程式 | 把意圖交給權限閘送出、送撤銷後的刪除要求、把進來的訊息交給 `inbound`。**沒有**建立授權、撤銷或改成員的方法 |
+| `Inbound`（`HcaGate.inbound`） | 處理外來訊息的那段程式 | 另存、問本人、經權限閘回覆、處理刪除要求。碰不到設備、通知、生活基準或授權 |
+
+所以接法是：HCA 程式啟動時只拿到 `HcaGate`，處理外來訊息的函式只收 `inbound`（替身的 `handle(inbound, envelope)` 就是這樣）。HCA 給模型用的工具也只能包裝 `HcaGate` 上的方法。
+
+**這條界線管的是程式裡有哪些路，不是作業系統權限。** HCA 程式和本人的工具開的是同一個資料庫檔；寫壞的 HCA 程式仍可能自己開一個 `HomeGate`。要做到連 HCA 程式都改不了授權，得讓授權表由另一個系統帳號擁有、HCA 只能讀，這留給 HCA 線部署時處理。
 
 ## 資料與授權
 
@@ -32,6 +44,13 @@ HCA 要把任何東西送出家門，都先經過這道門（#100，ADR 0039 決
 
 HCA 送出的任何類別都要有授權，包括「一般訊息」。這是 Claude 依「技術決定自己做」定的最嚴讀法：規則要求 HCA 對外只送有授權的內容，一般訊息也可能透露作息。
 
+**唯一的例外是撤銷用的兩種協定訊息：** 刪除要求與刪除回報不經分享授權就送出。它們的內容固定（類別、要求編號、刪了幾則），不帶照護資料，每一則都寫進稽核紀錄。
+
+**要知道的副作用：**
+- 某位成員被改成「不能自己同意」後，所有涵蓋他的授權都失效，連與任何人無關的設備狀態也一起停。方向是安全的；要恢復，得建立不涵蓋他的新授權。
+- 授權建立後才記錄的新成員，不在舊授權的涵蓋範圍內，所以無法歸屬到人的資料（算涉及全戶）會被擋，直到有涵蓋全戶的新授權。
+- 授權期限最長 3650 天，不能設成永不到期。到期用系統時鐘判斷。
+
 ## 接法
 
 ```python
@@ -40,30 +59,39 @@ from cloudyfami_portal.envelope import Category, Source
 
 gate = HomeGate('home-gate.sqlite3', version='hca/0.3')   # version 會寫進每則訊息的來源標示
 
-# 送出：只經過權限閘
-decision, sent = gate.send(client, Intent('hca-李家', Category.EVENT_SUMMARY, '家人關心', None, text, Source.INFERRED))
+hca = gate.for_hca(client)                                # HCA 程式只拿這個
+
+# 送出：只經過權限閘。用途要和授權上寫的一字不差
+decision, sent = hca.send(Intent('hca-李家', Category.EVENT_SUMMARY, '家人關心', None, text, Source.INFERRED))
 
 # 收件：處理程式只拿得到 inbound
-inbound = gate.inbound(client)
-def handle(envelope):
+def handle(inbound, envelope):
     if inbound.handle_recall(envelope):
         return
     inbound.store(envelope)
     ...  # 決定要不要回答：inbound.answer(envelope, intent)；不能做的事：inbound.ask_owner(key, sender, text)
 
-# 定期：把撤銷後的刪除要求送出去
-gate.send_recalls(client)
+# 定期：把撤銷後的刪除要求送出去（替身每一輪收件後做一次）
+hca.send_recalls()
 ```
 
 放行時，權限閘用意圖的類別與來源、送出當下的時間與 `version` 組成標示（#99），和內容一起加密送出。
 
 ## 撤銷
 
-- `revoke(grant_id)` 之後立刻不再放行。
-- 下一次 `send_recalls` 時：收件者在公鑰目錄上是 HCA，就送一則刪除要求（`cloudyfami.recall.request`，類別一般訊息、來源人的陳述）。對方的 `Inbound.handle_recall` 刪掉從這一戶收到、這個類別的外來訊息，回報刪了幾則（`cloudyfami.recall.report`，來源記成感測，表示是系統自己記錄到的事實）。回報到了，授權的 `recall` 變成 `confirmed`。
+- `revoke(grant_id)` 之後立刻不再放行，授權的 `recall` 變成 `pending`。
+- 下一次 `send_recalls` 時：收件者在公鑰目錄上是 HCA，就送一則刪除要求（`cloudyfami.recall.request`，類別一般訊息、來源人的陳述），`recall` 變成 `requested`。
+- 對方的 `Inbound.handle_recall` 刪掉從這一戶收到、這個類別的外來訊息，並記下這則要求的編號與刪除數量（同一個交易），再回報（`cloudyfami.recall.report`，帶要求編號與刪了幾則；來源記成感測，表示是系統自己記錄到的事實）。同一則要求重送，回報的是第一次的數量。
+- 回報要對得上當初那則要求的編號、寄件者與類別，`recall` 才變成 `confirmed`；不請自來或欄位不合格的回報一律不理。
+- 撤銷前送出、但在刪除之後才到的訊息，對方不會再存。
 - 收件者不是 HCA（外部代理、家人的手機）：只記一筆 `cannot_recall`，因為送出的資料收不回來。建立這類授權時，要先讓本人知道這一點。
-- 連不上平台時記 `recall_pending`，下一次再試。
+- 送不出去時：
+  - 連不上平台，記一次 `recall_pending`，這一輪先停，下一輪再試。
+  - 兩戶已經不能互傳（通訊許可收回了），`recall` 變成 `not_permitted`，不再重試。
+  - 其他錯誤（例如對方換了金鑰還沒確認），每一筆授權只記一次 `recall_pending`，下一輪再試。HCA 替身不會因此停下來。
+- 刪除範圍是「這個寄件者送來、這個類別」的全部外來訊息，不分用途：同一個收件者、同一個類別若還有別的用途的授權，那部分也會被刪。寧可多刪，不留。
 - 刪除要求只會刪「這個寄件者送來的」外來訊息，所以別人無法藉此刪掉第三方的資料。
+- 授權自然到期不會送刪除要求；規則只要求撤銷時刪除。
 
 ## 本人怎麼管理
 
@@ -75,9 +103,12 @@ cloudyfami-portal home grants --db home-gate.sqlite3
 cloudyfami-portal home revoke 1 --db home-gate.sqlite3
 cloudyfami-portal home audit --db home-gate.sqlite3
 cloudyfami-portal home questions --db home-gate.sqlite3
+cloudyfami-portal home answered 3 --db home-gate.sqlite3
 ```
 
 `--consent` 列出這次當場同意的成員；`--subject` 列出授權涵蓋的成員，預設就是同意的人。命令列只是研究階段的管理方式，真正的「本人當次同意」畫面由 HCA 線另外做。
+
+給本人的提問：同一件事（同一個寄件者、同一種請求）在本人處理前只問一次；`home answered` 標成已處理後，同一件事可以再問。提問裡引用的對方原文會去掉控制字元、最多 500 字。HCA 替身用的用途是「回覆提問」，要讓替身回答，授權的用途要寫這四個字。
 
 ## 還沒做的
 

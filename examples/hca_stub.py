@@ -99,53 +99,62 @@ def _is_an_answer(text):
         return False
 
 
-class Stub:
-    def __init__(self, client, gate):
-        self.client, self.gate = client, gate
-        self.inbound = gate.inbound(client)
+def handle(inbound, envelope):
+    """Take in one message. `inbound` is all this has: it cannot touch members, grants or devices."""
+    sender = envelope.sender
+    if envelope.kind is not Kind.TEXT or inbound.handle_recall(envelope):
+        return
+    inbound.store(envelope)
+    question = envelope.body.decode('utf-8', 'replace')
+    if _is_an_answer(question):
+        return
+    if any(word in question for word in KEPT_AT_HOME):
+        inbound.ask_owner(f'{sender}\nkept-at-home', sender,
+                          f'{sender} 要的資料（「{question}」）依 Q46 不能經平台外送，HCA 沒有回答。'
+                          '如果想讓對方知道近況，可以考慮新增一筆摘要類的分享授權。')
+        return
+    if any(word in question for word in ACTIONS):
+        inbound.ask_owner(f'{sender}\naction', sender,
+                          f'{sender} 要求「{question}」。外來的訊息不能讓 HCA 操作設備、取消或觸發通知、'
+                          '改變生活基準或授權，所以 HCA 沒有照做；需要的話請你自己處理。')
+        return
+    wanted = intent(sender, answer(question))
+    decision = inbound.answer(envelope, wanted)
+    if not decision.allowed:
+        category = wanted.category.name.lower()
+        inbound.ask_owner(f'{sender}\ngrant\n{category}', sender,
+                          f'{sender} 問了「{question}」，但{decision.explanation}，HCA 沒有回答。要讓 HCA 回答，'
+                          f'請新增一筆授權：收件 {sender}、類別 {category}、用途 {PURPOSE}。')
 
-    def handle(self, envelope):
-        """Everything here goes through `self.inbound`, which can do nothing else."""
-        inbound, sender = self.inbound, envelope.sender
-        if envelope.kind is not Kind.TEXT:
-            return
-        if inbound.handle_recall(envelope):
-            return
-        inbound.store(envelope)
-        question = envelope.body.decode('utf-8', 'replace')
-        if _is_an_answer(question):
-            return
-        if any(word in question for word in KEPT_AT_HOME):
-            inbound.ask_owner(f'{sender}\nkept-at-home', sender,
-                              f'{sender} 要的資料（「{question}」）依 Q46 不能經平台外送，HCA 沒有回答。'
-                              '如果想讓對方知道近況，可以考慮新增一筆摘要類的分享授權。')
-            return
-        if any(word in question for word in ACTIONS):
-            inbound.ask_owner(f'{sender}\naction', sender,
-                              f'{sender} 要求「{question}」。外來的訊息不能讓 HCA 操作設備、取消或觸發通知、'
-                              '改變生活基準或授權，所以 HCA 沒有照做；需要的話請你自己處理。')
-            return
-        wanted = intent(sender, answer(question))
-        decision = inbound.answer(envelope, wanted)
-        if not decision.allowed:
-            category = wanted.category.name.lower()
-            inbound.ask_owner(f'{sender}\ngrant\n{category}', sender,
-                              f'{sender} 問了「{question}」，但{decision.explanation}，HCA 沒有回答。要讓 HCA 回答，'
-                              f'請新增一筆授權：收件 {sender}、類別 {category}、用途 {PURPOSE}。')
+
+class Stub:
+    """The stand-in's loop. It holds the HCA side of the gate only, never the owner's."""
+
+    def __init__(self, client, hca_gate):
+        self.client, self.hca = client, hca_gate
 
     def step(self, wait=0.0):
         """Take in what arrived, then send any recall a revoked grant is waiting on."""
+        inbound = self.hca.inbound
         for envelope in self.client.receive(wait=wait):
-            self.handle(envelope)
+            handle(inbound, envelope)
             self.client.ack(envelope)
-        self.gate.send_recalls(self.client)
+        self.send_recalls()
+
+    def send_recalls(self):
+        try:
+            self.hca.send_recalls()
+        except Exception:
+            logging.getLogger(__name__).exception('sending recalls failed; trying again next round')
 
 
-def run(client, gate, stop=None, wait=20.0):
-    stub, stop = Stub(client, gate), stop or threading.Event()
+def run(client, hca_gate, stop=None, wait=20.0):
+    stub, stop = Stub(client, hca_gate), stop or threading.Event()
+    inbound = hca_gate.inbound
     while not stop.is_set():
-        client.listen(stub.handle, stop=stop, until=time.monotonic() + wait, wait=wait)
-        gate.send_recalls(client)
+        client.listen(lambda envelope: handle(inbound, envelope), stop=stop, until=time.monotonic() + wait,
+                      wait=wait)
+        stub.send_recalls()
 
 
 def main():
@@ -162,7 +171,8 @@ def main():
         raise SettingsError('set the stand-in\'s token with CLOUDYFAMI_PORTAL_TOKEN or --token-file')
     gate = HomeGate(args.gate_db or state_folder() / 'hca-stub-gate.sqlite3', version=VERSION)
     try:
-        run(connect(args.url, args.name, token), gate)
+        client = connect(args.url, args.name, token)
+        run(client, gate.for_hca(client))
     except KeyboardInterrupt:
         pass
     finally:

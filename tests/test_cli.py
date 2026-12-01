@@ -359,4 +359,8 @@ def test_the_owner_records_members_and_grants_and_reads_the_audit_from_the_comma
     grant = json.loads(made.stdout)
     assert grant['subjects'] == ['王一'] and grant['revoked_at'] is None
     assert json.loads(home('revoke', str(grant['id'])).stdout)['recall'] == 'pending'
-    assert [json.loads(line)['event'] for line in home('audit').stdout.splitlines()] == ['granted', 'revoked']
+    assert [json.loads(line)['event'] for line in home('audit').stdout.splitlines()] == [
+        'member', 'member', 'granted', 'revoked']
+    endless = home('grant', 'hca-李家', '--category', 'event_summary', '--purpose', '家人關心', '--days', 'inf',
+                   '--consent', '王一')
+    assert endless.returncode == 2 and '3650 days' in endless.stderr

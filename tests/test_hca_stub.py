@@ -28,7 +28,8 @@ def portal(tmp_path):
     gate.set_member('甲')
     for category in Category:
         gate.grant('openclaw', category, hca_stub.PURPOSE, time.time() + 3600, subjects={'甲'}, consented_by={'甲'})
-    worker = threading.Thread(target=hca_stub.run, args=(accounts.client('hca-替身'), gate, stop, 1.0))
+    client = accounts.client('hca-替身')
+    worker = threading.Thread(target=hca_stub.run, args=(client, gate.for_hca(client), stop, 1.0))
     worker.start()
     yield accounts
     stop.set()

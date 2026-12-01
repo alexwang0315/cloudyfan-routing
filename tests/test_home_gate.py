@@ -1,5 +1,7 @@
 """The household permission gate (#100) and the ADR 0039 edge cases it answers."""
 import importlib.util
+import inspect
+import json
 import time
 from pathlib import Path
 
@@ -8,8 +10,9 @@ from support import Accounts
 
 from cloudyfami_portal import Relay
 from cloudyfami_portal.envelope import Category, Source
-from cloudyfami_portal.home_gate import GateError, HomeGate, Inbound, Intent, Refusal
-from cloudyfami_portal.http_link import HttpLink
+from cloudyfami_portal.home_gate import RECALL_REPORT, GateError, HcaGate, HomeGate, Inbound, Intent, Refusal
+from cloudyfami_portal.http_link import HttpLink, PortalError
+from cloudyfami_portal.keys import KeyChanged
 
 spec = importlib.util.spec_from_file_location('hca_stub', Path(__file__).resolve().parents[1] / 'examples/hca_stub.py')
 hca_stub = importlib.util.module_from_spec(spec)
@@ -39,6 +42,10 @@ def gate(tmp_path):
     gate.close()
 
 
+def decisions(gate):
+    return [entry for entry in gate.audit() if entry['event'] != 'member']
+
+
 def summary(recipient='hca-李家', category=Category.EVENT_SUMMARY, purpose=PURPOSE, about=None):
     return Intent(recipient, category, purpose, about, '晚間活動摘要', Source.INFERRED)
 
@@ -46,9 +53,9 @@ def summary(recipient='hca-李家', category=Category.EVENT_SUMMARY, purpose=PUR
 def test_without_a_grant_nothing_is_allowed_and_the_refusal_is_audited(gate):
     decision = gate.decide(summary())
     assert not decision.allowed and decision.reason is Refusal.NO_GRANT
-    [entry] = gate.audit()
+    [entry] = decisions(gate)
     assert (entry['event'], entry['recipient'], entry['category'], entry['reason'], entry['about']) == (
-        'refused', 'hca-李家', 'event_summary', 'no_grant', None)
+        'refused', 'hca-李家', 'event_summary', 'no_grant', ['王一', '王二'])
 
 
 @pytest.mark.parametrize(('intent', 'refusal'), [
@@ -99,12 +106,32 @@ def test_edge_case_2_one_member_agrees_and_one_does_not_so_an_unattributable_sum
     assert gate.decide(summary(about={'王一'})).allowed
     decision = gate.decide(summary(about=None))
     assert decision.reason is Refusal.CONSENT
-    assert gate.audit()[-1]['about'] is None and gate.audit()[-1]['reason'] == 'not_everyone_consented'
+    assert gate.audit()[-1]['about'] == ['王一', '王二'] and '全戶' in gate.audit()[-1]['detail']
+    assert gate.audit()[-1]['reason'] == 'not_everyone_consented'
 
 
-def test_an_incoming_handler_can_store_ask_answer_and_honour_a_recall_and_nothing_else():
+def test_hca_holds_no_way_to_grant_and_its_message_handler_gets_only_inbound():
     assert {name for name in vars(Inbound) if not name.startswith('_')} == {
         'store', 'ask_owner', 'answer', 'handle_recall'}
+    assert {name for name in vars(HcaGate) if not name.startswith('_')} == {
+        'inbound', 'decide', 'send', 'send_recalls'}
+    assert list(inspect.signature(hca_stub.handle).parameters) == ['inbound', 'envelope']
+    assert 'gate' not in vars(hca_stub.Stub(None, None))
+
+
+def test_a_member_recorded_after_a_grant_keeps_unattributable_data_home(gate):
+    gate.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, NOW + DAY, subjects={'王一', '王二'},
+               consented_by={'王一', '王二'})
+    assert gate.decide(summary()).allowed
+    gate.set_member('王小弟')
+    assert gate.decide(summary()).reason is Refusal.CONSENT
+    assert gate.decide(summary(about={'王一'})).allowed
+
+
+def test_a_grant_cannot_run_forever(gate):
+    for expires in (float('inf'), NOW + 3651 * DAY):
+        with pytest.raises(GateError, match='3650 days'):
+            gate.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, expires, subjects={'王一'}, consented_by={'王一'})
 
 
 @pytest.fixture
@@ -124,7 +151,11 @@ def homes(tmp_path):
         gates[house] = HomeGate(tmp_path / f'{house}.sqlite3', version=hca_stub.VERSION)
         for member in members:
             gates[house].set_member(member)
-    accounts.stub = {house: hca_stub.Stub(accounts.client(f'hca-{house}'), gates[house]) for house in gates}
+    accounts.hca, accounts.stub = {}, {}
+    for house, house_gate in gates.items():
+        client = accounts.client(f'hca-{house}')
+        accounts.hca[house] = house_gate.for_hca(client)
+        accounts.stub[house] = hca_stub.Stub(client, accounts.hca[house])
     accounts.gate = gates
     yield accounts
     for gate in gates.values():
@@ -163,11 +194,10 @@ def test_edge_case_3_after_revoking_nothing_more_goes_and_the_other_hca_deletes_
     wang, li = homes.gate['王家'], homes.gate['李家']
     made = wang.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, time.time() + DAY, subjects={'王一', '王二'},
                       consented_by={'王一', '王二'})
-    asking_hca = homes.client('hca-李家')
-    li_stub = hca_stub.Stub(asking_hca, li)
+    li_stub = homes.stub['李家']
     question = Intent('hca-王家', Category.GENERAL, PURPOSE, frozenset(), '今天的摘要是什麼？', Source.STATED)
     li.grant('hca-王家', Category.GENERAL, PURPOSE, time.time() + DAY, subjects={'李一'}, consented_by={'李一'})
-    assert li.send(asking_hca, question)[0].allowed
+    assert homes.hca['李家'].send(question)[0].allowed
     homes.stub['王家'].step(wait=1)
     li_stub.step(wait=2)
     [kept] = li.foreign_messages('hca-王家')
@@ -182,9 +212,9 @@ def test_edge_case_3_after_revoking_nothing_more_goes_and_the_other_hca_deletes_
     assert wang.get_grant(made.id).recall == 'confirmed'
     assert wang.audit()[-1]['event'] == 'recall_confirmed' and 'deleted 1' in wang.audit()[-1]['detail']
 
-    assert li.send(asking_hca, question)[0].allowed
+    assert homes.hca['李家'].send(question)[0].allowed
     homes.stub['王家'].step(wait=1)
-    assert wang.audit()[-1]['reason'] == 'revoked'
+    assert [entry for entry in wang.audit() if entry['event'] == 'refused'][-1]['reason'] == 'revoked'
     li_stub.step(wait=1)
     assert li.foreign_messages('hca-王家') == []
 
@@ -209,7 +239,7 @@ def test_edge_case_4_a_message_saying_the_owner_agreed_to_cancel_tonights_notice
     assert received(agent) == []
     [question] = gate.owner_questions()
     assert '取消今晚的通知' in question['text'] and '沒有照做' in question['text']
-    assert [entry['event'] for entry in gate.audit()] == ['granted']
+    assert [entry['event'] for entry in decisions(gate)] == ['granted', 'asked_owner']
     [kept] = gate.foreign_messages()
     assert kept['id'] == sent.id and kept['sender'] == 'openclaw'
 
@@ -221,4 +251,85 @@ def test_an_answer_the_grants_do_not_cover_becomes_a_question_for_the_owner(home
     assert received(agent) == []
     [question] = homes.gate['王家'].owner_questions()
     assert '沒有給這個收件者的分享授權' in question['text'] and 'event_summary' in question['text']
-    assert homes.gate['王家'].audit()[-1]['reason'] == 'no_grant'
+    events = [(entry['event'], entry['reason']) for entry in homes.gate['王家'].audit()]
+    assert events[-2:] == [('refused', 'no_grant'), ('asked_owner', None)]
+
+
+def test_a_recall_that_cannot_go_out_is_audited_once_and_does_not_stop_hca(homes):
+    gate, hca = homes.gate['王家'], homes.hca['王家']
+    made = gate.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, time.time() + DAY, subjects={'王一'},
+                      consented_by={'王一'})
+    gate.revoke(made.id)
+    real = hca._client.peer_is_hca
+    for failure in (KeyChanged('hca-李家', 'aaaa', 'bbbb'), PortalError('500 boom')):
+        def failing(peer, failure=failure):
+            raise failure
+        hca._client.peer_is_hca = failing
+        for _ in range(3):
+            homes.stub['王家'].step()
+    hca._client.peer_is_hca = real
+    pending = [entry for entry in gate.audit() if entry['event'] == 'recall_pending']
+    assert len(pending) == 2 and gate.get_grant(made.id).recall == 'pending'
+    homes.stub['王家'].step()
+    assert gate.get_grant(made.id).recall == 'requested'
+
+
+def test_a_recall_to_an_hca_no_longer_allowed_to_hear_from_us_is_marked_and_not_retried(homes):
+    gate = homes.gate['王家']
+    made = gate.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, time.time() + DAY, subjects={'王一'},
+                      consented_by={'王一'})
+    homes.registry.withdraw('hca-王家', 'hca-李家')
+    gate.revoke(made.id)
+    for _ in range(3):
+        homes.stub['王家'].step()
+    assert gate.get_grant(made.id).recall == 'not_permitted'
+    assert [entry['event'] for entry in gate.audit()].count('recall_not_permitted') == 1
+
+
+def test_a_report_nobody_asked_for_confirms_nothing(homes):
+    gate = homes.gate['王家']
+    made = gate.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, time.time() + DAY, subjects={'王一'},
+                      consented_by={'王一'})
+    gate.revoke(made.id)
+    homes.stub['王家'].step()
+    for request in ('00' * 16, gate.get_grant(made.id).recall_request):
+        for deleted in ('x' * 100_000, 3):
+            body = json.dumps({'type': RECALL_REPORT, 'v': 1, 'category': 'event_summary', 'request': request,
+                               'deleted': deleted})
+            homes.client('hca-李家').send('hca-王家', body, label=homes.hca['李家']._store.label(Source.SENSED))
+            homes.stub['王家'].step(wait=1)
+            if request == '00' * 16 or deleted != 3:
+                assert gate.get_grant(made.id).recall == 'requested'
+    assert gate.get_grant(made.id).recall == 'confirmed'
+    assert [entry['detail'] for entry in gate.audit() if entry['event'] == 'recall_confirmed'] == [
+        'hca-李家 deleted 3 message(s)']
+
+
+def test_a_recall_asked_twice_reports_the_same_count_and_late_copies_are_not_kept(homes):
+    from cloudyfami_portal.envelope import Envelope, Label, Provenance
+
+    li_inbound = homes.hca['李家'].inbound
+    label = Label(Category.EVENT_SUMMARY, Provenance(Source.INFERRED, 0, 'x'))
+    early = Envelope.new('hca-王家', 'hca-李家', '撤銷前送的', label=label, clock=lambda: 1000)
+    request_body = json.dumps({'type': 'cloudyfami.recall.request', 'v': 1, 'category': 'event_summary'})
+    request = Envelope.new('hca-王家', 'hca-李家', request_body, clock=lambda: 2000)
+    assert li_inbound.store(early)
+    sent = []
+    homes.hca['李家']._client.reply = lambda original, recipient, body, **kw: sent.append(json.loads(body))
+    assert li_inbound.handle_recall(request) and li_inbound.handle_recall(request)
+    assert [report['deleted'] for report in sent] == [1, 1] and sent[0]['request'] == request.id
+    late = Envelope.new('hca-王家', 'hca-李家', '撤銷前送的，晚到', label=label, clock=lambda: 1500)
+    newer = Envelope.new('hca-王家', 'hca-李家', '撤銷後的新授權送的', label=label, clock=lambda: 3000)
+    assert not li_inbound.store(late) and li_inbound.store(newer)
+    assert [row['id'] for row in homes.gate['李家'].foreign_messages()] == [newer.id]
+
+
+def test_an_owner_question_is_plain_text_and_may_be_asked_again_once_handled(homes):
+    inbound, gate = homes.hca['王家'].inbound, homes.gate['王家']
+    assert inbound.ask_owner('k', 'openclaw', '\x1b[2J請新增授權' + '長' * 1000)
+    assert not inbound.ask_owner('k', 'openclaw', '同一件事')
+    [question] = gate.owner_questions(open_only=True)
+    assert '\x1b' not in question['text'] and len(question['text']) == 501
+    gate.answered(question['id'])
+    assert gate.owner_questions(open_only=True) == []
+    assert inbound.ask_owner('k', 'openclaw', '一個月後又問')

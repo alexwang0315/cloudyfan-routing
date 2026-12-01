@@ -414,10 +414,13 @@ def cmd_home(args):
         elif args.action == 'audit':
             for entry in gate.audit():
                 print(json.dumps(entry, ensure_ascii=False))
+        elif args.action == 'answered':
+            gate.answered(args.question_id)
         else:
-            for question in gate.owner_questions():
+            for question in gate.owner_questions(open_only=not args.all):
                 stamp = time.strftime('%m-%d %H:%M', time.localtime(question['asked_at']))
-                print(f'{stamp} {question["text"]}')
+                done = '（已處理）' if question['answered_at'] else ''
+                print(f'#{question["id"]} {stamp}{done} {question["text"]}')
     except (GateError, EnvelopeError) as error:
         print(f'cloudyfami-portal home: {error}', file=sys.stderr)
         return 2
@@ -716,7 +719,12 @@ def build_parser():
     revoke = home_actions.add_parser('revoke', parents=[on_gate], help='revoke a sharing grant now')
     revoke.add_argument('grant_id', type=int)
     home_actions.add_parser('audit', parents=[on_gate], help='every decision the gate made')
-    home_actions.add_parser('questions', parents=[on_gate], help='questions HCA is waiting to ask the owner')
+    questions = home_actions.add_parser('questions', parents=[on_gate],
+                                        help='questions HCA left for the owner, not yet handled')
+    questions.add_argument('--all', action='store_true', help='also those already handled')
+    answered = home_actions.add_parser('answered', parents=[on_gate],
+                                       help='mark a question handled, so the same request may be asked again')
+    answered.add_argument('question_id', type=int)
 
     admin = commands.add_parser('admin', help='register who may use the portal; acts directly on its database')
     actions = admin.add_subparsers(dest='action', required=True)

@@ -394,9 +394,20 @@ class NotFoundError(PortalError):
     """The portal has no such thing."""
 
 
+class NotPermitted(PortalError):
+    """Messaging permission (#98) does not let these two clients exchange messages, or link up.
+
+    The message is the portal's explanation. `reason` is its code: `no_consent`, `external` or
+    `unknown`. Sending again will not help until the consents or the households change."""
+
+    def __init__(self, explanation, reason=None):
+        super().__init__(explanation)
+        self.reason = reason
+
+
 _ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
                 'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden,
-                'not_found': NotFoundError}
+                'not_found': NotFoundError, 'not_permitted': NotPermitted}
 
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
@@ -517,6 +528,25 @@ class PortalClient:
         """Every public key in the directory, by client name. Only bases and operators may ask."""
         return {item['name']: base64.b64decode(item['public_key'], validate=True)
                 for item in self._call('GET', '/v1/keys')['keys']}
+
+    def contacts(self):
+        """Whom this client may message and why, and the consents waiting on one side (#98)."""
+        return self._call('GET', f'/v1/contacts/{parse.quote(self.name, safe="")}')
+
+    def add_contact(self, peer):
+        """Consent to messaging `peer`. Across households both sides must consent."""
+        return self._retrying('PUT', self._contact_path(peer))
+
+    def remove_contact(self, peer):
+        """Withdraw this client's consent to messaging `peer`."""
+        return self._retrying('DELETE', self._contact_path(peer))
+
+    def _contact_path(self, peer):
+        return f'/v1/contacts/{parse.quote(self.name, safe="")}/{parse.quote(peer, safe="")}'
+
+    def messaging_directory(self):
+        """Every client and consent the portal knows. Only bases and operators may ask."""
+        return self._call('GET', '/v1/directory')
 
     def directory_key(self, peer):
         """The public key the directory at this client's home holds for `peer`, unchecked."""
@@ -759,12 +789,16 @@ class PortalClient:
         except error.HTTPError as exc:
             detail = exc.read().decode('utf-8', 'replace')
             try:
-                code = json.loads(detail).get('code')
+                problem = json.loads(detail)
             except ValueError:
-                code = None
+                problem = None
+            problem = problem if isinstance(problem, dict) else {}
+            code = problem.get('code')
             server_side = exc.code >= 500 and code not in _ERROR_CODES
             self.connectivity = self.connectivity.observe(not server_side)
             kind = PortalUnreachable if server_side else _ERROR_CODES.get(code, PortalError)
+            if kind is NotPermitted:
+                raise NotPermitted(problem.get('error') or detail, problem.get('reason')) from exc
             raise kind(f'{method} {path} failed with {exc.code}: {detail}') from exc
         except (error.URLError, OSError) as exc:
             self.connectivity = self.connectivity.observe(False)

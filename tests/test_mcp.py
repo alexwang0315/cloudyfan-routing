@@ -67,14 +67,14 @@ def agent(portal, tmp_path):
     client.close()
 
 
-def test_handshake_negotiates_a_version_and_lists_the_four_tools(portal, tmp_path):
+def test_handshake_negotiates_a_version_and_lists_the_five_tools(portal, tmp_path):
     client = McpClient(portal, '甲', tmp_path)
     info = client.initialize()
     assert info['protocolVersion'] == '2025-06-18' and 'tools' in info['capabilities']
     assert info['serverInfo']['name'] == 'cloudyfami-portal'
     tools = client.request('tools/list')['result']['tools']
     assert {tool['name'] for tool in tools} == {
-        'portal_send', 'portal_receive', 'portal_send_file', 'portal_status'}
+        'portal_send', 'portal_receive', 'portal_send_file', 'portal_status', 'portal_contacts'}
     assert all(tool['inputSchema']['type'] == 'object' for tool in tools)
     assert client.request('ping')['result'] == {}
     client.close()
@@ -85,6 +85,24 @@ def test_an_unknown_protocol_version_gets_the_newest_supported_one(portal, tmp_p
     response = client.request('initialize', {'protocolVersion': '1999-01-01', 'capabilities': {}})
     assert response['result']['protocolVersion'] == '2025-11-25'
     client.close()
+
+
+def test_portal_contacts_lists_whom_the_agent_may_message_and_cannot_change_it(portal, tmp_path):
+    portal.token('mrc', customer=None, service=True)
+    portal.token('李一', customer='李家')
+    portal.registry.consent('李一', '甲')
+    client = McpClient(portal, '甲', tmp_path)
+    client.initialize()
+    try:
+        listing = client.call('portal_contacts')
+        assert listing['asked_me'] == ['李一'] and listing['i_asked'] == []
+        assert {'name': 'mrc', 'reason': 'service'} in listing['contacts']
+        assert {'name': '乙', 'reason': 'same_household'} in listing['contacts']
+        refused = client.request('tools/call', {'name': 'portal_add_contact', 'arguments': {'peer': '李一'}})
+        assert refused['error']['code'] == -32602
+    finally:
+        client.close()
+    assert portal.registry.own_consents() == {('李一', '甲')}
 
 
 def test_portal_send_reaches_a_command_line_listener(agent, portal):

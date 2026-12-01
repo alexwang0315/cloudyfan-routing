@@ -181,6 +181,27 @@ def test_reply_to_keeps_only_the_first_reply_to_a_message(portal):
     assert [item['text'] for item in received] == ['PONG 第一次']
 
 
+def test_contacts_lists_adds_and_removes_in_plain_words(portal):
+    portal.token('李一', customer='李家')
+    portal.token('mrc', customer=None, service=True)
+    portal.registry.consent('李一', '甲')
+    listed = cli(portal, '甲', 'contacts list')
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.splitlines() == [
+        '甲 屬於 測試戶。', '可以互傳：mrc（平台服務）、丙（同一戶）、乙（同一戶）',
+        '對方已同意、等你同意：李一（contacts add 對方 就能互傳）']
+    added = cli(portal, '甲', 'contacts add', '李一')
+    assert added.returncode == 0 and added.stdout.strip() == '已同意和 李一 互傳。現在：雙方都同意了，可以互傳'
+    assert json_lines(cli(portal, '甲', 'contacts list', '--json').stdout)[0]['contacts'][0] == {
+        'name': 'mrc', 'reason': 'service'}
+    assert {'name': '李一', 'reason': 'mutual'} in json_lines(
+        cli(portal, '甲', 'contacts list', '--json').stdout)[0]['contacts']
+    removed = cli(portal, '甲', 'contacts remove', '李一')
+    assert removed.returncode == 0 and '對方已同意，你也同意後就能互傳' in removed.stdout
+    assert cli(portal, '甲', 'contacts add').returncode != 0
+    assert cli(portal, '甲', 'contacts add', 'nobody').returncode == 2
+
+
 def admin(db, *args):
     return subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', 'admin', *args, '--db', str(db)],
                           check=False, capture_output=True, text=True, timeout=30, env=clean_env())

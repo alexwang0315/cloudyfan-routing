@@ -232,6 +232,32 @@ def cmd_clients(args):
     return 0
 
 
+REASON_TEXT = {'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
+
+
+def cmd_contacts(args):
+    client = _client(args)
+    if args.action == 'list':
+        listing = client.contacts()
+        if args.json:
+            _print(args, listing, '')
+            return 0
+        household = f'屬於 {listing["household"]}' if listing['household'] else \
+            '還沒分戶，只能和雙方都同意的對象、平台服務互傳'
+        print(f'{listing["client"]} {household}。')
+        print('可以互傳：' + ('、'.join(f'{item["name"]}（{REASON_TEXT[item["reason"]]}）'
+                                      for item in listing['contacts']) or '沒有'))
+        if listing['asked_me']:
+            print(f'對方已同意、等你同意：{"、".join(listing["asked_me"])}（contacts add 對方 就能互傳）')
+        if listing['i_asked']:
+            print(f'你已同意、等對方同意：{"、".join(listing["i_asked"])}')
+        return 0
+    reply = client.add_contact(args.peer) if args.action == 'add' else client.remove_contact(args.peer)
+    done = '已同意' if args.action == 'add' else '已收回同意'
+    _print(args, reply, f'{done}和 {args.peer} 互傳。現在：{reply["note"]}')
+    return 0
+
+
 def cmd_mcp(args):
     from .mcp_server import McpServer
 
@@ -560,6 +586,15 @@ def build_parser():
     clients = commands.add_parser('clients', help='list clients the portal has heard from')
     _client_options(clients)
 
+    contacts = commands.add_parser('contacts', help='whom this client may message; consent to a peer or '
+                                                    'withdraw it (across households both sides must consent)')
+    contact_actions = contacts.add_subparsers(dest='action', required=True)
+    _client_options(contact_actions.add_parser('list', help='whom this client may message, and who is waiting'))
+    for action, text in (('add', 'consent to messaging this peer'), ('remove', 'withdraw that consent')):
+        contact = contact_actions.add_parser(action, help=text)
+        _client_options(contact)
+        contact.add_argument('peer')
+
     mcp = commands.add_parser('mcp', help='run an MCP server on stdio for an AI agent')
     _client_options(mcp)
     mcp.add_argument('--save-dir', default='~/Downloads/cloudyfami-portal', help='where received files are written')
@@ -607,7 +642,7 @@ def build_parser():
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask, 'admin': cmd_admin, 'keys': cmd_keys}
+            'ask': cmd_ask, 'admin': cmd_admin, 'keys': cmd_keys, 'contacts': cmd_contacts}
 
 
 def main(argv=None):

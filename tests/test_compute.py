@@ -6,11 +6,12 @@ from pathlib import Path
 from urllib import error, request
 
 import pytest
+from support import Accounts
 from test_cli import cli, portal  # noqa: F401  (portal is a fixture)
 
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.compute import ComputeError, ComputeReply, ComputeRequest, ask, serve
-from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.http_link import HttpLink
 
 WORKER = Path(__file__).resolve().parents[1] / 'examples' / 'ollama_worker.py'
 
@@ -18,9 +19,12 @@ WORKER = Path(__file__).resolve().parents[1] / 'examples' / 'ollama_worker.py'
 @pytest.fixture
 def link(tmp_path):
     relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
-    link = HttpLink(relay).start()
-    yield link
+    accounts = Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
+    yield accounts
     link.stop()
+    accounts.close()
     relay.close()
 
 
@@ -31,7 +35,7 @@ def worker(link):
 
     def start(handle, name='算力'):
         stop = threading.Event()
-        thread = threading.Thread(target=serve, args=(PortalClient(link.url, name), handle),
+        thread = threading.Thread(target=serve, args=(link.client(name), handle),
                                   kwargs={'stop': stop, 'wait': 0.5}, daemon=True)
         thread.start()
         stops.append((stop, thread))
@@ -61,8 +65,8 @@ def test_requests_and_replies_keep_their_fields_and_refuse_bad_values():
 
 
 def test_ask_gets_the_answer_and_leaves_other_messages_queued(link, worker):
-    asker = PortalClient(link.url, '甲')
-    other = PortalClient(link.url, '乙').send('甲', '先放著')
+    asker = link.client('甲')
+    other = link.client('乙').send('甲', '先放著')
     worker(echo)
     reply = ask(asker, '算力', ComputeRequest('一加一'), timeout=10, poll=1)
     assert (reply.status, reply.text, reply.model) == ('ok', '答：一加一', 'test:echo')
@@ -71,7 +75,7 @@ def test_ask_gets_the_answer_and_leaves_other_messages_queued(link, worker):
 
 
 def test_a_request_the_worker_cannot_read_gets_an_error_reply(link, worker):
-    asker = PortalClient(link.url, '甲')
+    asker = link.client('甲')
     worker(echo)
     body = json.dumps({'type': 'cloudyfami.compute.request', 'v': 1, 'prompt': ''}).encode()
     sent = asker.send('算力', body)
@@ -90,7 +94,7 @@ def test_a_handler_that_fails_once_still_produces_exactly_one_reply(link, worker
         return echo(request, envelope)
 
     worker(flaky)
-    asker = PortalClient(link.url, '甲')
+    asker = link.client('甲')
     reply = ask(asker, '算力', ComputeRequest('再試一次'), timeout=15, poll=1)
     assert reply.status == 'ok' and len(calls) == 2 and calls[0] == calls[1]
     assert asker.receive(wait=1.5) == []
@@ -98,13 +102,14 @@ def test_a_handler_that_fails_once_still_produces_exactly_one_reply(link, worker
 
 def test_only_rejects_ids_that_are_not_message_ids(link):
     with pytest.raises(error.HTTPError) as raised:
-        request.urlopen(link.url + '/v1/inbox/%E7%94%B2?only=xyz')
+        request.urlopen(request.Request(link.url + '/v1/inbox/%E7%94%B2?only=xyz',
+                                        headers={'Authorization': f'Bearer {link.token("甲")}'}))
     assert raised.value.code == 400
 
 
 def test_ask_from_the_command_line(portal):  # noqa: F811
     stop = threading.Event()
-    thread = threading.Thread(target=serve, args=(PortalClient(portal, '算力'), echo),
+    thread = threading.Thread(target=serve, args=(portal.client('算力'), echo),
                               kwargs={'stop': stop, 'wait': 0.5}, daemon=True)
     thread.start()
     try:
@@ -141,7 +146,7 @@ def test_the_ollama_worker_answers_with_the_local_model_and_drops_its_thinking(l
         spec.loader.exec_module(module)
         worker(module.handler(f'http://127.0.0.1:{ollama.server_address[1]}', 'qwen2.5:3b', 'scout'))
         worker(module.handler('http://127.0.0.1:1', 'qwen2.5:3b', 'scout'), name='壞掉的算力')
-        asker = PortalClient(link.url, '甲')
+        asker = link.client('甲')
         reply = ask(asker, '算力', ComputeRequest('明天天氣？', system='用一句話', data_class='care'), timeout=10, poll=1)
         assert (reply.status, reply.text, reply.model, reply.cost_usd) == ('ok', '晴天', 'scout:qwen2.5:3b', 0.0)
         assert seen[0]['messages'] == [{'role': 'system', 'content': '用一句話'}, {'role': 'user', 'content': '明天天氣？'}]

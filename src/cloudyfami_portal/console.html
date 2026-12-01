@@ -110,6 +110,34 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
     <div id="answers" class="list" style="margin-top:10px"></div>
   </section>
 
+  <section class="wide">
+    <h2>MRC 設定 <span class="hint">付費額度與模型開關；誰都能看，只有 MRC 的管理者能改</span>
+      <button id="mrcLoad" class="ghost" style="padding:2px 10px">讀取</button></h2>
+    <div id="mrcPanel" hidden>
+      <div class="ask-grid">
+        <div>
+          <label for="mrcCap">付費總額度（美元；0 = 不用付費模型）</label>
+          <input type="text" id="mrcCap" inputmode="decimal" autocomplete="off">
+          <label for="mrcTimeout">等 Scout 本機模型幾秒，逾時才改用雲端（5～900；照護題不會改送雲端）</label>
+          <input type="text" id="mrcTimeout" inputmode="numeric" autocomplete="off">
+          <label style="display:flex;gap:6px;align-items:center;color:var(--ink);margin-top:10px">
+            <input type="checkbox" id="mrcCloud"> 允許使用雲端模型（總開關）</label>
+        </div>
+        <div>
+          <label>已花費</label>
+          <p id="mrcSpent" style="margin:0"></p>
+          <p id="mrcUpdated" class="muted" style="margin:6px 0 0"></p>
+        </div>
+      </div>
+      <label>模型</label>
+      <div class="table-wrap"><table>
+        <thead><tr><th>開啟</th><th>模型</th><th>類型</th><th>每百萬詞元價格（輸入／輸出）</th></tr></thead>
+        <tbody id="mrcModels"></tbody></table></div>
+      <div class="row"><button id="mrcSave">儲存</button></div>
+    </div>
+    <div id="mrcStatus" class="status-line"></div>
+  </section>
+
   <section>
     <h2>送出</h2>
     <div class="tabs">
@@ -403,9 +431,9 @@ function settleAnswer(message) {
   resolve(message);
   return true;
 }
-async function waitForAnswer(name, replyId) {
+async function waitForAnswer(name, replyId, timeout = ASK_TIMEOUT) {
   const arrived = new Promise((resolve) => pendingAnswers.set(replyId, resolve));
-  const deadline = Date.now() + ASK_TIMEOUT * 1000;
+  const deadline = Date.now() + timeout * 1000;
   let message = null;
   const poll = (async () => {
     while (pendingAnswers.has(replyId) && Date.now() < deadline) {
@@ -418,7 +446,7 @@ async function waitForAnswer(name, replyId) {
       }
     }
   })();
-  message = await Promise.race([arrived, poll.then(() => arrived), sleep(ASK_TIMEOUT * 1000).then(() => null)]);
+  message = await Promise.race([arrived, poll.then(() => arrived), sleep(timeout * 1000).then(() => null)]);
   pendingAnswers.delete(replyId);
   return message;
 }
@@ -461,6 +489,87 @@ async function askCompute() {
   } else {
     status.replaceChildren(chip(reply.status === 'refused' ? '不能回答' : '出錯', 'bad'));
     card.append(el('div', { class: 'text' }, reply.reason || '算力端沒有說明原因'));
+  }
+}
+
+// ---- MRC settings (a request/reply pair with the client named "mrc") ----
+const MRC = 'mrc';
+let mrcLoaded = null;  // settings as MRC last reported them; "儲存" sends only what differs
+function mrcSay(text, bad = false) {
+  const line = $('#mrcStatus'); line.textContent = text; line.className = `status-line${bad ? ' bad' : ''}`;
+}
+async function mrcRequest(request) {
+  const me = myName();
+  const body = encoder.encode(JSON.stringify({ type: 'cloudyfami.mrc.settings.request', v: 1, ...request }));
+  const id = randomId();
+  await api('POST', '/v1/messages', { id, sender: me, recipient: MRC, created_at: Math.floor(Date.now() / 1000),
+    kind: 'text', body: toBase64(body), size: body.length, sha256: await sha256(body) });
+  const message = await waitForAnswer(me, await replyId(id, MRC, me), 60);
+  if (!message) throw new Error('MRC 60 秒內沒有回覆，可能沒有在線');
+  await ack(me, message);
+  // Anyone could post a message under the predictable reply id; only one MRC itself sent counts.
+  if (message.sender !== MRC) throw new Error(`收到的回覆不是 ${MRC} 寄的（寄件者：${message.sender}），已忽略`);
+  let reply;
+  try { reply = JSON.parse(new TextDecoder().decode(fromBase64(message.body))); } catch (_) { reply = {}; }
+  if (reply.type !== 'cloudyfami.mrc.settings' || reply.request !== id) throw new Error('MRC 的回覆格式不對');
+  return reply;
+}
+function renderMrc(reply) {
+  const settings = reply.settings;
+  mrcLoaded = settings;
+  $('#mrcPanel').hidden = false;
+  $('#mrcCap').value = String(settings.spend_cap_usd);
+  $('#mrcTimeout').value = String(settings.local_timeout_s);
+  $('#mrcCloud').checked = !!settings.cloud_enabled;
+  $('#mrcSpent').textContent = `US$${reply.spent_usd}` + (reply.unknown_calls ? `（另有 ${reply.unknown_calls} 次呼叫金額不明）` : '');
+  $('#mrcUpdated').textContent = reply.updated_at ? `最後修改：${new Date(reply.updated_at).toLocaleString('zh-TW', { hour12: false })}，${reply.updated_by || '不明'}` : '';
+  $('#mrcModels').replaceChildren(...settings.models.map((model) => {
+    const box = el('input', { type: 'checkbox', 'data-address': model.address });
+    box.checked = !!model.enabled;
+    const price = model.kind === 'cloud' ? `US$${model.input_per_mtok}／US$${model.output_per_mtok}` : '免費';
+    return el('tr', {}, el('td', {}, box), el('td', { class: 'mono' }, model.address),
+      el('td', {}, model.kind === 'local' ? '家裡' : `雲端${model.tier ? `（${model.tier}）` : ''}`), el('td', {}, price));
+  }));
+  const editable = !!reply.can_edit;
+  for (const input of $('#mrcPanel').querySelectorAll('input')) input.disabled = !editable;
+  $('#mrcSave').hidden = !editable;
+  return editable;
+}
+async function loadMrc() {
+  mrcSay('讀取中…');
+  const reply = await mrcRequest({ action: 'get' });
+  if (reply.status !== 'ok') { mrcSay(`讀不到：${reply.reason || reply.status}`, true); return; }
+  const editable = renderMrc(reply);
+  mrcSay(editable ? '' : '你可以看，但只有 MRC 的管理者能修改。');
+}
+function mrcChanges() {
+  const changes = {};
+  const cap = Number($('#mrcCap').value.trim());
+  if (!Number.isFinite(cap) || cap < 0) throw new Error('付費總額度要是 0 或正數');
+  if (cap !== Number(mrcLoaded.spend_cap_usd)) changes.spend_cap_usd = cap;
+  const timeout = Number($('#mrcTimeout').value.trim());
+  if (!Number.isInteger(timeout) || timeout < 5 || timeout > 900) throw new Error('等待秒數要是 5～900 的整數');
+  if (timeout !== Number(mrcLoaded.local_timeout_s)) changes.local_timeout_s = timeout;
+  if ($('#mrcCloud').checked !== !!mrcLoaded.cloud_enabled) changes.cloud_enabled = $('#mrcCloud').checked;
+  const models = {};
+  for (const box of $('#mrcModels').querySelectorAll('input[data-address]')) {
+    const before = mrcLoaded.models.find((model) => model.address === box.dataset.address);
+    if (before && box.checked !== !!before.enabled) models[box.dataset.address] = box.checked;
+  }
+  if (Object.keys(models).length) changes.models = models;
+  return changes;
+}
+async function saveMrc() {
+  if (!mrcLoaded) throw new Error('先按「讀取」');
+  const changes = mrcChanges();
+  if (!Object.keys(changes).length) { mrcSay('沒有要改的地方。'); return; }
+  mrcSay('儲存中…');
+  const reply = await mrcRequest({ action: 'set', changes });
+  if (reply.status === 'ok') {
+    renderMrc(reply);
+    mrcSay(`已儲存：${Object.keys(changes).length} 項變更，MRC 立即生效。`);
+  } else {
+    mrcSay(`${reply.status === 'refused' ? '不允許修改' : '沒有儲存'}：${reply.reason || reply.status}`, true);
   }
 }
 
@@ -651,6 +760,12 @@ guarded($('#sendFile'), sendFile);
 guarded($('#refreshClients'), refreshClients);
 guarded($('#refreshLog'), refreshLog);
 guarded($('#lookup'), lookup);
+for (const [button, action] of [[$('#mrcLoad'), loadMrc], [$('#mrcSave'), saveMrc]]) {
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await action(); } catch (error) { mrcSay(error.message, true); } finally { button.disabled = false; }
+  });
+}
 $('#askSend').addEventListener('click', () => {
   // Several questions may be waiting at once, so the button does not stay disabled.
   $('#askStatus').textContent = '';

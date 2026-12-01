@@ -11,9 +11,11 @@ Only the two parties can compute it, so a message that opens was sealed by the n
 fingerprint is the first 8 bytes of the sha256 of a raw public key. `purpose` is b'msg' for message
 bodies and b'chunk' for file chunks.
 
-A sealed body is 0x01 | nonce (12) | AES-256-GCM ciphertext and tag (16), with the message header as
-associated data. What is sealed is the envelope's label (`Label.to_bytes`, one 0 byte for none) and then
-its body, so the label reaches only the recipient (#99). so a sealed body moved under another header does not open. The nonce is random: a
+A sealed body is VERSION | nonce (12) | AES-256-GCM ciphertext and tag (16), with the message header as
+associated data, so a sealed body moved under another header does not open. What is sealed is the
+envelope's label (`Label.to_bytes`, one 0 byte for none) and then its body, so the label reaches only
+the recipient (#99). Version 2 added the label; a version 1 body is refused rather than read with its
+first bytes taken for a label, so clients of the two versions refuse each other openly. The nonce is random: a
 reply's id is derived from the message it answers, and a handler that runs again may seal different
 text under that same id. Retries resend the envelope already sealed, byte for byte.
 
@@ -32,7 +34,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .envelope import EnvelopeError, Kind, Label, check_name
 
-VERSION = 1
+VERSION = 2
 NONCE_BYTES = 12
 TAG_BYTES = 16
 OVERHEAD = 1 + NONCE_BYTES + TAG_BYTES
@@ -88,7 +90,7 @@ class Pair:
 
 
 def header_aad(message_id, sender, recipient, created_at, kind):
-    """0x01 | id (16) | created_at (4) | kind (1) | sender length (1) | sender | recipient length (1) | recipient"""
+    """VERSION | id (16) | created_at (4) | kind (1) | sender length (1) | sender | recipient length (1) | recipient"""
     sender, recipient = check_name('sender', sender), check_name('recipient', recipient)
     return b''.join((struct.pack('>B16sIB', VERSION, message_id, created_at, kind.value),
                      bytes([len(sender)]), sender, bytes([len(recipient)]), recipient))
@@ -101,7 +103,7 @@ def seal_body(key, aad, plaintext, *, nonce=None):
 
 def open_body(key, aad, sealed):
     if len(sealed) < OVERHEAD or sealed[0] != VERSION:
-        raise SealError('not a sealed body')
+        raise SealError(f'not a sealed body of version {VERSION}')
     try:
         return AESGCM(key).decrypt(sealed[1:1 + NONCE_BYTES], sealed[1 + NONCE_BYTES:], aad)
     except InvalidTag as error:

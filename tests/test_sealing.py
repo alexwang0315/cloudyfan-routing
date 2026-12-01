@@ -29,11 +29,11 @@ ALICE = X25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
 BOB = X25519PrivateKey.from_private_bytes(bytes(range(33, 65)))
 VECTOR = Envelope(bytes(range(16)), '甲', '乙', 1_800_000_000, Kind.TEXT, '你好，乙'.encode())
 NONCE = bytes(range(100, 112))
-SEALED = bytes.fromhex('016465666768696a6b6c6d6e6fdd3e994b289af8289fcf36fdacf31c99617dec705a13f70fc89018ad87')
+SEALED = bytes.fromhex('026465666768696a6b6c6d6e6fdd3e994b289af8289fcf36fdac752f87247c8af7d58e4da6d9b518bb6d')
 LABELED = dataclasses.replace(VECTOR, label=Label(Category.EVENT_SUMMARY,
                                                   Provenance(Source.INFERRED, 1_800_000_000, 'hca/0.3')))
-SEALED_LABELED = bytes.fromhex('016465666768696a6b6c6d6e6fded94fa21f3f42af4022fd741bd36aad26d79e700c8580038beb57c5'
-                               '60990fa06e7d698f2876d152f25e')
+SEALED_LABELED = bytes.fromhex('026465666768696a6b6c6d6e6fded94fa21f3f42af4022fd741bd36aad26d79e700c8580038beb522b'
+                               '909e8062daa9408bc060a37565ca')
 
 
 def to_bob():
@@ -58,6 +58,15 @@ def test_a_label_is_sealed_inside_where_the_platform_cannot_read_it():
     assert len(SEALED_LABELED) == len(Label.to_bytes(LABELED.label)) + len(VECTOR.body) + OVERHEAD
     assert b'hca/0.3' not in sealed.body and 'label' not in sealed.to_json()
     assert open_sealed(at_bob(), sealed)[0] == LABELED
+
+
+def test_a_body_sealed_by_the_version_before_labels_is_refused_not_misread():
+    key = to_bob().key(VECTOR.message_id, MESSAGE)
+    aad = header_aad(VECTOR.message_id, VECTOR.sender, VECTOR.recipient, VECTOR.created_at, VECTOR.kind)
+    old = seal_body(key, aad, b'\x00abc')
+    old = dataclasses.replace(VECTOR, body=bytes([1]) + old[1:])
+    with pytest.raises(SealError):
+        open_sealed(at_bob(), old)
 
 
 def test_a_sealed_message_whose_label_does_not_read_is_refused():

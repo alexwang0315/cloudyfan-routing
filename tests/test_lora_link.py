@@ -185,7 +185,7 @@ def test_a_sealed_signal_crosses_lossy_air_at_most_once_and_opens(seed):
         assert open_sealed([Pair(bob, public_bytes(alice), False)], arrived)[0] == written
 
 
-def test_sealing_leaves_123_bytes_of_text_in_one_packet_between_alice_and_bob():
+def test_sealing_leaves_124_bytes_of_text_in_one_packet_between_alice_and_bob():
     pairing = Pair(X25519PrivateKey.generate(), public_bytes(X25519PrivateKey.generate()), True)
 
     def frames(size):
@@ -194,4 +194,4 @@ def test_sealing_leaves_123_bytes_of_text_in_one_packet_between_alice_and_bob():
         channel.run_until_idle()
         return len([frame for _, _, frame in channel.on_air if frame[0] == 1])
 
-    assert frames(123) == 1 and frames(124) == 2
+    assert frames(124) == 1 and frames(125) == 2

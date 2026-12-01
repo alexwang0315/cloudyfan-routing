@@ -275,6 +275,7 @@ async function replyId(originalId, sender, recipient) {
 // ---- end-to-end sealing: the same bytes as sealing.py, pinned by tests/test_sealing.py ----
 const KINDS = { text: 1, signal: 2, file: 3, transfer: 4, receipt: 5 };
 const TAG = 16;
+const SEAL_VERSION = 2;  // sealing.VERSION
 const INFO = encoder.encode('cloudyfami-portal/v1/');
 async function fingerprint(publicRaw) { return (await digest(publicRaw)).slice(0, 8); }
 const showFp = (fp) => fp.match(/.{4}/g).join(' ');
@@ -284,7 +285,7 @@ const compactFp = (text) => text.replace(/\s+/g, '').toLowerCase();
 function u64(n) { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, BigInt(n)); return out; }
 function headerAad(id, sender, recipient, createdAt, kind) {
   const fixed = new Uint8Array(22);
-  fixed[0] = 1;
+  fixed[0] = SEAL_VERSION;
   fixed.set(unhex(id), 1);
   new DataView(fixed.buffer).setUint32(17, createdAt);
   fixed[21] = KINDS[kind];
@@ -303,10 +304,10 @@ async function pairKey(pair, salt, purpose) {
 }
 async function sealBody(key, aad, plain, nonce = crypto.getRandomValues(new Uint8Array(12))) {
   const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad }, key, plain);
-  return concat(Uint8Array.of(1), nonce, new Uint8Array(box));
+  return concat(Uint8Array.of(SEAL_VERSION), nonce, new Uint8Array(box));
 }
 async function openBody(key, aad, sealed) {
-  if (sealed.length < 1 + 12 + TAG || sealed[0] !== 1) throw new Error('沒有封裝');
+  if (sealed.length < 1 + 12 + TAG || sealed[0] !== SEAL_VERSION) throw new Error('沒有封裝，或是別的版本封裝的');
   const params = { name: 'AES-GCM', iv: sealed.subarray(1, 13), additionalData: aad };
   return new Uint8Array(await crypto.subtle.decrypt(params, key, sealed.subarray(13)));
 }
@@ -386,11 +387,19 @@ const pinnedFp = (pinned) => pinned.length === 64 ? displayFp(unhex(pinned)) : s
 function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins:${me}`) || '{}'); } catch (_) { return {}; } }
 function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins:${me}`, JSON.stringify(value)); } catch (_) {} }
 const peerKeys = new Map();
+// peer -> { hca, at }. "Not an HCA" is looked up again after a minute, as in PortalClient.
 const peerIsHca = new Map();
+async function senderIsHca(peer) {
+  const known = peerIsHca.get(peer);
+  if (known && (known.hca || Date.now() - known.at < 60000)) return known.hca;
+  const record = await api('GET', `/v1/keys/${path(peer)}`);
+  peerIsHca.set(peer, { hca: record.hca === true, at: Date.now() });
+  return record.hca === true;
+}
 async function directoryKey(peer) {
   try {
     const record = await api('GET', `/v1/keys/${path(peer)}`);
-    peerIsHca.set(peer, record.hca === true);
+    peerIsHca.set(peer, { hca: record.hca === true, at: Date.now() });
     return fromBase64(record.public_key);
   } catch (error) {
     if (error.status !== 404) throw error;
@@ -472,7 +481,7 @@ function readLabel(raw) {
   if (!source || raw.length < 7) throw new Error('來源標示不認得');
   const generatedAt = new DataView(raw.buffer, raw.byteOffset + 2, 4).getUint32(0);
   const length = raw[6];
-  if (length < 1 || raw.length < 7 + length) throw new Error('來源標示的版本不完整');
+  if (length < 1 || length > 32 || raw.length < 7 + length) throw new Error('來源標示的版本不完整');
   const version = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(7, 7 + length));
   return { label: { category, provenance: { source, generated_at: generatedAt, version } }, plain: raw.subarray(7 + length) };
 }
@@ -522,7 +531,7 @@ async function openWithPeerKey(name, message) {
       return { message, refused: `打得開，但${error.message}` };
     }
   }
-  const defect = peerIsHca.get(message.sender) ? hcaDefect(message.kind, opened.label) : null;
+  const defect = await senderIsHca(message.sender) ? hcaDefect(message.kind, opened.label) : null;
   return defect ? { message, refused: defect } : opened;
 }
 

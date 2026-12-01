@@ -25,7 +25,7 @@ record of its own clients' consents match its own. Offline, it decides with the 
 from dataclasses import dataclass, field
 
 from .connectivity import Connectivity, Mode
-from .envelope import Envelope, EnvelopeError, Kind, check_name
+from .envelope import Envelope, Kind, check_name
 from .http_link import Forbidden, NotPermitted, PortalClient, PortalError, PortalUnreachable, Unauthorized
 from .lora_link import RefusedOnLink
 from .permission import Party
@@ -334,11 +334,7 @@ class Base:
                 self._record(envelope, 'refused', f'malformed file manifest: {error}')
                 return False
         else:
-            try:
-                self.relay.submit(envelope, via)
-            except EnvelopeError as error:
-                self._record(envelope, 'refused', str(error))
-                return False
+            self.relay.submit(envelope, via)
         if not self.is_local(envelope.recipient):
             self._remember_hops(envelope.message_id, hops - 1 if via == 'lora' else self.config.max_hops)
             self._record(envelope, 'relaying', via)

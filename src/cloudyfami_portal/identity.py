@@ -15,6 +15,7 @@ The registry and the key directory live in the relay's database file, each in a 
 The relay knows nothing about them.
 """
 import base64
+import dataclasses
 import hashlib
 import secrets
 import sqlite3
@@ -246,15 +247,20 @@ class Registry:
     def party(self, name):
         """The client called `name` as the permission rule sees it, or None if it is not known here.
 
-        A base knows its own clients from its registry and everyone else from its copy of the cloud's."""
+        A base knows its own clients from its registry and everyone else from its copy of the cloud's.
+        One of its own clients is an HCA if either says so: the flag is set on both sides by hand, and
+        one forgotten side must not let an HCA send files or unlabelled messages."""
         principal = self.get(name)
-        if principal is not None:
-            return principal.party if principal.role is Role.CLIENT else None
-        if not self.at_base:
+        if principal is not None and principal.role is not Role.CLIENT:
             return None
-        with self._lock:
-            row = self._db.execute('SELECT * FROM cloud_clients WHERE name = ?', (name,)).fetchone()
-        return _cloud_party(row) if row else None
+        row = None
+        if self.at_base:
+            with self._lock:
+                row = self._db.execute('SELECT * FROM cloud_clients WHERE name = ?', (name,)).fetchone()
+        if principal is None:
+            return _cloud_party(row) if row else None
+        party = principal.party
+        return dataclasses.replace(party, hca=True) if row and row['hca'] and not party.hca else party
 
     def parties(self):
         """Every client known here, by name."""

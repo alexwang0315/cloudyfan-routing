@@ -475,7 +475,10 @@ class PortalClient:
         self.keep_receipts = False
         self.refused = deque(maxlen=100)
         self._peer_keys = {}
+        # peer -> (is an HCA, monotonic time looked up). "Not an HCA" is looked up again after
+        # hca_recheck_seconds, so a peer flagged later is held to the HCA rules without a restart.
         self._peer_is_hca = {}
+        self.hca_recheck_seconds = 60.0
         self._published = False
 
     @property
@@ -575,8 +578,15 @@ class PortalClient:
             public_key = base64.b64decode(record['public_key'])
             self._keys().pin(peer, public_key)
             self._peer_keys[peer] = public_key
-            self._peer_is_hca[peer] = record.get('hca') is True
+            self._peer_is_hca[peer] = (record.get('hca') is True, time.monotonic())
         return self._peer_keys[peer]
+
+    def _sender_is_hca(self, peer):
+        is_hca, looked_up = self._peer_is_hca[peer]
+        if not is_hca and time.monotonic() - looked_up >= self.hca_recheck_seconds:
+            is_hca = self._directory_record(peer).get('hca') is True
+            self._peer_is_hca[peer] = (is_hca, time.monotonic())
+        return is_hca
 
     def _publish_once(self):
         if not self._published:
@@ -620,7 +630,7 @@ class PortalClient:
             opened = envelope
         else:
             opened = open_sealed(pairs, envelope)[0]
-        if self._peer_is_hca[envelope.sender] and (defect := hca_defect(opened.kind, opened.label)):
+        if self._sender_is_hca(envelope.sender) and (defect := hca_defect(opened.kind, opened.label)):
             raise NotCompliant(defect)
         return opened
 

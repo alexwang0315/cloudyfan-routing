@@ -2,6 +2,7 @@
 from urllib import parse
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from support import Accounts
 
 from cloudyfami_portal import Envelope, Relay
@@ -17,9 +18,12 @@ from cloudyfami_portal.envelope import (
 from cloudyfami_portal.http_link import HttpLink, NotPermitted
 from cloudyfami_portal.permission import HCA_FILE, Party, permitted
 from cloudyfami_portal.relay import State
+from cloudyfami_portal.sealing import Pair, open_sealed, public_bytes, seal
 from cloudyfami_portal.transfer import Transfers
 
 AT = 1_800_000_000
+ALICE, BOB = X25519PrivateKey.generate(), X25519PrivateKey.generate()
+TO_BOB, AT_BOB = Pair(ALICE, public_bytes(BOB), True), [Pair(BOB, public_bytes(ALICE), False)]
 INFERRED = Label(Category.EVENT_SUMMARY, Provenance(Source.INFERRED, AT, 'hca/0.3'))
 LABELS = [
     None,
@@ -34,19 +38,31 @@ LABELS = [
 @pytest.mark.parametrize('label', LABELS)
 @pytest.mark.parametrize('kind', [Kind.TEXT, Kind.SIGNAL])
 def test_full_and_compact_forms_carry_the_label_unchanged_both_ways(label, kind):
-    envelope = Envelope.new('hca-王家', '李家', '晚間活動摘要', kind, label=label, clock=lambda: AT)
-    assert Envelope.from_json(envelope.to_json()) == envelope
-    assert Envelope.from_compact(envelope.to_compact()) == envelope
-    assert Envelope.from_json(Envelope.from_compact(envelope.to_compact()).to_json()) == envelope
-    assert Envelope.from_compact(Envelope.from_json(envelope.to_json()).to_compact()).label == label
+    sealed = seal(TO_BOB, Envelope.new('hca-王家', '李家', '晚間活動摘要', kind, label=label, clock=lambda: AT))
+    via_json = Envelope.from_json(sealed.to_json())
+    via_compact = Envelope.from_compact(sealed.to_compact())
+    both_ways = Envelope.from_json(Envelope.from_compact(Envelope.from_json(sealed.to_json()).to_compact()).to_json())
+    for arrived in (via_json, via_compact, both_ways):
+        opened = open_sealed(AT_BOB, arrived)[0]
+        assert opened.label == label and opened.body == '晚間活動摘要'.encode()
 
 
-def test_the_compact_form_spends_one_byte_without_a_label_and_names_the_rest_by_code():
-    plain = Envelope.new('a', 'b', '', clock=lambda: AT)
-    labelled = Envelope.new('a', 'b', '', label=INFERRED, clock=lambda: AT)
+def test_the_label_costs_one_byte_when_absent_and_is_named_by_code():
+    plain = seal(TO_BOB, Envelope.new('a', 'b', '', clock=lambda: AT))
+    labelled = seal(TO_BOB, Envelope.new('a', 'b', '', label=INFERRED, clock=lambda: AT))
     assert len(Label.to_bytes(None)) == 1 and len(Label.to_bytes(Label(Category.GENERAL))) == 2
     assert len(labelled.to_compact()) - len(plain.to_compact()) == 1 + 4 + 1 + len('hca/0.3')
     assert Label.to_bytes(INFERRED)[:2] == bytes([Category.EVENT_SUMMARY.value, Source.INFERRED.value])
+
+
+def test_neither_form_has_a_place_for_a_label_in_the_clear():
+    labelled = Envelope.new('a', 'b', 'x', label=INFERRED)
+    for to_form in (labelled.to_json, labelled.to_compact):
+        with pytest.raises(EnvelopeError, match='seal'):
+            to_form()
+    forged = {**seal(TO_BOB, Envelope.new('a', 'b', 'x')).to_json(), 'label': INFERRED.to_json()}
+    with pytest.raises(EnvelopeError, match='never in the clear'):
+        Envelope.from_json(forged)
 
 
 @pytest.mark.parametrize('name', ['raw_radar', 'image', 'photo', 'fingerprint', 'daily_movement', 'model_io',
@@ -56,15 +72,11 @@ def test_data_q46_keeps_off_the_platform_has_no_category_to_be_labelled_with(nam
         Label.from_json({'category': name})
 
 
-def test_unknown_codes_in_the_compact_form_are_refused():
-    packet = bytearray(Envelope.new('a', 'b', '', label=INFERRED, clock=lambda: AT).to_compact())
-    at = 22 + 2 + 2  # the fixed part, then each one-letter name with its length
-    assert packet[at:at + 2] == bytes([Category.EVENT_SUMMARY.value, Source.INFERRED.value])
-    for position, code in ((at, 9), (at + 1, 7)):
-        broken = bytearray(packet)
-        broken[position] = code
-        with pytest.raises(EnvelopeError):
-            Envelope.from_compact(bytes(broken))
+@pytest.mark.parametrize('coded', [bytes([9, 0]), bytes([3, 7]) + bytes(4) + b'\x01v', bytes([3, 3]) + bytes(4),
+                                   bytes([3, 3]) + bytes(4) + b'\x05v', bytes([3, 3]) + bytes(4) + b'\x01\xff'])
+def test_unknown_codes_and_truncated_labels_are_refused(coded):
+    with pytest.raises(EnvelopeError):
+        Label.read(coded)
 
 
 @pytest.mark.parametrize(('kind', 'label', 'defect'), [
@@ -149,3 +161,38 @@ def test_the_key_directory_says_which_client_is_an_hca(portal):
     family = portal.client('王一')
     assert family._call('GET', '/v1/keys/' + parse.quote('hca-王家'))['hca'] is True
     assert family._call('GET', '/v1/keys/' + parse.quote('王一'))['hca'] is False
+
+
+def test_a_sender_flagged_hca_later_is_held_to_the_rules_without_a_restart(portal):
+    portal.token('王二', customer='王家')
+    family = portal.client('王一')
+    first = portal.client('王二').send('王一', '還不是 HCA')
+    assert family.receive(wait=2) == [first]
+    portal.registry.set('王二', hca=True)
+    family.hca_recheck_seconds = 0
+    second = portal.client('王二').send('王一', '現在是 HCA 了，卻沒有標示')
+    assert family.receive(wait=2) == [] and family.refused[-1]['id'] == second.id
+
+
+def test_a_base_holds_its_own_client_to_the_hca_rules_if_either_side_flags_it(tmp_path):
+    accounts = Accounts(tmp_path / 'base.sqlite3', at_base=True)
+    relay = Relay(tmp_path / 'base.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry,
+                    transfers=Transfers(relay, tmp_path / 'spool')).start()
+    accounts.url = link.url
+    try:
+        accounts.token('hca-王家', customer='王家')
+        accounts.token('王一', customer='王家')
+        accounts.registry.replace_cloud_copy([Party('hca-王家', '王家', hca=True), Party('王一', '王家')], set())
+        assert accounts.registry.permission('hca-王家', '王一', Kind.TRANSFER).reason == HCA_FILE
+        with pytest.raises(NotPermitted):
+            accounts.client('hca-王家').send('王一', b'x', Kind.FILE, label=INFERRED)
+        family = accounts.client('王一')
+        assert family._call('GET', '/v1/keys/' + parse.quote('hca-王家'))['hca'] is True
+        unlabelled = accounts.client('hca-王家').send('王一', '沒有標示')
+        assert family.receive(wait=2) == [] and family.refused[-1]['id'] == unlabelled.id
+    finally:
+        link.stop()
+        relay.close()
+        accounts.close()
+

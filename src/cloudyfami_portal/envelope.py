@@ -1,9 +1,11 @@
 """The message envelope, with one full form (JSON) and one compact form (a single LoRa packet).
 
 An envelope may carry a label (#99, ADR 0039 decision 2, rules 3 and 5): the data category of what it
-holds and, for what a household's HCA sends, where that came from. A label travels sealed inside the
-body (`sealing`), so the platform never sees it; `Label.to_bytes` is the one binary form, used there and
-in the compact form."""
+holds and, for what a household's HCA sends, where that came from. A label exists in the clear only at
+the two ends: `sealing.seal` puts it inside the ciphertext in its coded form, `Label.to_bytes`, so the
+full and the compact form both carry it there and the platform never sees it. Neither form has a place
+for a label in the clear: `to_json` and `to_compact` refuse an envelope still holding one, and
+`from_json` refuses JSON that names one, so no one on the way can add a label either."""
 import base64
 import hashlib
 import os
@@ -13,7 +15,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 COMPACT_MAX_BYTES = 200
-COMPACT_VERSION = 2
+COMPACT_VERSION = 1
 MAX_NAME_BYTES = 32
 _HASH_PREFIX = 4
 _FIXED = struct.Struct('>B16sIB')
@@ -141,19 +143,18 @@ class Label:
     def read(data, at=0):
         """The label (or None) written by `to_bytes` at `data[at:]`, and where it ends."""
         try:
-            category = data[at]
-            if category == 0:
+            if data[at] == 0:
                 return None, at + 1
-            source = data[at + 1]
-            if source == 0:
-                return Label(_enum_coded(Category, category)), at + 2
+            category = _enum_coded(Category, data[at])
+            if data[at + 1] == 0:
+                return Label(category), at + 2
+            source = _enum_coded(Source, data[at + 1])
             (generated_at,) = struct.unpack_from('>I', data, at + 2)
             length = data[at + 6]
             version = data[at + 7:at + 7 + length]
             if len(version) != length:
                 raise EnvelopeError('label is truncated')
-            provenance = Provenance(_enum_coded(Source, source), generated_at, version.decode('utf-8'))
-            return Label(_enum_coded(Category, category), provenance), at + 7 + length
+            return Label(category, Provenance(source, generated_at, version.decode('utf-8'))), at + 7 + length
         except (IndexError, struct.error, UnicodeDecodeError) as error:
             raise EnvelopeError(f'malformed label: {error}') from error
 
@@ -234,13 +235,17 @@ class Envelope:
     def sha256(self):
         return hashlib.sha256(self.body).hexdigest()
 
+    def _check_sealed_label(self):
+        if self.label is not None:
+            raise EnvelopeError('seal the envelope first: a label travels only inside the sealed body')
+
     def to_json(self):
+        self._check_sealed_label()
         return {
             'id': self.id, 'sender': self.sender, 'recipient': self.recipient,
             'created_at': self.created_at, 'kind': self.kind.name.lower(),
             'body': base64.b64encode(self.body).decode('ascii'),
             'size': self.size, 'sha256': self.sha256,
-            **({'label': self.label.to_json()} if self.label else {}),
         }
 
     @classmethod
@@ -251,8 +256,9 @@ class Envelope:
             message_id = bytes.fromhex(data['id'])
             body = base64.b64decode(data['body'], validate=True)
             kind = Kind[data['kind'].upper()]
-            label = Label.from_json(data['label']) if data.get('label') is not None else None
-            envelope = cls(message_id, data['sender'], data['recipient'], data['created_at'], kind, body, label)
+            if 'label' in data:
+                raise EnvelopeError('a label travels only inside the sealed body, never in the clear')
+            envelope = cls(message_id, data['sender'], data['recipient'], data['created_at'], kind, body)
         except EnvelopeError:
             raise
         except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -263,11 +269,12 @@ class Envelope:
 
     def to_compact(self, limit=COMPACT_MAX_BYTES):
         """Binary form for narrow links. `limit=None` lifts the single-packet limit for segmenting."""
+        self._check_sealed_label()
         sender = check_name('sender', self.sender)
         recipient = check_name('recipient', self.recipient)
         packet = b''.join((
             _FIXED.pack(COMPACT_VERSION, self.message_id, self.created_at, self.kind.value),
-            bytes([len(sender)]), sender, bytes([len(recipient)]), recipient, Label.to_bytes(self.label),
+            bytes([len(sender)]), sender, bytes([len(recipient)]), recipient,
             hashlib.sha256(self.body).digest()[:_HASH_PREFIX], self.body,
         ))
         if limit is not None and len(packet) > limit:
@@ -291,12 +298,11 @@ class Envelope:
                     raise EnvelopeError('compact packet is truncated')
                 names.append(raw.decode('utf-8'))
                 at += 1 + length
-            label, at = Label.read(packet, at)
             digest = packet[at:at + _HASH_PREFIX]
             body = packet[at + _HASH_PREFIX:]
             if len(digest) != _HASH_PREFIX:
                 raise EnvelopeError('compact packet is truncated')
-            envelope = cls(message_id, names[0], names[1], created_at, Kind(kind), body, label)
+            envelope = cls(message_id, names[0], names[1], created_at, Kind(kind), body)
         except EnvelopeError:
             raise
         except (struct.error, IndexError, ValueError) as error:

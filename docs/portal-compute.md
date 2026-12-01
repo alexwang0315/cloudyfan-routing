@@ -55,8 +55,11 @@ http = httpx.Client(transport=VendorTransport(openrouter_transport, {'scout': sc
 
 ```bash
 PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m cloudyfan_jev.portal_compute \
-  --portal <平台網址> --config examples/portal-compute.json --root runtime/portal-compute
+  --portal <平台網址> --token-file <mrc 的憑證檔> --config examples/portal-compute.json --root runtime/portal-compute
 ```
+
+- 平台要憑證（#96）：營運者先用平台的 `admin add` 登記 `mrc`（以及 `scout-compute` 等算力端）並發憑證；
+  憑證用 `--token-file` 或環境變數 `CLOUDYFAMI_PORTAL_TOKEN` 給，不接受寫在指令列上（會出現在 `ps`）。
 
 - 預設 `--spend-cap 0`：設定檔裡的付費模型永遠不會被選上，不花錢；但設定檔有 Anthropic／OpenRouter 模型時，
   啟動仍要給金鑰（`--anthropic-key-file`、`--anthropic-env-file`＋`--anthropic-env-name`，OpenRouter 同理）。
@@ -70,7 +73,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 
 ## 已測（`tests/test_portal_compute.py`，14 項，全部離線）
 
-平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線），本機算力端是假的 worker，雲端廠商是
+平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是
 `MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端
 一次都沒被呼叫；`prefer=local` 只用本機；`auto` 先本機；上限 0 時本機逾時只退到免費模型；上限 0 且沒有免費模型
 時不呼叫付費模型；最壞花費超過提問者上限的模型被跳過；MRC 付費總額度為 0 或已用完時擋下；付費呼叫失敗不換模型

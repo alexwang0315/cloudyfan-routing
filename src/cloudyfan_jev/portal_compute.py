@@ -353,16 +353,21 @@ def main(argv=None):
         parser.add_argument(f'--{vendor}-env-file')
         parser.add_argument(f'--{vendor}-env-name', default=vendor.upper() + '_API_KEY')
     parser.add_argument('--anthropic-workspace-id')
+    parser.add_argument('--token-file', help='平台發給 mrc 的憑證檔；也可用環境變數 CLOUDYFAMI_PORTAL_TOKEN')
     args = parser.parse_args(argv)
     spend_cap = Decimal(args.spend_cap)
     if spend_cap > 0 and not args.confirm_paid:
         parser.error('付費總額度大於 0 需要 --confirm-paid（使用者當次同意並給上限）')
     from .pilot import key_from_args
     compute = portal()
+    from cloudyfami_portal.cli import read_token
     from cloudyfami_portal.http_link import PortalClient
+    token = read_token(args.token_file)
+    if not token:
+        parser.error('需要平台憑證：CLOUDYFAMI_PORTAL_TOKEN 或 --token-file（平台營運者用 admin add 發給 mrc）')
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    client = PortalClient(args.portal, args.name, acked_file=root / 'portal-acked.json')
+    client = PortalClient(args.portal, args.name, token=token, acked_file=root / 'portal-acked.json')
     local, cloud = load_config(args.config)
     service = build_service(client, local, cloud, root, spend_cap_usd=spend_cap,
                             openrouter_key=key_from_args(args, OPENROUTER),

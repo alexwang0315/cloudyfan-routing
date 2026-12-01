@@ -32,6 +32,7 @@ if (_src := _portal_src()) is not None and str(_src) not in sys.path:
 compute = pytest.importorskip('cloudyfami_portal.compute', reason='cloudyfami-portal/src not found')
 from cloudyfami_portal import DeliveryPolicy, Relay  # noqa: E402
 from cloudyfami_portal.http_link import HttpLink, PortalClient  # noqa: E402
+from cloudyfami_portal.identity import Registry, Role  # noqa: E402
 
 from cloudyfan_jev.client import CHAT, Client, usage  # noqa: E402
 from cloudyfan_jev.portal_compute import (  # noqa: E402
@@ -70,10 +71,20 @@ def no_real_network(monkeypatch):
 
 @pytest.fixture
 def link(tmp_path):
+    """本機平台；``link.client(名稱)`` 第一次用到某個名稱時先登記成客戶端、拿到憑證。"""
     relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
-    link = HttpLink(relay).start()
-    yield link
-    link.stop()
+    registry = Registry(tmp_path / 'portal.sqlite3')
+    server = HttpLink(relay, registry=registry).start()
+    tokens = {}
+
+    def client(name):
+        if name not in tokens:
+            tokens[name] = registry.add(name, Role.CLIENT)
+        return PortalClient(server.url, name, token=tokens[name])
+
+    yield SimpleNamespace(url=server.url, client=client)
+    server.stop()
+    registry.close()
     relay.close()
 
 
@@ -84,7 +95,7 @@ def run(link):
 
     def start(name, handle):
         stop = threading.Event()
-        thread = threading.Thread(target=compute.serve, args=(PortalClient(link.url, name), handle),
+        thread = threading.Thread(target=compute.serve, args=(link.client(name), handle),
                                   kwargs={'stop': stop, 'wait': 0.3}, daemon=True)
         thread.start()
         stops.append((stop, thread))
@@ -128,7 +139,7 @@ def scout_answer(request, envelope):
 
 
 def mrc(link, run, tmp_path, cloud, *, local=(SCOUT,), models=(HAIKU,), spend_cap='1'):
-    service = build_service(PortalClient(link.url, 'mrc'), local, models, tmp_path / 'mrc', spend_cap_usd=spend_cap,
+    service = build_service(link.client('mrc'), local, models, tmp_path / 'mrc', spend_cap_usd=spend_cap,
                             openrouter_key='test-openrouter', anthropic_key='test-anthropic',
                             transports=cloud.transports())
     run('mrc', service.handle)
@@ -137,7 +148,7 @@ def mrc(link, run, tmp_path, cloud, *, local=(SCOUT,), models=(HAIKU,), spend_ca
 
 def ask(link, **fields):
     request = compute.ComputeRequest(fields.pop('prompt', '今天適合出門散步嗎？'), **fields)
-    return compute.ask(PortalClient(link.url, 'mac'), 'mrc', request, timeout=20, poll=1)
+    return compute.ask(link.client('mac'), 'mrc', request, timeout=20, poll=1)
 
 
 def test_care_goes_to_the_home_worker_even_when_cloud_is_allowed_and_preferred(link, run, tmp_path):
@@ -255,7 +266,7 @@ def test_spend_cap_counts_what_mrc_already_spent(tmp_path):
 
 def test_home_worker_vendor_answers_chat_requests_at_no_cost(link, run, tmp_path):
     run('scout-compute', scout_answer)
-    vendor = PortalWorkerVendor(PortalClient(link.url, 'mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=10)
+    vendor = PortalWorkerVendor(link.client('mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=10)
     unreachable = httpx.MockTransport(lambda request: pytest.fail('OpenRouter must not be called'))
     client = Client(httpx.Client(transport=VendorTransport(unreachable, {'scout': vendor})), 'test-openrouter',
                     tmp_path / 'receipts')
@@ -270,7 +281,7 @@ def test_home_worker_vendor_answers_chat_requests_at_no_cost(link, run, tmp_path
 
 
 def test_home_worker_vendor_reports_a_timeout_without_charge(link, tmp_path):
-    vendor = PortalWorkerVendor(PortalClient(link.url, 'mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=1)
+    vendor = PortalWorkerVendor(link.client('mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=1)
     response = vendor.handle({'model': 'scout:qwen3:4b', 'max_tokens': 16,
                               'messages': [{'role': 'user', 'content': '一加一'}]}, 'qwen3:4b', 'scout:qwen3:4b')
     body = response.json()

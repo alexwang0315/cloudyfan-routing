@@ -124,12 +124,22 @@ def ask(client, worker, request, *, timeout=120.0, poll=20.0):
 
     Asking again with the same request after a timeout sends a new request; the earlier reply, if it
     arrives later, stays in the inbox like any other message.
+
+    Anyone who learns the request id can derive the reply id, so only a reply that opened as sealed
+    by `worker` is taken. One from anyone else is left in the inbox, where it reads as theirs.
     """
     sent = client.send(worker, request.to_body())
     reply_id = Envelope.reply_to(sent.message_id, worker, client.name, b'').id
     deadline = time.monotonic() + timeout
+    warned = False
     while (remaining := deadline - time.monotonic()) > 0:
         for envelope in client.receive(wait=min(poll, remaining), only=[reply_id]):
+            if envelope.sender != worker:
+                if not warned:
+                    log.warning('not taking %s as the answer from %s: %s sealed it', reply_id, worker,
+                                envelope.sender)
+                    warned = True
+                continue
             client.ack(envelope)
             return ComputeReply.from_body(envelope.body)
     raise TimeoutError(f'no reply from {worker} within {timeout:g}s (request {sent.id})')

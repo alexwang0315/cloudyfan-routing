@@ -586,17 +586,19 @@ async function sendFile() {
 }
 
 // ---- asking for compute (docs/compute.md) ----
-const pendingAnswers = new Map();  // reply id -> resolve; the inbox loop may pick the reply up first
+// reply id -> { worker, resolve }; the inbox loop may pick the reply up first. Anyone who learns the
+// question's id can derive the reply id, so only a reply whose sender is the worker settles it.
+const pendingAnswers = new Map();
 const ASK_TIMEOUT = 180;
 function settleAnswer(incoming) {
-  const resolve = pendingAnswers.get(incoming.message.id);
-  if (!resolve) return false;
+  const pending = pendingAnswers.get(incoming.message.id);
+  if (!pending || incoming.waiting || incoming.message.sender !== pending.worker) return false;
   pendingAnswers.delete(incoming.message.id);
-  resolve(incoming);
+  pending.resolve(incoming);
   return true;
 }
-async function waitForAnswer(name, replyId, timeout = ASK_TIMEOUT) {
-  const arrived = new Promise((resolve) => pendingAnswers.set(replyId, resolve));
+async function waitForAnswer(name, worker, replyId, timeout = ASK_TIMEOUT) {
+  const arrived = new Promise((resolve) => pendingAnswers.set(replyId, { worker, resolve }));
   const deadline = Date.now() + timeout * 1000;
   let message = null;
   const poll = (async () => {
@@ -605,7 +607,8 @@ async function waitForAnswer(name, replyId, timeout = ASK_TIMEOUT) {
         const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&only=${replyId}`);
         if (data.messages.length) {
           const incoming = await openIncoming(name, data.messages[0]);
-          if (incoming.waiting) await sleep(3000); else { settleAnswer(incoming); return; }
+          if (settleAnswer(incoming)) return;
+          await sleep(3000);
         }
       } catch (error) {
         if (error.status === 401 || error.status === 403) { pendingAnswers.delete(replyId); throw error; }
@@ -637,7 +640,7 @@ async function askCompute() {
   $('#askPrompt').value = '';
   const started = Date.now();
   let answer;
-  try { answer = await waitForAnswer(me, await replyId(id, worker, me)); } catch (error) {
+  try { answer = await waitForAnswer(me, worker, await replyId(id, worker, me)); } catch (error) {
     status.replaceChildren(chip(`等不到回答：${error.message}`, 'bad'));
     return;
   }
@@ -669,7 +672,7 @@ async function mrcRequest(request) {
   const body = encoder.encode(JSON.stringify({ type: 'cloudyfami.mrc.settings.request', v: 1, ...request }));
   const id = randomId();
   await api('POST', '/v1/messages', await sealedEnvelope(id, me, MRC, 'text', body));
-  const answer = await waitForAnswer(me, await replyId(id, MRC, me), 60);
+  const answer = await waitForAnswer(me, MRC, await replyId(id, MRC, me), 60);
   if (!answer) throw new Error('MRC 60 秒內沒有回覆，可能沒有在線');
   // Anyone could post a message under the predictable reply id; only one MRC itself sealed counts.
   if (answer.message.sender !== MRC) throw new Error(`收到的回覆不是 ${MRC} 寄的（寄件者：${answer.message.sender}），已忽略`);
@@ -830,7 +833,7 @@ function render(name, incoming) {
 }
 async function handle(name, message) {
   if (message.kind === 'receipt') { await ack(name, message); return; }
-  if (!pendingAnswers.has(message.id)) {
+  if (pendingAnswers.get(message.id)?.worker !== message.sender) {
     if (ackedSet(name).has(message.id)) { await ack(name, message); return; }  // receipt was lost; no repeat
     if (shown.has(message.id)) return;  // handed out again before we acknowledged it
   }

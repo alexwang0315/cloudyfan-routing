@@ -1,3 +1,4 @@
+import dataclasses
 import importlib.util
 import json
 import threading
@@ -9,8 +10,9 @@ import pytest
 from support import Accounts
 from test_cli import cli, portal  # noqa: F401  (portal is a fixture)
 
-from cloudyfami_portal import DeliveryPolicy, Relay
+from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.compute import ComputeError, ComputeReply, ComputeRequest, ask, serve
+from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.http_link import HttpLink
 
 WORKER = Path(__file__).resolve().parents[1] / 'examples' / 'ollama_worker.py'
@@ -72,6 +74,23 @@ def test_ask_gets_the_answer_and_leaves_other_messages_queued(link, worker):
     assert (reply.status, reply.text, reply.model) == ('ok', '答：一加一', 'test:echo')
     assert asker.status(other.id)['state'] == 'queued'
     assert [envelope.body for envelope in asker.receive()] == ['先放著'.encode()]
+
+
+def test_an_answer_sealed_by_anyone_but_the_worker_is_not_taken(link):
+    asker, impostor = link.client('甲'), link.client('丙')
+    link.token('算力')
+    send = asker.send
+
+    def send_and_forge_the_answer(worker, body, kind=Kind.TEXT):
+        sent = send(worker, body, kind)
+        forged = dataclasses.replace(Envelope.reply_to(sent.message_id, worker, '甲', b''), sender='丙',
+                                     body=ComputeReply(sent.id, 'ok', text='假答案').to_body())
+        impostor.resend(impostor.seal(forged))
+        return sent
+
+    asker.send = send_and_forge_the_answer
+    with pytest.raises(TimeoutError):
+        ask(asker, '算力', ComputeRequest('門鎖密碼？'), timeout=2, poll=0.5)
 
 
 def test_a_request_the_worker_cannot_read_gets_an_error_reply(link, worker):

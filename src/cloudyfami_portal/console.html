@@ -147,6 +147,20 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
     <div id="mrcStatus" class="status-line"></div>
   </section>
 
+  <section class="wide">
+    <h2>通訊對象 <span class="hint">同一戶、平台服務隨時能互傳；不同戶要雙方都同意，任一方收回就停止</span>
+      <button id="refreshContacts" class="ghost" style="padding:2px 10px">重新整理</button></h2>
+    <p id="household" class="muted" style="margin:0"></p>
+    <div class="row">
+      <input type="text" id="contactPeer" placeholder="對方的客戶端名稱" style="max-width:260px" autocomplete="off">
+      <button id="addContact">同意和對方互傳</button>
+    </div>
+    <div class="table-wrap" style="margin-top:8px"><table>
+      <thead><tr><th>名稱</th><th>關係</th><th></th></tr></thead>
+      <tbody id="contacts"></tbody></table></div>
+    <div id="contactsStatus" class="status-line"></div>
+  </section>
+
   <section>
     <h2>送出</h2>
     <div class="tabs">
@@ -506,11 +520,18 @@ async function api(method, url, body) {
   catch (error) { setConnection(false); throw new Error('連不上平台'); }
   setConnection(true);
   if (!response.ok) {
-    let detail = response.statusText;
-    try { const data = await response.json(); detail = data.error || detail; if (data.code) detail = `${data.code}: ${detail}`; } catch (_) {}
-    if (REFUSED[response.status]) detail = REFUSED[response.status];
-    const error = new Error(`${response.status} ${detail}`);
+    let data = {};
+    try { data = await response.json(); } catch (_) {}
+    let message;
+    if (data.code === 'not_permitted') message = `沒有通訊許可：${data.error}`;
+    else {
+      let detail = data.error || response.statusText;
+      if (data.code) detail = `${data.code}: ${detail}`;
+      message = `${response.status} ${REFUSED[response.status] || detail}`;
+    }
+    const error = new Error(message);
     error.status = response.status;
+    error.code = data.code;
     throw error;
   }
   const type = response.headers.get('Content-Type') || '';
@@ -916,6 +937,57 @@ function toggleListening() {
   } catch (error) { say(error.message, true); }
 }
 
+// ---- contacts (#98) ----
+const RELATIONS = { same_household: '同一戶', service: '平台服務', mutual: '雙方都同意',
+  asked_me: '對方已同意，等你同意', i_asked: '你已同意，等對方同意' };
+const suggestedNames = { contacts: [], clients: [] };
+function suggestNames(source, names) {
+  suggestedNames[source] = names;
+  const all = [...new Set([...suggestedNames.contacts, ...suggestedNames.clients])].sort();
+  $('#clientNames').replaceChildren(...all.map((name) => el('option', { value: name })));
+}
+function contactsSay(text, bad = false) {
+  const line = $('#contactsStatus'); line.textContent = text; line.className = `status-line${bad ? ' bad' : ''}`;
+}
+function contactRow(name, relation, action) {
+  return el('tr', {}, el('td', {}, name), el('td', {}, chip(RELATIONS[relation], relation === 'asked_me' ? 'warn' : 'ok')),
+    el('td', {}, action ? el('button', { class: action.ghost ? 'ghost' : '', style: 'padding:2px 10px',
+      onclick: () => changeContact(name, action.add).catch((error) => contactsSay(error.message, true)) }, action.label) : null));
+}
+async function refreshContacts() {
+  const me = $('#me').value.trim();
+  if (!me || !myToken()) {
+    $('#household').textContent = '先在上面填名稱與憑證。';
+    $('#contacts').replaceChildren();
+    return;
+  }
+  let listing;
+  try { listing = await api('GET', `/v1/contacts/${path(me)}`); } catch (error) {
+    $('#household').textContent = error.status === 403 ? `這個憑證不能代表「${me}」，或它不是客戶端。` : `讀取失敗：${error.message}`;
+    $('#contacts').replaceChildren();
+    return;
+  }
+  $('#household').textContent = listing.household ? `${me} 屬於「${listing.household}」。`
+    : `${me} 還沒分戶，只能和雙方都同意的對象、平台服務互傳。`;
+  const withdraw = { add: false, ghost: true, label: '收回同意' };
+  $('#contacts').replaceChildren(
+    ...listing.asked_me.map((name) => contactRow(name, 'asked_me', { add: true, label: '同意' })),
+    ...listing.contacts.map((item) => contactRow(item.name, item.reason, item.reason === 'mutual' ? withdraw : null)),
+    ...listing.i_asked.map((name) => contactRow(name, 'i_asked', withdraw)));
+  if (!$('#contacts').children.length) {
+    $('#contacts').append(el('tr', {}, el('td', { colspan: '3', class: 'muted' }, '目前沒有能互傳的對象。')));
+  }
+  suggestNames('contacts', listing.contacts.map((item) => item.name));
+}
+async function changeContact(peer, add) {
+  const me = myName();
+  if (!peer) throw new Error('請填對方的名稱');
+  if (!add && !confirm(`收回和 ${peer} 互傳的同意？之後雙方都不能再互傳，除非你再同意。`)) return;
+  const reply = await api(add ? 'PUT' : 'DELETE', `/v1/contacts/${path(me)}/${path(peer)}`);
+  contactsSay(`${add ? '已同意' : '已收回同意'}和 ${peer} 互傳。現在：${reply.note}`);
+  await refreshContacts();
+}
+
 // ---- overview (operator only) ----
 function unavailable(body, columns, error) {
   const text = !myToken() ? '先在上面填憑證。'
@@ -928,7 +1000,7 @@ async function refreshClients() {
   $('#clients').replaceChildren(...data.clients.map((item) => el('tr', {},
     el('td', {}, item.name), el('td', {}, chip(item.online ? '在線' : '離線', item.online ? 'ok' : '')),
     el('td', {}, clock(item.last_seen)), el('td', {}, item.link))));
-  $('#clientNames').replaceChildren(...data.clients.map((item) => el('option', { value: item.name })));
+  suggestNames('clients', data.clients.map((item) => item.name));
 }
 async function refreshLog() {
   let data;
@@ -980,6 +1052,11 @@ guarded($('#sendFile'), sendFile);
 guarded($('#refreshClients'), refreshClients);
 guarded($('#refreshLog'), refreshLog);
 guarded($('#lookup'), lookup);
+guarded($('#refreshContacts'), refreshContacts);
+$('#addContact').addEventListener('click', () => {
+  changeContact($('#contactPeer').value.trim(), true).then(() => { $('#contactPeer').value = ''; })
+    .catch((error) => contactsSay(error.message, true));
+});
 for (const [button, action] of [[$('#mrcLoad'), loadMrc], [$('#mrcSave'), saveMrc]]) {
   button.addEventListener('click', async () => {
     button.disabled = true;
@@ -997,6 +1074,7 @@ try { $('#me').value = localStorage.getItem('cloudyfami-me') || ''; } catch (_) 
 $('#me').addEventListener('change', () => {
   try { localStorage.setItem('cloudyfami-me', $('#me').value.trim()); } catch (_) {}
   showMyKey();
+  refreshContacts();
   if (listening) { generation++; listenLoop(); }
 });
 // sessionStorage, not localStorage: a credential should not outlive this browser session.
@@ -1004,6 +1082,7 @@ try { $('#token').value = sessionStorage.getItem('cloudyfami-token') || ''; } ca
 $('#token').addEventListener('change', () => {
   try { sessionStorage.setItem('cloudyfami-token', myToken()); } catch (_) {}
   if (listening) { generation++; listenLoop(); }
+  refreshContacts();
   refreshClients();
   refreshLog();
 });
@@ -1017,9 +1096,10 @@ checkSealing().then((problem) => {
   } else showMyKey();
 });
 api('GET', '/health').catch(() => {});
+refreshContacts();
 refreshClients();
 refreshLog();
-setInterval(() => { refreshClients(); refreshLog(); }, 10000);
+setInterval(() => { refreshContacts(); refreshClients(); refreshLog(); }, 10000);
 </script>
 </body>
 </html>

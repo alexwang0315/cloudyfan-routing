@@ -61,6 +61,26 @@ def portal():
     return compute
 
 
+def _keys_module():
+    """平台有端對端加密（#97 之後）才有 ``cloudyfami_portal.keys``；之前的版本回傳 None。"""
+    try:
+        from cloudyfami_portal import keys
+    except ImportError:
+        return None
+    return keys
+
+
+def connect_portal(url, name, token, root):
+    """連上平台的客戶端。平台有端對端加密時用帶金鑰的客戶端（金鑰放在 ``root/portal-state``，第一次產生
+    並登記公鑰）；平台是加密之前的版本時用一般客戶端。正式平台跑哪一版由平台那條線決定。"""
+    from cloudyfami_portal import cli
+    from cloudyfami_portal.http_link import PortalClient
+    acked = Path(root) / 'portal-acked.json'
+    if hasattr(cli, 'connect'):
+        return cli.connect(url, name, token, state_dir=Path(root) / 'portal-state', acked_file=acked)
+    return PortalClient(url, name, token=token, acked_file=acked)
+
+
 class LocalUnavailable(RuntimeError):
     """本機算力端沒有給出答案（逾時、出錯或拒答）。訊息是給提問者看的白話原因。"""
 
@@ -124,6 +144,13 @@ def ask_worker(portal_client, worker, request, timeout):
         reply = compute.ask(portal_client, worker, forwarded, timeout=timeout, poll=min(20.0, timeout))
     except TimeoutError:
         raise LocalUnavailable(f'本機算力端 {worker} 在 {timeout:g} 秒內沒有回覆') from None
+    except Exception as error:
+        keys = _keys_module()
+        if keys is None or not isinstance(error, keys.KeyStoreError):
+            raise
+        if isinstance(error, keys.KeyChanged):
+            raise LocalUnavailable(f'本機算力端 {worker} 換了金鑰，要先核對指紋（keys trust）才送得出去') from None
+        raise LocalUnavailable(f'本機算力端 {worker} 的金鑰還沒準備好（{type(error).__name__}），題目送不出去') from None
     if reply.status != 'ok':
         raise LocalUnavailable(f'本機算力端 {worker} 回覆 {reply.status}：{reply.reason or "沒有說明"}')
     return reply
@@ -541,13 +568,12 @@ def main(argv=None):
     from .pilot import key_from_args
     portal()  # 沒裝平台程式時在這裡就說清楚
     from cloudyfami_portal.cli import read_token
-    from cloudyfami_portal.http_link import PortalClient
     token = read_token(args.token_file)
     if not token:
         parser.error('需要平台憑證：CLOUDYFAMI_PORTAL_TOKEN 或 --token-file（平台營運者用 admin add 發給 mrc）')
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    client = PortalClient(args.portal, args.name, token=token, acked_file=root / 'portal-acked.json')
+    client = connect_portal(args.portal, args.name, token, root)
     local, cloud = load_config(args.config)
     service = build_service(client, local, cloud, root, spend_cap_usd=spend_cap,
                             openrouter_key=key_from_args(args, OPENROUTER),

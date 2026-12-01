@@ -68,6 +68,14 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 
 誰都可以讀；只有管理者名單（預設 `營運`、`家人`，啟動參數 `--admin` 可改）能改，其他人回 `refused`。
 
+## 平台的端對端加密（#97）
+
+平台主線加上端對端加密後，客戶端要用自己的金鑰封裝送出、拆封收到的訊息。`mrc` 兩種平台都能用：
+平台程式有加密（`cloudyfami_portal.cli.connect` 存在）就用帶金鑰的客戶端，金鑰放在 `--root/portal-state/keys`，
+第一次啟動時產生並把公鑰登記到平台；平台是加密之前的版本（例如正式平台目前固定的 `app/9bb5194`）就用一般客戶端。
+本機算力端還沒登記金鑰或換了金鑰時，題目送不出去，`mrc` 會回白話原因（照護題回 `refused`），不會卡住重試。
+MRC 的開發環境因此多裝 `cryptography`（平台加密用；只在 dev 相依）。
+
 ## 開機自動啟動（launchd）
 
 `~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`：開機或登入後自動啟動、當掉 30 秒後重開；
@@ -82,7 +90,8 @@ launchctl kickstart -k gui/$(id -u)/com.cloudyfan.mrc-portal
 launchctl bootout gui/$(id -u)/com.cloudyfan.mrc-portal
 ```
 
-第一行是重開、第二行是停用（要恢復就 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`）。
+平台程式的路徑由平台那條線管理（目前固定在 `~/.local/share/cloudyfami-portal/app/9bb5194`），
+正式平台換版時一起改 `PYTHONPATH`。第一行是重開、第二行是停用（要恢復就 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cloudyfan.mrc-portal.plist`）。
 第一次啟動約要 1 分鐘。目前程式取自工作副本 `.scratch/mrc-portal-compute/cloudyfan-mrc`；合併進 `core/main` 後要改指向主工作目錄。
 平台（8790）與 Cloudflare 通道本身不是 launchd，Mac 重開後要它們先起來，`mrc` 才連得上（`mrc` 會自己重試）。
 
@@ -122,7 +131,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 `cloud` 列位址、層級（`open_source`／`low`／`mid`／`high`）、每百萬 token 牌價，可加 `effort`、OpenRouter 的
 `provider`（固定供應商）與 `accepted_models`（OpenRouter 回報不含前綴的名稱，要列進來）。
 
-## 已測（`tests/test_portal_compute.py`，20 項，全部離線）
+## 已測（`tests/test_portal_compute.py`，21 項，全部離線）
 
 平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是
 `MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端
@@ -130,7 +139,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 時不呼叫付費模型；最壞花費超過提問者上限的模型被跳過；MRC 付費總額度為 0 或已用完時擋下；付費呼叫失敗不換模型
 重試；同一題處理兩次只付一次；本機算力端廠商經 `VendorTransport` 回答、形狀不符回 400、逾時回 504 且不收費。
 設定：經平台讀寫、非管理者被拒、不合規則整筆不改、關雲端後偏好雲端的題也不出去、關單一模型改派下一個、
-等候秒數照設定、存檔重開沿用。
+等候秒數照設定、存檔重開沿用。本機算力端沒登記金鑰時照護題回 `refused`、不重試。
 
 測試從 `CLOUDYFAMI_PORTAL_SRC`，或往上層資料夾找 `cloudyfami-portal/src` 取得平台程式；找不到就整個略過
 （例如 CI 沒有簽出平台時）。

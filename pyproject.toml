@@ -11,6 +11,7 @@ dependencies = ["httpx>=0.28,<1"]
 
 [project.optional-dependencies]
 dev = [
+    "cryptography>=42",
     "ollama==0.6.3",
     "pytest>=8,<10",
     "ruff>=0.11,<1",

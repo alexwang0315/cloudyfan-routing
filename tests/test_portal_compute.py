@@ -33,6 +33,7 @@ compute = pytest.importorskip('cloudyfami_portal.compute', reason='cloudyfami-po
 from cloudyfami_portal import DeliveryPolicy, Relay  # noqa: E402
 from cloudyfami_portal.http_link import HttpLink, PortalClient  # noqa: E402
 from cloudyfami_portal.identity import Registry, Role  # noqa: E402
+from cloudyfami_portal.keys import KeyStore  # noqa: E402
 
 from cloudyfan_jev.client import CHAT, Client, usage  # noqa: E402
 from cloudyfami_portal.envelope import Envelope  # noqa: E402
@@ -74,16 +75,20 @@ def no_real_network(monkeypatch):
 
 @pytest.fixture
 def link(tmp_path):
-    """本機平台；``link.client(名稱)`` 第一次用到某個名稱時先登記成客戶端、拿到憑證。"""
+    """本機平台；``link.client(名稱)`` 第一次用到某個名稱時先登記成客戶端、拿到憑證，並產生金鑰、
+    把公鑰登記到平台（端對端加密，#97），之後送出的訊息都封裝、收到的都拆封。"""
     relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
     registry = Registry(tmp_path / 'portal.sqlite3')
     server = HttpLink(relay, registry=registry).start()
-    tokens = {}
+    tokens, stores = {}, {}
 
     def client(name):
         if name not in tokens:
             tokens[name] = registry.add(name, Role.CLIENT)
-        return PortalClient(server.url, name, token=tokens[name])
+            stores[name] = KeyStore(tmp_path / 'state', name)
+            stores[name].create()
+            registry.keys.put(name, stores[name].public_key)
+        return PortalClient(server.url, name, token=tokens[name], keys=stores[name])
 
     yield SimpleNamespace(url=server.url, client=client)
     server.stop()
@@ -174,7 +179,8 @@ def test_care_is_refused_when_there_is_no_home_worker(link, run, tmp_path):
 
 def test_care_is_refused_not_sent_to_cloud_when_the_home_worker_times_out(link, run, tmp_path):
     cloud = Cloud()
-    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))  # scout-compute 沒有在跑
+    link.client('scout-compute')  # 登記過、有金鑰，但沒有在跑
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))
     reply = ask(link, data_class='care', prefer='cloud', max_cost_usd=1.0)
     assert reply.status == 'refused' and '不改送雲端' in reply.reason and '1.5 秒內沒有回覆' in reply.reason
     assert cloud.calls == []
@@ -182,7 +188,7 @@ def test_care_is_refused_not_sent_to_cloud_when_the_home_worker_times_out(link, 
 
 def test_prefer_local_uses_only_the_home_worker(link, run, tmp_path):
     cloud = Cloud()
-    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))  # scout-compute 從沒登記金鑰
     reply = ask(link, prefer='local', max_cost_usd=1.0)
     assert reply.status == 'refused' and '只用本機模型' in reply.reason
     assert cloud.calls == []
@@ -199,6 +205,7 @@ def test_auto_asks_home_first_and_answers_there(link, run, tmp_path):
 
 def test_zero_ceiling_falls_back_only_to_a_free_model_when_home_times_out(link, run, tmp_path):
     cloud = Cloud()
+    link.client('scout-compute')
     mrc(link, run, tmp_path, cloud, models=(HAIKU, FREE))
     reply = ask(link)  # max_cost_usd 預設 0
     assert (reply.status, reply.model, reply.cost_usd, reply.text) == (
@@ -284,6 +291,7 @@ def test_home_worker_vendor_answers_chat_requests_at_no_cost(link, run, tmp_path
 
 
 def test_home_worker_vendor_reports_a_timeout_without_charge(link, tmp_path):
+    link.client('scout-compute')
     vendor = PortalWorkerVendor(link.client('mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=1)
     response = vendor.handle({'model': 'scout:qwen3:4b', 'max_tokens': 16,
                               'messages': [{'role': 'user', 'content': '一加一'}]}, 'qwen3:4b', 'scout:qwen3:4b')
@@ -376,7 +384,8 @@ def test_cloud_switch_off_keeps_every_request_at_home(link, mrc_serving):
 
 
 def test_local_timeout_setting_is_used_for_the_home_worker(link, mrc_serving):
-    mrc_serving(Cloud())  # scout-compute 沒有在跑
+    link.client('scout-compute')  # 有金鑰，但沒有在跑
+    mrc_serving(Cloud())
     settings(link, '營運', 'set', local_timeout_s=5)
     reply = ask(link, data_class='care')
     assert reply.status == 'refused' and '5 秒內沒有回覆' in reply.reason
@@ -395,3 +404,11 @@ def test_settings_survive_a_restart(tmp_path):
     second.load()
     assert (second.spend_cap_usd, second.cloud_enabled, second.disabled, second.updated_by) == (
         Decimal('3'), False, frozenset({SCOUT.address}), '營運')
+
+
+def test_a_home_worker_without_a_published_key_is_reported_not_retried(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(HAIKU,))  # scout-compute 從沒登記金鑰
+    reply = ask(link, data_class='care', max_cost_usd=1.0)
+    assert reply.status == 'refused' and '金鑰還沒準備好' in reply.reason
+    assert cloud.calls == []

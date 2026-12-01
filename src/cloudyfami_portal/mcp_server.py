@@ -233,8 +233,8 @@ class McpServer:
         self.client = client
         self.policy = policy or Policy()
         self.save_dir = (self.policy.quarantine or Path(save_dir)).expanduser()
-        self.save_dir.mkdir(parents=True, exist_ok=True)
-        self.save_dir.chmod(0o700)
+        if not self.save_dir.exists():
+            self.save_dir.mkdir(parents=True, mode=0o700)
         self._skipped = set()
         tools = {
             'portal_send': self._send, 'portal_receive': self._receive, 'portal_send_file': self._send_file,

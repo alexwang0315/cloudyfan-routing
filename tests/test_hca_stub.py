@@ -5,9 +5,10 @@ import time
 from pathlib import Path
 
 import pytest
+from support import Accounts
 
 from cloudyfami_portal import Relay
-from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.http_link import HttpLink
 
 spec = importlib.util.spec_from_file_location('hca_stub', Path(__file__).resolve().parents[1] / 'examples/hca_stub.py')
 hca_stub = importlib.util.module_from_spec(spec)
@@ -16,20 +17,22 @@ spec.loader.exec_module(hca_stub)
 
 @pytest.fixture
 def portal(tmp_path):
-    relay = Relay(tmp_path / 'portal.sqlite3')
-    link = HttpLink(relay).start()
+    relay, accounts = Relay(tmp_path / 'portal.sqlite3'), Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
     stop = threading.Event()
-    worker = threading.Thread(target=hca_stub.run, args=(PortalClient(link.url, 'hca-替身'), stop, 1.0))
+    worker = threading.Thread(target=hca_stub.run, args=(accounts.client('hca-替身'), stop, 1.0))
     worker.start()
-    yield link.url
+    yield accounts
     stop.set()
     worker.join(timeout=30)
     link.stop()
     relay.close()
+    accounts.close()
 
 
 def ask(portal, question):
-    agent = PortalClient(portal, 'openclaw')
+    agent = portal.client('openclaw')
     agent.send('hca-替身', question)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:

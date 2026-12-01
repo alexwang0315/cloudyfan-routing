@@ -4,18 +4,19 @@ import subprocess
 import sys
 
 import pytest
-from support import clean_env, free_port, start_server
+from support import Accounts, clean_env, free_port, start_server
 from test_cli import cli, json_lines
 
 
 class McpClient:
     """A minimal MCP client speaking JSON-RPC over the server's stdio."""
 
-    def __init__(self, portal, name, save_dir):
+    def __init__(self, portal, name, save_dir, *, url=None):
         self.process = subprocess.Popen(
-            [sys.executable, '-B', '-m', 'cloudyfami_portal', 'mcp', '--url', portal, '--name', name,
+            [sys.executable, '-B', '-m', 'cloudyfami_portal', 'mcp', '--url', url or portal.url, '--name', name,
              '--save-dir', str(save_dir)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=clean_env())
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=portal.token(name)))
         self.next_id = 0
 
     def request(self, method, params=None):
@@ -51,9 +52,11 @@ class McpClient:
 def portal(tmp_path):
     port = free_port()
     server = start_server(tmp_path / 'portal.sqlite3', port)
-    yield f'http://127.0.0.1:{port}'
+    accounts = Accounts(tmp_path / 'portal.sqlite3', f'http://127.0.0.1:{port}')
+    yield accounts
     server.kill()
     server.wait()
+    accounts.close()
 
 
 @pytest.fixture
@@ -156,7 +159,7 @@ def test_protocol_and_tool_errors_are_reported_the_way_mcp_expects(agent):
 
 
 def test_stdout_carries_only_protocol_messages(portal, tmp_path):
-    client = McpClient(f'http://127.0.0.1:{free_port()}', '甲', tmp_path)
+    client = McpClient(portal, '甲', tmp_path, url=f'http://127.0.0.1:{free_port()}')
     client.initialize()
     failed = client.request('tools/call', {'name': 'portal_receive', 'arguments': {}})
     assert failed['result']['isError'] is True

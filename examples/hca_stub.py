@@ -1,6 +1,9 @@
 """A stand-in for HCA on the portal, for #92. It answers with fixed synthetic data and never reads a home.
 
-    PYTHONPATH=src python3 examples/hca_stub.py --url URL [--name hca-替身]
+    CLOUDYFAMI_PORTAL_TOKEN=... PYTHONPATH=src python3 examples/hca_stub.py --url URL [--name hca-替身]
+    PYTHONPATH=src python3 examples/hca_stub.py --url URL --token-file PATH
+
+The token comes from CLOUDYFAMI_PORTAL_TOKEN, then --token-file, as for the command line.
 
 Every answer says it is synthetic and labels where each fact would come from, as the HCA spec
 requires: sensing, what a person said, or HCA's guess. Questions it has no entry for get "不知道".
@@ -14,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
+from cloudyfami_portal.cli import SettingsError, read_token
 from cloudyfami_portal.http_link import PortalClient
 
 SYNTHETIC = '合成資料，不是任何真實住家的紀錄'
@@ -68,10 +72,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--url', required=True)
     parser.add_argument('--name', default='hca-替身')
+    parser.add_argument('--token-file')
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s hca-stub: %(message)s')
+    token = read_token(args.token_file)
+    if not token:
+        raise SettingsError('set the stand-in\'s token with CLOUDYFAMI_PORTAL_TOKEN or --token-file')
     try:
-        run(PortalClient(args.url, args.name))
+        run(PortalClient(args.url, args.name, token=token))
     except KeyboardInterrupt:
         pass
 

@@ -283,6 +283,9 @@ class Transfers:
                 shutil.rmtree(folder, ignore_errors=True)
         return len(ids)
 
+    def manifest(self, transfer_id):
+        return self._manifest(transfer_id)[0]
+
     def _manifest(self, transfer_id):
         with self._relay.transaction() as db:
             self._expire_stale(db)

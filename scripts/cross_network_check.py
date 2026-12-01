@@ -7,7 +7,8 @@
     python3 scripts/cross_network_check.py EVIDENCE_DIR addresses
 
 The other side runs `listen --exec handle.sh` as 乙, which answers PING with PONG and SEND-RECORDING
-with a file. Each step appends one JSON record to EVIDENCE_DIR/results.jsonl.
+with a file. Each step appends one JSON record to EVIDENCE_DIR/results.jsonl. 甲's token comes from
+CLOUDYFAMI_PORTAL_TOKEN.
 """
 import hashlib
 import json
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
 from cloudyfami_portal import inbox
+from cloudyfami_portal.cli import read_token
 from cloudyfami_portal.http_link import PortalClient
 from cloudyfami_portal.relay import State
 
@@ -115,7 +117,7 @@ def main():
         (evidence / 'started').write_text(str(time.time()))
     if step == 'addresses':
         return addresses(evidence)
-    client = PortalClient(portal_url(), '甲')
+    client = PortalClient(portal_url(), '甲', token=read_token())
     {'roundtrip': roundtrip, 'offline-send': offline_send, 'offline-collect': offline_collect,
      'recording': recording}[step](client, evidence)
 

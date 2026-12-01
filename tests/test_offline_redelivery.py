@@ -2,7 +2,7 @@ import signal
 import time
 
 import pytest
-from support import free_port, start_server
+from support import Accounts, free_port, start_server
 
 from cloudyfami_portal import Connectivity, DeliveryPolicy, Envelope, Mode, Relay
 from cloudyfami_portal.http_link import HttpLink, PortalClient, PortalUnreachable
@@ -30,16 +30,19 @@ def relay(tmp_path, clock):
 
 
 @pytest.fixture
-def portal(relay):
-    link = HttpLink(relay).start()
-    yield link.url
+def portal(relay, tmp_path):
+    accounts = Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
+    yield accounts
     link.stop()
+    accounts.close()
 
 
 def test_messages_sent_while_the_recipient_is_offline_arrive_in_order_once_it_returns(portal):
-    alice = PortalClient(portal, '甲')
+    alice = portal.client('甲')
     sent = [alice.send('乙', f'第 {n} 則') for n in range(10)]
-    bob = PortalClient(portal, '乙')
+    bob = portal.client('乙')
     received = []
     while batch := bob.receive(limit=4):
         for envelope in batch:
@@ -49,7 +52,7 @@ def test_messages_sent_while_the_recipient_is_offline_arrive_in_order_once_it_re
 
 
 def test_a_message_resent_three_times_reaches_the_recipient_once(portal):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     sent = alice.send('乙', '重送三次')
     for _ in range(3):
         alice.resend(sent)
@@ -59,22 +62,23 @@ def test_a_message_resent_three_times_reaches_the_recipient_once(portal):
 
 def test_sender_retries_while_the_portal_is_down_without_creating_a_second_message(tmp_path):
     port = free_port()
-    relay = Relay(tmp_path / 'portal.sqlite3')
+    relay, accounts = Relay(tmp_path / 'portal.sqlite3'), Accounts(tmp_path / 'portal.sqlite3')
+    accounts.url = f'http://127.0.0.1:{port}'
     started = []
 
     def portal_comes_back(_delay):
         if not started:
-            started.append(HttpLink(relay, port=port).start())
+            started.append(HttpLink(relay, port=port, registry=accounts.registry).start())
 
-    alice = PortalClient(f'http://127.0.0.1:{port}', '甲', retry_delays=(0, 0), sleep=portal_comes_back)
+    alice = accounts.client('甲', retry_delays=(0, 0), sleep=portal_comes_back)
     sent = alice.send('乙', '平台剛恢復')
     try:
-        bob = PortalClient(started[0].url, '乙')
-        assert bob.receive() == [sent]
-        assert [item['to'] for item in bob.transmissions()] == ['queued', 'delivered']
+        assert accounts.client('乙').receive() == [sent]
+        assert [item['to'] for item in accounts.client('營運').transmissions()] == ['queued', 'delivered']
     finally:
         started[0].stop()
         relay.close()
+        accounts.close()
 
 
 def test_an_unacknowledged_message_is_handed_out_again_after_the_ack_timeout(relay, clock):
@@ -113,7 +117,7 @@ def test_an_expired_message_is_not_delivered_but_stays_in_the_log(relay, clock):
 
 
 def test_a_lost_acknowledgement_does_not_show_the_recipient_a_duplicate(portal, relay, clock):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     sent = alice.send('乙', '回條在路上掉了')
     [received] = bob.receive()
     bob.acked.add(received.id)
@@ -133,7 +137,7 @@ def test_connectivity_needs_three_failures_to_go_offline_and_two_successes_to_co
 
 
 def test_client_reports_offline_only_after_three_failed_calls():
-    client = PortalClient(f'http://127.0.0.1:{free_port()}', '甲', timeout=1, retry_delays=())
+    client = PortalClient(f'http://127.0.0.1:{free_port()}', '甲', token='x', timeout=1, retry_delays=())
     for attempt in range(3):
         assert client.online
         with pytest.raises(PortalUnreachable):
@@ -145,10 +149,11 @@ def test_killing_the_relay_mid_delivery_loses_nothing_and_shows_nothing_twice(tm
     db, port = tmp_path / 'portal.sqlite3', free_port()
     url = f'http://127.0.0.1:{port}'
     server = start_server(db, port, '--ack-timeout', '0.5')
+    accounts = Accounts(db, url)
     try:
-        alice = PortalClient(url, '甲')
+        alice = accounts.client('甲')
         sent = [alice.send('乙', f'第 {n} 則') for n in range(10)]
-        bob = PortalClient(url, '乙', retry_delays=())
+        bob = accounts.client('乙', retry_delays=())
         first = bob.receive(limit=5)
         for envelope in first[:3]:
             bob.ack(envelope)
@@ -173,10 +178,11 @@ def test_killing_the_relay_mid_delivery_loses_nothing_and_shows_nothing_twice(tm
     finally:
         server.kill()
         server.wait()
+        accounts.close()
 
 
 def test_a_handler_that_replies_then_fails_does_not_reply_twice_when_rerun(portal, relay, clock):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     alice.send('乙', 'PING')
     runs = []
 

@@ -15,6 +15,7 @@ from urllib import parse
 from . import inbox
 from .envelope import Kind
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
+from .identity import Registry, Role
 from .relay import DeliveryPolicy, Relay, State
 from .transfer import DEFAULT_SPOOL_LIMIT, Transfers
 
@@ -26,8 +27,24 @@ class SettingsError(SystemExit):
     pass
 
 
+def read_token(token_file=None, config=None):
+    """This client's token: CLOUDYFAMI_PORTAL_TOKEN, then `token_file`, then the config's `token`.
+
+    There is deliberately no --token flag: a token on the command line shows up in `ps`.
+    """
+    if token := os.environ.get('CLOUDYFAMI_PORTAL_TOKEN'):
+        return token.strip()
+    if token_file:
+        path = Path(token_file).expanduser()
+        try:
+            return path.read_text(encoding='utf-8').strip()
+        except OSError as error:
+            raise SettingsError(f'cannot read token file {path}: {error}') from error
+    return (config or {}).get('token')
+
+
 def client_settings(args):
-    """Portal URL and client name: command line first, then environment, then the config file."""
+    """Portal URL, client name and token: command line first, then environment, then the config file."""
     config_path = args.config or os.environ.get('CLOUDYFAMI_PORTAL_CONFIG')
     config = {}
     if config_path or DEFAULT_CONFIG.exists():
@@ -41,7 +58,11 @@ def client_settings(args):
     if not url or not name:
         raise SettingsError('set the portal URL and this client\'s name with --url/--name, '
                             'CLOUDYFAMI_PORTAL_URL/CLOUDYFAMI_PORTAL_NAME, or a config file')
-    return url, name
+    token = read_token(args.token_file, config)
+    if not token:
+        raise SettingsError('set this client\'s token with CLOUDYFAMI_PORTAL_TOKEN, --token-file, '
+                            'or `token` in the config file; the portal operator issues it with `admin add`')
+    return url, name, token
 
 
 def acked_file(args, name):
@@ -51,13 +72,13 @@ def acked_file(args, name):
 
 
 def _client(args):
-    url, name = client_settings(args)
-    return PortalClient(url, name)
+    url, name, token = client_settings(args)
+    return PortalClient(url, name, token=token)
 
 
 def _receiving_client(args):
-    url, name = client_settings(args)
-    return PortalClient(url, name, acked_file=acked_file(args, name))
+    url, name, token = client_settings(args)
+    return PortalClient(url, name, token=token, acked_file=acked_file(args, name))
 
 
 def _print(args, record, text):
@@ -199,10 +220,12 @@ def cmd_mcp(args):
 
 def cmd_demo(args):
     with tempfile.TemporaryDirectory() as folder:
-        relay = Relay(os.path.join(folder, 'portal.sqlite3'))
-        link = HttpLink(relay).start()
+        db = os.path.join(folder, 'portal.sqlite3')
+        relay, registry = Relay(db), Registry(db)
+        link = HttpLink(relay, registry=registry).start()
         try:
-            alice, bob = PortalClient(link.url, '甲'), PortalClient(link.url, '乙')
+            alice, bob, operator = (PortalClient(link.url, name, token=registry.add(name, role))
+                                    for name, role in (('甲', Role.CLIENT), ('乙', Role.CLIENT), ('營運', Role.OPERATOR)))
             sent = alice.send('乙', '你好，這是經平台轉送的測試訊息')
             print(f'甲 送出 {sent.id}（{sent.size} 位元組，sha256 {sent.sha256[:12]}…）')
             for received in bob.receive(wait=2):
@@ -215,14 +238,15 @@ def cmd_demo(args):
                 print(f'甲 收到 {received.id}：{received.body.decode("utf-8")}')
                 alice.ack(received)
             print(f'乙 查到回條：{bob.status(reply.id, until=State.ACKED, wait=2)["state"]}')
-            print('傳送紀錄：')
-            for item in alice.transmissions():
+            print('傳送紀錄（營運者才看得到）：')
+            for item in operator.transmissions():
                 stamp = time.strftime('%H:%M:%S', time.localtime(item['at']))
                 print(f'  {stamp} {item["id"][:8]} {item["sender"]}→{item["recipient"]} {item["size"]}B '
                       f'{item["from"] or "-"}→{item["to"]} [{item["link"]}]')
         finally:
             link.stop()
             relay.close()
+            registry.close()
     return 0
 
 
@@ -232,9 +256,14 @@ def _base_config(path):
     try:
         data = tomllib.loads(Path(path).expanduser().read_text(encoding='utf-8'))
         config = BaseConfig(data['name'], dict(data.get('homes', {})), data.get('max_hops', 3))
-        return config, data.get('cloud'), float(data.get('tick_seconds', 1.0))
+        cloud, tick = data.get('cloud'), float(data.get('tick_seconds', 1.0))
     except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as error:
         raise SettingsError(f'cannot use base config {path}: {error}') from error
+    token = os.environ.get('CLOUDYFAMI_PORTAL_CLOUD_TOKEN') or data.get('cloud_token')
+    if cloud and not token:
+        raise SettingsError(f'base config {path} names a cloud but no cloud_token '
+                            '(or set CLOUDYFAMI_PORTAL_CLOUD_TOKEN)')
+    return config, cloud, tick, token
 
 
 CLEANUP_EVERY = 3600.0
@@ -269,11 +298,11 @@ def cmd_serve(args):
     if retention and retention < policy.ttl:
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
                             f'({policy.ttl / 86400:g} days)')
-    relay = Relay(args.db, policy=policy)
+    relay, registry = Relay(args.db, policy=policy), Registry(args.db)
     transfers = Transfers(relay, args.spool or f'{args.db}.spool', limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
                   if args.access_log else None)
-    link = HttpLink(relay, args.host, args.port, transfers=transfers, access_log=access_log)
+    link = HttpLink(relay, args.host, args.port, registry=registry, transfers=transfers, access_log=access_log)
     stop = threading.Event()
     worker = None
     tidy = threading.Thread(target=_keep_tidy, args=(relay, transfers, retention, stop), daemon=True)
@@ -282,8 +311,8 @@ def cmd_serve(args):
     if args.role == 'base':
         from .gateway import Base, HttpUplink
 
-        config, cloud, tick = _base_config(args.base_config)
-        base = Base(config, relay, transfers, uplink=HttpUplink(cloud) if cloud else None)
+        config, cloud, tick, cloud_token = _base_config(args.base_config)
+        base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None)
 
         def run_base():
             ticks = 0
@@ -310,6 +339,7 @@ def cmd_serve(args):
             if thread and thread.is_alive():
                 thread.join(timeout=5)
         relay.close()
+        registry.close()
         if access_log:
             access_log.close()
     return 0
@@ -318,7 +348,9 @@ def cmd_serve(args):
 def _client_options(parser):
     parser.add_argument('--url', help='portal URL, e.g. http://127.0.0.1:8790')
     parser.add_argument('--name', help="this client's name on the portal")
-    parser.add_argument('--config', help=f'TOML file with url and name (default: {DEFAULT_CONFIG})')
+    parser.add_argument('--config', help=f'TOML file with url, name and token (default: {DEFAULT_CONFIG})')
+    parser.add_argument('--token-file', help='file holding this client\'s token '
+                                             '(CLOUDYFAMI_PORTAL_TOKEN takes precedence)')
     parser.add_argument('--json', action='store_true', help='print one JSON object per line')
 
 

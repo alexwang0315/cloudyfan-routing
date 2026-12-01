@@ -1,9 +1,10 @@
+from support import Accounts
 from test_cli import cli, json_lines, portal  # noqa: F401  (portal is a fixture)
 from test_offline_redelivery import Clock
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.acked import AckedIds
-from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.http_link import HttpLink
 
 
 def ids(count):
@@ -46,20 +47,23 @@ def test_a_line_cut_short_by_a_crash_is_skipped(tmp_path):
 def test_a_restarted_client_does_not_see_a_message_it_acknowledged_before_the_receipt_was_lost(tmp_path):
     clock = Clock()
     relay = Relay(tmp_path / 'portal.sqlite3', clock=clock, policy=DeliveryPolicy(ack_timeout=30))
-    link = HttpLink(relay).start()
+    accounts = Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
     try:
         acked_file = tmp_path / 'acked-乙.txt'
-        sent = PortalClient(link.url, '甲').send('乙', '收件端重開前已處理')
-        bob = PortalClient(link.url, '乙', acked_file=acked_file)
+        sent = accounts.client('甲').send('乙', '收件端重開前已處理')
+        bob = accounts.client('乙', acked_file=acked_file)
         [received] = bob.receive()
         bob.acked.add(received.id)  # handled and remembered, then the client stopped before the receipt left
         clock.now += 31
-        restarted = PortalClient(link.url, '乙', acked_file=acked_file)
+        restarted = accounts.client('乙', acked_file=acked_file)
         assert restarted.receive() == []
         assert relay.status(sent.message_id)['state'] == 'acked'
     finally:
         link.stop()
         relay.close()
+        accounts.close()
 
 
 def test_listen_keeps_acknowledged_ids_in_the_state_folder(portal, tmp_path):  # noqa: F811

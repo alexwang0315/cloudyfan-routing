@@ -11,6 +11,7 @@ from urllib import error, parse, request
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, EnvelopeError, Kind
+from .identity import Action, NotAllowed
 from .relay import Conflict, NotFound, State
 from .transfer import CHUNK_MAX, DEFAULT_CHUNK, ChunkUnavailable, Manifest, StorageFull, TransferError
 
@@ -21,9 +22,14 @@ MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, CHUNK_MAX)
 
 
 CONSOLE = Path(__file__).with_name('console.html')
+OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',))}
 
 
 class BadRequest(ValueError):
+    pass
+
+
+class _Unauthenticated(Exception):
     pass
 
 
@@ -63,6 +69,11 @@ def _chunk_index(text):
         raise BadRequest('chunk index must be a whole number') from exc
 
 
+def _bearer(header):
+    scheme, _, token = (header or '').partition(' ')
+    return token.strip() if scheme.lower() == 'bearer' else None
+
+
 def _client_address(handler):
     """The caller's address. Behind a tunnel or proxy, the address it reports."""
     for header in ('CF-Connecting-IP', 'X-Forwarded-For'):
@@ -97,7 +108,7 @@ class AccessLog:
             self._file.close()
 
 
-def _handler(relay, transfers, access_log):
+def _handler(relay, transfers, registry, access_log):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -117,11 +128,20 @@ def _handler(relay, transfers, access_log):
             url = parse.urlsplit(self.path)
             parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
             query = parse.parse_qs(url.query)
+            principal = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
                 self._body = self._read_body()
-                status, payload = self._route(method, parts, query)
+                if (method, tuple(parts)) not in OPEN_ROUTES:
+                    principal = registry.authenticate(_bearer(self.headers.get('Authorization')))
+                    if principal is None:
+                        raise _Unauthenticated('a valid token is required: Authorization: Bearer <token>')
+                status, payload = self._route(method, parts, query, principal)
+            except _Unauthenticated as exc:
+                status, payload = 401, {'error': str(exc), 'code': 'unauthorized'}
+            except NotAllowed as exc:
+                status, payload = 403, {'error': str(exc), 'code': 'forbidden'}
             except (BadRequest, EnvelopeError, TransferError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -140,52 +160,75 @@ def _handler(relay, transfers, access_log):
                     'application/json; charset=utf-8'
             if access_log is not None:
                 access_log.write({'at': time.time(), 'ip': _client_address(self), 'method': method,
-                                  'path': parse.unquote(url.path), 'status': status})
+                                  'path': parse.unquote(url.path), 'status': status,
+                                  'principal': principal.name if principal else None})
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _route(self, method, parts, query):
+        def _route(self, method, parts, query, principal):
+            def allow(action, sender=None, recipient=None):
+                registry.check(principal, action, sender=sender, recipient=recipient)
+
             match method, parts:
                 case 'GET', ['health']:
                     return 200, {'ok': True}
                 case 'GET', [''] | ['console']:
                     return 200, _Page(CONSOLE.read_bytes())
                 case 'POST', ['v1', 'messages']:
-                    state = relay.submit(Envelope.from_json(self._json()), LINK)
-                    return 200, {'state': state.value}
+                    envelope = Envelope.from_json(self._json())
+                    allow(Action.SUBMIT, envelope.sender, envelope.recipient)
+                    return 200, {'state': relay.submit(envelope, LINK).value}
                 case 'GET', ['v1', 'messages', message_id]:
+                    message_id, wait = _message_id(message_id), _wait(query)
                     wait_for = State(query['until'][0]) if 'until' in query else None
-                    return 200, relay.status(_message_id(message_id), wait_for=wait_for, wait=_wait(query))
+                    record = relay.status(message_id)
+                    allow(Action.READ, record['sender'], record['recipient'])
+                    return 200, relay.status(message_id, wait_for=wait_for, wait=wait) if wait else record
                 case 'GET', ['v1', 'inbox', recipient]:
                     try:
                         limit = max(1, min(100, int(query.get('limit', ['10'])[0])))
                     except ValueError as exc:
                         raise BadRequest('limit must be a whole number') from exc
+                    allow(Action.COLLECT, recipient=recipient)
                     only = _only(query)
                     claimed = relay.claim(recipient, LINK, limit=limit, wait=_wait(query),
                                           accept=(lambda envelope: envelope.id in only) if only else None)
                     return 200, {'messages': [envelope.to_json() for envelope in claimed]}
                 case 'POST', ['v1', 'inbox', recipient, message_id, 'ack']:
-                    state = relay.ack(recipient, _message_id(message_id), LINK)
-                    return 200, {'state': state.value}
+                    message_id = _message_id(message_id)
+                    allow(Action.COLLECT, recipient=recipient)
+                    return 200, {'state': relay.ack(recipient, message_id, LINK).value}
                 case 'GET', ['v1', 'clients']:
+                    allow(Action.OPERATE)
                     return 200, {'clients': relay.clients()}
                 case 'GET', ['v1', 'transmissions']:
+                    allow(Action.OPERATE)
                     return 200, {'transmissions': relay.transmissions(),
                                  'transfers': transfers.list() if transfers else []}
                 case 'POST', ['v1', 'transfers'] if transfers:
-                    return 200, transfers.create(Manifest.from_json(self._json()), LINK)
+                    manifest = Manifest.from_json(self._json())
+                    allow(Action.SUBMIT, manifest.sender, manifest.recipient)
+                    return 200, transfers.create(manifest, LINK)
                 case 'GET', ['v1', 'transfers', transfer_id] if transfers:
-                    return 200, transfers.record(_message_id(transfer_id))
+                    transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)
+                    return 200, transfers.record(transfer_id)
                 case 'PUT', ['v1', 'transfers', transfer_id, 'chunks', index] if transfers:
+                    transfer_id = self._allow_transfer(allow, Action.UPLOAD, transfer_id)
                     data = self._raw(CHUNK_MAX)
-                    return 200, transfers.put_chunk(_message_id(transfer_id), _chunk_index(index), data, LINK)
+                    return 200, transfers.put_chunk(transfer_id, _chunk_index(index), data, LINK)
                 case 'GET', ['v1', 'transfers', transfer_id, 'chunks', index] if transfers:
-                    return 200, transfers.get_chunk(_message_id(transfer_id), _chunk_index(index))
+                    transfer_id = self._allow_transfer(allow, Action.READ, transfer_id)
+                    return 200, transfers.get_chunk(transfer_id, _chunk_index(index))
             raise NotFound('no such route')
+
+        def _allow_transfer(self, allow, action, transfer_id):
+            transfer_id = _message_id(transfer_id)
+            manifest = transfers.manifest(transfer_id)
+            allow(action, manifest.sender, manifest.recipient)
+            return transfer_id
 
         def _read_body(self):
             if self.headers.get('Transfer-Encoding'):
@@ -218,9 +261,10 @@ def _handler(relay, transfers, access_log):
 class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
-    def __init__(self, relay, host='127.0.0.1', port=0, *, transfers=None, access_log=None):
-        """Each request is recorded in `access_log`, an `AccessLog`, when one is given."""
-        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, access_log))
+    def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None):
+        """Callers are identified by their tokens in `registry`, a `Registry`. Each request is recorded
+        in `access_log`, an `AccessLog`, when one is given."""
+        self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -267,8 +311,16 @@ class ConflictError(PortalError):
     """The portal already holds a different message under this id."""
 
 
+class Unauthorized(PortalError):
+    """The portal does not accept this client's token: missing, wrong, rotated or disabled."""
+
+
+class Forbidden(PortalError):
+    """The portal knows this client but does not let it do this."""
+
+
 _ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
-                'conflict': ConflictError}
+                'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden}
 
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
@@ -299,10 +351,12 @@ class PortalClient:
     memory survives a restart of the client.
     """
 
-    def __init__(self, base_url, name, *, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS, sleep=time.sleep,
-                 acked_file=None):
+    def __init__(self, base_url, name, *, token, timeout=10.0, retry_delays=DEFAULT_RETRY_DELAYS,
+                 sleep=time.sleep, acked_file=None):
+        """`token` is the credential the portal issued for `name`, or for the base acting on its behalf."""
         self._base = base_url.rstrip('/')
         self.name = name
+        self._token = token
         self._timeout = timeout
         self._retry_delays = tuple(retry_delays)
         self._sleep = sleep
@@ -491,7 +545,10 @@ class PortalClient:
             body, content_type = json.dumps(payload).encode('utf-8'), 'application/json'
         else:
             content_type = 'application/octet-stream'
-        req = request.Request(self._base + path, data=body, method=method, headers={'Content-Type': content_type})
+        headers = {'Content-Type': content_type}
+        if self._token:
+            headers['Authorization'] = f'Bearer {self._token}'
+        req = request.Request(self._base + path, data=body, method=method, headers=headers)
         try:
             with request.urlopen(req, timeout=self._timeout + extra_timeout) as response:
                 content = response.read()

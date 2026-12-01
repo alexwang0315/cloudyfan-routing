@@ -47,16 +47,22 @@ class BaseConfig:
 
 
 class HttpUplink:
-    """The base's way into the cloud relay, acting on behalf of each client homed at the base."""
+    """The base's way into the cloud relay, acting on behalf of each client homed at the base.
 
-    def __init__(self, url, *, timeout=5.0):
+    Every request carries the base's own token: at the cloud the base is registered as a base, and the
+    clients homed at it are registered with it as their home.
+    """
+
+    def __init__(self, url, token, *, timeout=5.0):
         self.url = url
+        self._token = token
         self._timeout = timeout
         self._clients = {}
 
     def client(self, name):
         if name not in self._clients:
-            self._clients[name] = PortalClient(self.url, name, timeout=self._timeout, retry_delays=())
+            self._clients[name] = PortalClient(self.url, name, token=self._token, timeout=self._timeout,
+                                               retry_delays=())
             self._clients[name].keep_receipts = True
         return self._clients[name]
 

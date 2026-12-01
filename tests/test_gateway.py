@@ -7,11 +7,12 @@ import sys
 import time
 
 import pytest
-from support import clean_env, free_port, start_server
+from support import Accounts, clean_env, free_port, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
-from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.http_link import HttpLink
+from cloudyfami_portal.identity import Role
 from cloudyfami_portal.lora_link import LoRaLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
 from cloudyfami_portal.transfer import Manifest, Transfers
@@ -36,7 +37,12 @@ class Net:
             self.cloud = Relay(tmp_path / 'cloud.sqlite3', clock=self.clock)
             self.cloud_transfers = Transfers(self.cloud, tmp_path / 'cloud.spool')
             self.port = free_port()
-            self.cloud_link = HttpLink(self.cloud, port=self.port, transfers=self.cloud_transfers).start()
+            self.accounts = Accounts(tmp_path / 'cloud.sqlite3', f'http://127.0.0.1:{self.port}')
+            for name in uplinks:
+                self.accounts.token(name, Role.BASE)
+            for client, home in homes.items():
+                self.accounts.token(client, Role.CLIENT, None if home == 'cloud' else home)
+            self.cloud_link = self._serve_cloud()
         neighbors = {name: set() for name in bases}
         for a, b in edges:
             neighbors[a].add(b)
@@ -45,7 +51,7 @@ class Net:
         for name in bases:
             relay = Relay(tmp_path / f'{name}.sqlite3', clock=self.clock, policy=self.policy)
             transfers = Transfers(relay, tmp_path / f'{name}.spool')
-            uplink = HttpUplink(f'http://127.0.0.1:{self.port}', timeout=2) if name in uplinks else None
+            uplink = HttpUplink(self.accounts.url, self.accounts.token(name), timeout=2) if name in uplinks else None
             self.bases[name] = Base(BaseConfig(name, homes, max_hops), relay, transfers, uplink=uplink,
                                     lora=LoRaLink(name))
         self.channel = Channel([base.lora for base in self.bases.values()],
@@ -94,12 +100,17 @@ class Net:
         self.cloud_link.stop()
 
     def restore(self):
-        self.cloud_link = HttpLink(self.cloud, port=self.port, transfers=self.cloud_transfers).start()
+        self.cloud_link = self._serve_cloud()
+
+    def _serve_cloud(self):
+        return HttpLink(self.cloud, port=self.port, registry=self.accounts.registry,
+                        transfers=self.cloud_transfers).start()
 
     def close(self):
         if self.cloud:
             self.cloud_link.stop()
             self.cloud.close()
+            self.accounts.close()
         for base in self.bases.values():
             base.relay.close()
 
@@ -279,8 +290,12 @@ def test_flapping_internet_does_not_flip_the_base_back_and_forth(tmp_path):
 def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
     cloud_port, base_port = free_port(), free_port()
     cloud = start_server(tmp_path / 'cloud.sqlite3', cloud_port)
+    at_cloud = Accounts(tmp_path / 'cloud.sqlite3', f'http://127.0.0.1:{cloud_port}')
+    at_base = Accounts(tmp_path / 'base.sqlite3', f'http://127.0.0.1:{base_port}')
+    at_cloud.token('alice', Role.CLIENT, home='甲基地')
     config = tmp_path / 'base.toml'
     config.write_text(f'name = "甲基地"\ncloud = "http://127.0.0.1:{cloud_port}"\ntick_seconds = 0.2\n'
+                      f'cloud_token = "{at_cloud.token("甲基地", Role.BASE)}"\n'
                       '[homes]\nalice = "甲基地"\ndave = "cloud"\n', encoding='utf-8')
     base = subprocess.Popen(
         [sys.executable, '-B', '-m', 'cloudyfami_portal', 'serve', '--role', 'base', '--base-config', str(config),
@@ -288,8 +303,7 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
         env=clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert '甲基地' in base.stdout.readline()
-        alice = PortalClient(f'http://127.0.0.1:{base_port}', 'alice')
-        dave = PortalClient(f'http://127.0.0.1:{cloud_port}', 'dave')
+        alice, dave = at_base.client('alice'), at_cloud.client('dave')
         sent = alice.send('dave', '從基地經雲端')
         [got] = dave.receive(wait=10)
         assert got == sent
@@ -308,6 +322,8 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
         cloud.kill()
         base.wait()
         cloud.wait()
+        at_cloud.close()
+        at_base.close()
 
 
 class RecordingLoRa:

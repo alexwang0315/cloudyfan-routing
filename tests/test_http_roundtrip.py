@@ -1,6 +1,7 @@
 import threading
 
 import pytest
+from support import Accounts
 
 from cloudyfami_portal import Kind, Relay, State
 from cloudyfami_portal.http_link import AccessLog, HttpLink, PortalClient, PortalError
@@ -8,15 +9,17 @@ from cloudyfami_portal.http_link import AccessLog, HttpLink, PortalClient, Porta
 
 @pytest.fixture
 def portal(tmp_path):
-    relay = Relay(tmp_path / 'portal.sqlite3')
-    link = HttpLink(relay).start()
-    yield link.url
+    relay, accounts = Relay(tmp_path / 'portal.sqlite3'), Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
+    yield accounts
     link.stop()
     relay.close()
+    accounts.close()
 
 
 def test_two_clients_complete_a_round_trip_with_receipts(portal):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     sent = alice.send('乙', '你好')
     [received] = bob.receive(wait=2)
     assert received == sent and received.sha256 == sent.sha256
@@ -31,7 +34,7 @@ def test_two_clients_complete_a_round_trip_with_receipts(portal):
 
 
 def test_a_waiting_recipient_gets_the_message_as_soon_as_it_is_sent(portal):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     inbox = []
     listener = threading.Thread(target=lambda: inbox.extend(bob.receive(wait=5)))
     listener.start()
@@ -41,7 +44,7 @@ def test_a_waiting_recipient_gets_the_message_as_soon_as_it_is_sent(portal):
 
 
 def test_binary_content_arrives_unchanged(portal):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     payload = bytes(range(256)) * 64
     sent = alice.send('乙', payload, Kind.FILE)
     [received] = bob.receive(wait=2)
@@ -49,17 +52,17 @@ def test_binary_content_arrives_unchanged(portal):
 
 
 def test_transmission_log_records_who_what_and_each_state(portal):
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     sent = alice.send('乙', '紀錄')
     bob.ack(bob.receive(wait=2)[0])
-    log = [item for item in alice.transmissions() if item['id'] == sent.id]
+    log = [item for item in portal.client('營運').transmissions() if item['id'] == sent.id]
     assert [item['to'] for item in log] == ['queued', 'delivered', 'acked']
     assert {(item['sender'], item['recipient'], item['size'], item['link']) for item in log} == {
         ('甲', '乙', sent.size, 'http')}
 
 
 def test_malformed_and_unknown_requests_are_reported_not_swallowed(portal):
-    client = PortalClient(portal, '甲')
+    client = portal.client('甲')
     with pytest.raises(PortalError, match='404'):
         client.status('00' * 16)
     with pytest.raises(PortalError, match='400'):
@@ -70,27 +73,28 @@ def test_malformed_and_unknown_requests_are_reported_not_swallowed(portal):
 
 def test_unreachable_portal_is_an_explicit_error():
     with pytest.raises(PortalError, match='cannot reach'):
-        PortalClient('http://127.0.0.1:1', '甲', timeout=1, retry_delays=()).receive()
+        PortalClient('http://127.0.0.1:1', '甲', token='x', timeout=1, retry_delays=()).receive()
 
 
 def test_access_log_records_the_caller_address_behind_a_tunnel(tmp_path):
     import json
     from urllib import request
 
-    relay = Relay(tmp_path / 'portal.sqlite3')
+    relay, accounts = Relay(tmp_path / 'portal.sqlite3'), Accounts(tmp_path / 'portal.sqlite3')
     log_path = tmp_path / 'access.log'
     log = AccessLog(log_path)
-    link = HttpLink(relay, access_log=log).start()
+    link = HttpLink(relay, registry=accounts.registry, access_log=log).start()
     try:
         request.urlopen(request.Request(link.url + '/health', headers={'CF-Connecting-IP': '203.0.113.7'}))
-        PortalClient(link.url, '乙').receive()
+        accounts.client('乙', url=link.url).receive()
     finally:
         link.stop()
         relay.close()
         log.close()
+        accounts.close()
     rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
-    assert [(row['ip'], row['method'], row['path'], row['status']) for row in rows] == [
-        ('203.0.113.7', 'GET', '/health', 200), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200)]
+    assert [(row['ip'], row['method'], row['path'], row['status'], row['principal']) for row in rows] == [
+        ('203.0.113.7', 'GET', '/health', 200, None), ('127.0.0.1', 'GET', '/v1/inbox/乙', 200, '乙')]
 
 
 def test_requests_sharing_one_connection_do_not_leak_into_each_other(portal):
@@ -98,16 +102,18 @@ def test_requests_sharing_one_connection_do_not_leak_into_each_other(portal):
     import json
     from urllib import parse
 
-    alice, bob = PortalClient(portal, '甲'), PortalClient(portal, '乙')
+    alice, bob = portal.client('甲'), portal.client('乙')
     sent = alice.send('乙', '同一條連線')
     [received] = bob.receive()
-    connection = http.client.HTTPConnection(parse.urlsplit(portal).netloc, timeout=5)
+    connection = http.client.HTTPConnection(parse.urlsplit(portal.url).netloc, timeout=5)
     try:
         inbox = parse.quote('乙')
         connection.request('POST', f'/v1/inbox/{inbox}/{received.id}/ack', body=b'{}',
-                           headers={'Content-Type': 'application/json'})
+                           headers={'Content-Type': 'application/json',
+                                    'Authorization': f'Bearer {portal.token("乙")}'})
         assert connection.getresponse().read() and True
-        connection.request('GET', f'/v1/messages/{sent.id}')
+        connection.request('GET', f'/v1/messages/{sent.id}',
+                           headers={'Authorization': f'Bearer {portal.token("甲")}'})
         response = connection.getresponse()
         assert response.status == 200
         assert json.loads(response.read())['state'] == 'acked'
@@ -119,7 +125,7 @@ def test_the_web_console_is_served_at_the_root(portal):
     from urllib import request
 
     for path in ('/', '/console'):
-        with request.urlopen(portal + path) as response:
+        with request.urlopen(portal.url + path) as response:
             assert response.headers['Content-Type'] == 'text/html; charset=utf-8'
             page = response.read().decode('utf-8')
         assert '<title>Cloudyfami 平台主控台</title>' in page and "fetch(url, options)" in page

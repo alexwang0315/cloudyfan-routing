@@ -2,13 +2,12 @@ import hashlib
 import os
 
 import pytest
-from support import free_port
+from support import Accounts, free_port
 
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.http_link import (
     ChunkUnavailableError,
     HttpLink,
-    PortalClient,
     PortalError,
     PortalUnreachable,
     StorageFullError,
@@ -39,6 +38,7 @@ def sha256_of(path):
 class Portal:
     def __init__(self, tmp_path, *, limit=1024 * MiB, port=0):
         self.relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=30))
+        self.accounts = Accounts(tmp_path / 'portal.sqlite3')
         self.spool = tmp_path / 'spool'
         self.transfers = Transfers(self.relay, self.spool, limit=limit)
         self.port = port
@@ -46,7 +46,8 @@ class Portal:
         self.start()
 
     def start(self):
-        self.link = HttpLink(self.relay, port=self.port, transfers=self.transfers).start()
+        self.link = HttpLink(self.relay, port=self.port, registry=self.accounts.registry,
+                             transfers=self.transfers).start()
         self.port = self.link._server.server_address[1]
 
     def stop(self):
@@ -56,9 +57,13 @@ class Portal:
     def url(self):
         return f'http://127.0.0.1:{self.port}'
 
+    def client(self, name, **options):
+        return self.accounts.client(name, url=self.url, **options)
+
     def close(self):
         self.stop()
         self.relay.close()
+        self.accounts.close()
 
 
 @pytest.fixture
@@ -69,7 +74,7 @@ def portal(tmp_path):
 
 
 def deliver(portal, source, tmp_path, name='received.bin'):
-    bob = PortalClient(portal.url, '乙')
+    bob = portal.client('乙')
     [envelope] = bob.receive(wait=2)
     target = tmp_path / name
     bob.fetch(envelope, target)
@@ -79,7 +84,7 @@ def deliver(portal, source, tmp_path, name='received.bin'):
 
 def test_a_200_mb_file_arrives_with_the_same_hash(portal, tmp_path):
     source = write_random(tmp_path / 'recording.bin', 200 * MiB)
-    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
+    manifest = portal.client('甲').send_file('乙', source)
     _, _, target = deliver(portal, source, tmp_path)
     assert sha256_of(target) == sha256_of(source) == manifest.sha256
     record = portal.transfers.record(manifest.transfer_id)
@@ -93,7 +98,7 @@ def test_an_interrupted_upload_resumes_with_only_the_missing_chunks(tmp_path):
     portal = Portal(tmp_path, port=free_port())
     try:
         source = write_random(tmp_path / 'recording.bin', 20 * MiB)
-        alice = PortalClient(portal.url, '甲', retry_delays=())
+        alice = portal.client('甲', retry_delays=())
         manifest = Manifest.from_file(source, '甲', '乙')
 
         def cut_after_eight(index):
@@ -117,8 +122,8 @@ def test_an_interrupted_upload_resumes_with_only_the_missing_chunks(tmp_path):
 
 def test_a_chunk_damaged_on_the_way_down_is_fetched_again(portal, tmp_path, monkeypatch):
     source = write_random(tmp_path / 'recording.bin', 5 * MiB)
-    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
-    bob = PortalClient(portal.url, '乙')
+    manifest = portal.client('甲').send_file('乙', source)
+    bob = portal.client('乙')
     original = bob._download_chunk
     damaged = []
 
@@ -140,12 +145,12 @@ def test_a_chunk_damaged_on_the_way_down_is_fetched_again(portal, tmp_path, monk
 
 def test_a_chunk_damaged_on_the_portal_is_reported_and_uploaded_again(portal, tmp_path):
     source = write_random(tmp_path / 'recording.bin', 5 * MiB)
-    alice = PortalClient(portal.url, '甲')
+    alice = portal.client('甲')
     manifest = alice.send_file('乙', source)
     stored = portal.spool / manifest.id / '2'
     stored.write_bytes(b'\0' + stored.read_bytes()[1:])
 
-    bob = PortalClient(portal.url, '乙')
+    bob = portal.client('乙')
     [envelope] = bob.receive(wait=2)
     with pytest.raises(ChunkUnavailableError, match='chunk 2 is damaged'):
         bob.fetch(envelope, tmp_path / 'received.bin')
@@ -164,12 +169,12 @@ def test_a_file_larger_than_the_free_spool_is_refused_with_the_reason_logged(tmp
     portal = Portal(tmp_path, limit=5 * MiB)
     try:
         source = write_random(tmp_path / 'recording.bin', 8 * MiB)
-        alice = PortalClient(portal.url, '甲')
+        alice = portal.client('甲')
         with pytest.raises(StorageFullError, match='needs 8388608 bytes'):
             alice.send_file('乙', source)
-        [logged] = alice.transfers()
+        [logged] = portal.client('營運').transfers()
         assert logged['state'] == 'rejected' and 'needs 8388608 bytes' in logged['reason']
-        assert PortalClient(portal.url, '乙').receive() == []
+        assert portal.client('乙').receive() == []
     finally:
         portal.close()
 
@@ -177,7 +182,7 @@ def test_a_file_larger_than_the_free_spool_is_refused_with_the_reason_logged(tmp
 def test_space_is_freed_once_the_recipient_acknowledges(tmp_path):
     portal = Portal(tmp_path, limit=6 * MiB)
     try:
-        alice = PortalClient(portal.url, '甲')
+        alice = portal.client('甲')
         first = alice.send_file('乙', write_random(tmp_path / 'first.bin', 4 * MiB))
         with pytest.raises(StorageFullError):
             alice.send_file('乙', write_random(tmp_path / 'second.bin', 4 * MiB))
@@ -190,7 +195,7 @@ def test_space_is_freed_once_the_recipient_acknowledges(tmp_path):
 
 def test_a_chunk_that_does_not_match_the_manifest_is_rejected_and_counted(portal, tmp_path):
     source = write_random(tmp_path / 'recording.bin', 2 * MiB)
-    alice = PortalClient(portal.url, '甲')
+    alice = portal.client('甲')
     manifest = Manifest.from_file(source, '甲', '乙')
     alice._call('POST', '/v1/transfers', manifest.to_json())
     with pytest.raises(PortalError, match='400'):
@@ -202,10 +207,10 @@ def test_a_chunk_that_does_not_match_the_manifest_is_rejected_and_counted(portal
 
 def test_a_file_transfer_is_announced_once_even_when_uploaded_twice(portal, tmp_path):
     source = write_random(tmp_path / 'recording.bin', 2 * MiB)
-    alice = PortalClient(portal.url, '甲')
+    alice = portal.client('甲')
     manifest = alice.send_file('乙', source)
     alice.upload(manifest, source)
-    bob = PortalClient(portal.url, '乙')
+    bob = portal.client('乙')
     assert [envelope.id for envelope in bob.receive(wait=1)] == [manifest.id]
     assert bob.receive() == []
 
@@ -222,8 +227,8 @@ def test_inconsistent_manifests_are_rejected(change):
 
 def test_an_interrupted_download_resumes_after_the_chunks_already_saved(portal, tmp_path, monkeypatch):
     source = write_random(tmp_path / 'recording.bin', 5 * MiB)
-    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
-    bob = PortalClient(portal.url, '乙', retry_delays=())
+    manifest = portal.client('甲').send_file('乙', source)
+    bob = portal.client('乙', retry_delays=())
     original = bob._download_chunk
     fetched, cut = [], []
 
@@ -249,10 +254,10 @@ def test_an_interrupted_download_resumes_after_the_chunks_already_saved(portal, 
 
 def test_a_leftover_part_file_that_does_not_match_is_downloaded_again_from_the_start(portal, tmp_path):
     source = write_random(tmp_path / 'recording.bin', 3 * MiB)
-    manifest = PortalClient(portal.url, '甲').send_file('乙', source)
+    manifest = portal.client('甲').send_file('乙', source)
     target = tmp_path / 'received.bin'
     (tmp_path / 'received.bin.part').write_bytes(b'\0' * (2 * MiB))
-    bob = PortalClient(portal.url, '乙')
+    bob = portal.client('乙')
     [envelope] = bob.receive(wait=2)
     bob.fetch(envelope, target)
     assert sha256_of(target) == manifest.sha256

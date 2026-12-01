@@ -6,26 +6,31 @@ import threading
 import time
 
 import pytest
-from support import clean_env, free_port, start_server
+from support import Accounts, clean_env, free_port, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Relay
 from cloudyfami_portal.cli import SettingsError, build_parser, client_settings
-from cloudyfami_portal.http_link import HttpLink, PortalClient
+from cloudyfami_portal.http_link import HttpLink
 
 
 @pytest.fixture
 def portal(tmp_path):
     port = free_port()
     server = start_server(tmp_path / 'portal.sqlite3', port, '--ack-timeout', '1')
-    yield f'http://127.0.0.1:{port}'
+    accounts = Accounts(tmp_path / 'portal.sqlite3', f'http://127.0.0.1:{port}')
+    yield accounts
     server.kill()
     server.wait()
+    accounts.close()
 
 
 def cli(portal, name, *args, stdin=None, env=None, timeout=30):
-    command = [sys.executable, '-B', '-m', 'cloudyfami_portal', args[0], '--url', portal, '--name', name, *args[1:]]
+    """Run a client command as `name`, with its token in the environment."""
+    command = [sys.executable, '-B', '-m', 'cloudyfami_portal', args[0], '--url', portal.url, '--name', name,
+               *args[1:]]
+    env = {'CLOUDYFAMI_PORTAL_TOKEN': portal.token(name), **(env or {})}
     return subprocess.run(command, check=False, input=stdin, capture_output=True, text=True, timeout=timeout,
-                          env=clean_env(**(env or {})))
+                          env=clean_env(**env))
 
 
 def json_lines(output):
@@ -34,8 +39,9 @@ def json_lines(output):
 
 def test_send_and_listen_complete_a_round_trip_with_a_receipt(portal):
     listener = subprocess.Popen(
-        [sys.executable, '-B', '-m', 'cloudyfami_portal', 'listen', '--url', portal, '--name', '乙',
-         '--count', '1', '--json', '--wait', '1'], stdout=subprocess.PIPE, text=True, env=clean_env())
+        [sys.executable, '-B', '-m', 'cloudyfami_portal', 'listen', '--url', portal.url, '--name', '乙',
+         '--count', '1', '--json', '--wait', '1'], stdout=subprocess.PIPE, text=True,
+        env=clean_env(CLOUDYFAMI_PORTAL_TOKEN=portal.token('乙')))
     sent = cli(portal, '甲', 'send', '乙', '你好', '--wait-ack', '10', '--json')
     assert sent.returncode == 0, sent.stderr
     [receipt] = json_lines(sent.stdout)
@@ -73,7 +79,7 @@ def test_status_and_log_show_the_delivery_history(portal):
     cli(portal, '乙', 'listen', '--count', '1', '--wait', '1')
     status = cli(portal, '甲', 'status', sent['id'], '--json')
     assert [step['state'] for step in json_lines(status.stdout)[0]['history']] == ['queued', 'delivered', 'acked']
-    log = cli(portal, '甲', 'log')
+    log = cli(portal, '營運', 'log')
     assert log.returncode == 0
     assert f'{sent["id"][:8]} 甲→乙 text' in log.stdout and 'delivered→acked [http]' in log.stdout
 
@@ -107,15 +113,17 @@ def test_missing_settings_are_explained(tmp_path):
 
 def test_settings_come_from_arguments_then_environment_then_config_file(tmp_path, monkeypatch):
     config = tmp_path / 'client.toml'
-    config.write_text('url = "http://from-file:1"\nname = "file-name"\n', encoding='utf-8')
+    config.write_text('url = "http://from-file:1"\nname = "file-name"\ntoken = "file-token"\n', encoding='utf-8')
     parser = build_parser()
-    for key in ('CLOUDYFAMI_PORTAL_URL', 'CLOUDYFAMI_PORTAL_NAME', 'CLOUDYFAMI_PORTAL_CONFIG'):
+    for key in ('CLOUDYFAMI_PORTAL_URL', 'CLOUDYFAMI_PORTAL_NAME', 'CLOUDYFAMI_PORTAL_CONFIG',
+                'CLOUDYFAMI_PORTAL_TOKEN'):
         monkeypatch.delenv(key, raising=False)
-    assert client_settings(parser.parse_args(['log', '--config', str(config)])) == ('http://from-file:1', 'file-name')
+    assert client_settings(parser.parse_args(['log', '--config', str(config)])) == (
+        'http://from-file:1', 'file-name', 'file-token')
     monkeypatch.setenv('CLOUDYFAMI_PORTAL_NAME', 'env-name')
-    assert client_settings(parser.parse_args(['log', '--config', str(config)])) == ('http://from-file:1', 'env-name')
+    assert client_settings(parser.parse_args(['log', '--config', str(config)]))[1] == 'env-name'
     args = parser.parse_args(['log', '--config', str(config), '--name', 'arg-name', '--url', 'http://arg:2'])
-    assert client_settings(args) == ('http://arg:2', 'arg-name')
+    assert client_settings(args)[:2] == ('http://arg:2', 'arg-name')
     config.write_text('not toml', encoding='utf-8')
     with pytest.raises(SettingsError):
         client_settings(parser.parse_args(['log', '--config', str(config)]))
@@ -124,10 +132,10 @@ def test_settings_come_from_arguments_then_environment_then_config_file(tmp_path
 def test_listener_survives_the_portal_going_away_without_missing_or_repeating(tmp_path):
     relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=0.5))
     port = free_port()
-    link = HttpLink(relay, port=port).start()
-    url = f'http://127.0.0.1:{port}'
-    alice = PortalClient(url, '甲')
-    bob = PortalClient(url, '乙', retry_delays=())
+    accounts = Accounts(tmp_path / 'portal.sqlite3', f'http://127.0.0.1:{port}')
+    link = HttpLink(relay, port=port, registry=accounts.registry).start()
+    alice = accounts.client('甲')
+    bob = accounts.client('乙', retry_delays=())
     seen, stop, lost_receipt = [], threading.Event(), threading.Event()
 
     def handle(envelope):
@@ -144,7 +152,7 @@ def test_listener_survives_the_portal_going_away_without_missing_or_repeating(tm
             alice.send('乙', str(n))
         assert lost_receipt.wait(10)
         time.sleep(0.5)
-        link = HttpLink(relay, port=port).start()
+        link = HttpLink(relay, port=port, registry=accounts.registry).start()
         for n in (4, 5, 6):
             alice.send('乙', str(n))
         deadline = time.monotonic() + 10
@@ -152,12 +160,13 @@ def test_listener_survives_the_portal_going_away_without_missing_or_repeating(tm
             time.sleep(0.05)
         time.sleep(1.5)
         assert seen == ['1', '2', '3', '4', '5', '6']
-        assert sum(item['to'] == 'acked' for item in alice.transmissions()) == 6
+        assert sum(item['to'] == 'acked' for item in accounts.client('營運').transmissions()) == 6
     finally:
         stop.set()
         listener.join(timeout=5)
         link.stop()
         relay.close()
+        accounts.close()
 
 
 def test_reply_to_keeps_only_the_first_reply_to_a_message(portal):

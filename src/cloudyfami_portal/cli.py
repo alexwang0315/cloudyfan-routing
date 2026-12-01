@@ -70,6 +70,31 @@ def _wait_for_receipt(client, args, message_id):
     return client.status(message_id, until=State.ACKED, wait=args.wait_ack)['state']
 
 
+def cmd_ask(args):
+    from .compute import ComputeError, ComputeRequest, ask
+
+    client = _client(args)
+    prompt = args.prompt if args.prompt is not None else sys.stdin.read()
+    try:
+        request = ComputeRequest(prompt, system=args.system or '', data_class=args.data_class, prefer=args.prefer,
+                                 max_cost_usd=args.max_cost, max_output_tokens=args.max_tokens)
+    except ComputeError as error:
+        raise SettingsError(f'cannot ask: {error}') from error
+    try:
+        reply = ask(client, args.to, request, timeout=args.wait)
+    except TimeoutError as error:
+        print(f'cloudyfami-portal: {error}', file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(reply.__dict__, ensure_ascii=False), flush=True)
+    elif reply.status == 'ok':
+        print(reply.text, flush=True)
+        print(f'（{reply.model or "未註明模型"}，US${reply.cost_usd:.4f}）', file=sys.stderr)
+    else:
+        print(f'{args.to} 回覆 {reply.status}：{reply.reason}', file=sys.stderr)
+    return 0 if reply.status == 'ok' else 1
+
+
 def cmd_send(args):
     client = _client(args)
     kind = Kind.SIGNAL if args.signal else Kind.TEXT
@@ -334,6 +359,19 @@ def build_parser():
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,
                          help='bytes of spool shared by unfinished file transfers')
 
+    asking = commands.add_parser('ask', help='ask a compute worker (MRC by default) and print its answer')
+    _client_options(asking)
+    asking.add_argument('prompt', nargs='?', help='the question; read from stdin when omitted')
+    asking.add_argument('--to', default='mrc', help='the worker to ask (default: mrc)')
+    asking.add_argument('--system', help='system prompt for the model')
+    asking.add_argument('--data-class', choices=('general', 'care'), default='general',
+                        help='care: only a model running in the household may answer')
+    asking.add_argument('--prefer', choices=('auto', 'local', 'cloud'), default='auto')
+    asking.add_argument('--max-cost', type=float, default=0.0,
+                        help='most US dollars this question may cost (default 0: free models only)')
+    asking.add_argument('--max-tokens', type=int, default=1024)
+    asking.add_argument('--wait', type=float, default=120.0, help='seconds to wait for the answer')
+
     send = commands.add_parser('send', help='send a text message (reads stdin when TEXT is omitted)')
     _client_options(send)
     send.add_argument('recipient')
@@ -381,7 +419,8 @@ def build_parser():
 
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
-            'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp}
+            'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
+            'ask': cmd_ask}
 
 
 def main(argv=None):

@@ -44,7 +44,8 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `connectivity.py` | 斷線判定 |
 | `acked.py` | 收件端記住已回條的訊息代號，可存成檔案，重開後不重複處理 |
 | `http_link.py` | 網際網路這條鏈路：HTTP 轉接層，以及主動連出的客戶端 |
-| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`status`、`log`、`clients`、`mcp` |
+| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp` |
+| `compute.py` | 經平台要算力：算力請求與回覆的格式、`ask` 與 `serve`（見 [docs/compute.md](docs/compute.md)） |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
 | `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
 | `console.html` | 網頁主控台：在瀏覽器當一個客戶端，只用上面的 HTTP 介面 |
@@ -105,7 +106,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `GET /health` | 健康檢查 |
 | `POST /v1/messages` | 送出一則訊息 |
 | `GET /v1/messages/{id}?until=acked&wait=秒` | 查一則訊息的狀態與歷程；可等到指定狀態 |
-| `GET /v1/inbox/{客戶端}?wait=秒&limit=則數` | 領取排隊中的訊息，沒有訊息時可等待 |
+| `GET /v1/inbox/{客戶端}?wait=秒&limit=則數&only=代號,…` | 領取排隊中的訊息，沒有訊息時可等待；給 `only` 時只領指定的訊息，其餘照樣排隊 |
 | `POST /v1/inbox/{客戶端}/{id}/ack` | 回條 |
 | `GET /v1/transmissions` | 傳送紀錄，含每個檔案傳輸的統計 |
 | `GET /v1/clients` | 平台見過的客戶端與是否在線 |

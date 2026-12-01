@@ -48,6 +48,14 @@ def _wait(query):
         raise BadRequest('wait must be a number of seconds') from exc
 
 
+def _only(query):
+    """`only=<id>,<id>`: hand out just these messages and leave the rest of the inbox alone."""
+    ids = [item for value in query.get('only', []) for item in value.split(',') if item]
+    if len(ids) > 100:
+        raise BadRequest('only takes at most 100 message ids')
+    return {_message_id(item).hex() for item in ids}
+
+
 def _chunk_index(text):
     try:
         return int(text)
@@ -156,7 +164,9 @@ def _handler(relay, transfers, access_log):
                         limit = max(1, min(100, int(query.get('limit', ['10'])[0])))
                     except ValueError as exc:
                         raise BadRequest('limit must be a whole number') from exc
-                    claimed = relay.claim(recipient, LINK, limit=limit, wait=_wait(query))
+                    only = _only(query)
+                    claimed = relay.claim(recipient, LINK, limit=limit, wait=_wait(query),
+                                          accept=(lambda envelope: envelope.id in only) if only else None)
                     return 200, {'messages': [envelope.to_json() for envelope in claimed]}
                 case 'POST', ['v1', 'inbox', recipient, message_id, 'ack']:
                     state = relay.ack(recipient, _message_id(message_id), LINK)
@@ -325,8 +335,11 @@ class PortalClient:
         except ConflictError:
             return envelope
 
-    def receive(self, *, wait=0.0, limit=10):
+    def receive(self, *, wait=0.0, limit=10, only=None):
+        """Collect due messages. With `only`, a list of hex ids, just those; the rest stay queued."""
         path = f'/v1/inbox/{parse.quote(self.name, safe="")}?wait={wait}&limit={limit}'
+        if only:
+            path += '&only=' + ','.join(only)
         data = self._call('GET', path, extra_timeout=wait)
         fresh = []
         for item in data['messages']:

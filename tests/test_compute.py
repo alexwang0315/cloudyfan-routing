@@ -1,0 +1,159 @@
+import importlib.util
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib import error, request
+
+import pytest
+from test_cli import cli, portal  # noqa: F401  (portal is a fixture)
+
+from cloudyfami_portal import DeliveryPolicy, Relay
+from cloudyfami_portal.compute import ComputeError, ComputeReply, ComputeRequest, ask, serve
+from cloudyfami_portal.http_link import HttpLink, PortalClient
+
+WORKER = Path(__file__).resolve().parents[1] / 'examples' / 'ollama_worker.py'
+
+
+@pytest.fixture
+def link(tmp_path):
+    relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
+    link = HttpLink(relay).start()
+    yield link
+    link.stop()
+    relay.close()
+
+
+@pytest.fixture
+def worker(link):
+    """Run a compute worker named `算力` with the handler the test hands in."""
+    stops = []
+
+    def start(handle, name='算力'):
+        stop = threading.Event()
+        thread = threading.Thread(target=serve, args=(PortalClient(link.url, name), handle),
+                                  kwargs={'stop': stop, 'wait': 0.5}, daemon=True)
+        thread.start()
+        stops.append((stop, thread))
+
+    yield start
+    for stop, thread in stops:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def echo(request, envelope):
+    return ComputeReply(envelope.id, 'ok', text=f'答：{request.prompt}', model='test:echo')
+
+
+def test_requests_and_replies_keep_their_fields_and_refuse_bad_values():
+    request = ComputeRequest('多少？', system='簡短', data_class='care', prefer='local', max_cost_usd=0.02,
+                             max_output_tokens=64)
+    assert ComputeRequest.from_body(request.to_body()) == request
+    reply = ComputeReply('ab' * 16, 'refused', reason='照護資料只能在家裡算')
+    assert ComputeReply.from_body(reply.to_body()) == reply
+    for bad in ({'prompt': ' '}, {'prompt': 'x', 'data_class': 'secret'}, {'prompt': 'x', 'max_cost_usd': -1},
+                {'prompt': 'x', 'prefer': 'fast'}, {'prompt': 'x', 'max_output_tokens': 0}):
+        with pytest.raises(ComputeError):
+            ComputeRequest(**bad)
+    with pytest.raises(ComputeError):
+        ComputeRequest.from_body(json.dumps({'type': 'cloudyfami.compute.request', 'v': 2, 'prompt': 'x'}))
+
+
+def test_ask_gets_the_answer_and_leaves_other_messages_queued(link, worker):
+    asker = PortalClient(link.url, '甲')
+    other = PortalClient(link.url, '乙').send('甲', '先放著')
+    worker(echo)
+    reply = ask(asker, '算力', ComputeRequest('一加一'), timeout=10, poll=1)
+    assert (reply.status, reply.text, reply.model) == ('ok', '答：一加一', 'test:echo')
+    assert asker.status(other.id)['state'] == 'queued'
+    assert [envelope.body for envelope in asker.receive()] == ['先放著'.encode()]
+
+
+def test_a_request_the_worker_cannot_read_gets_an_error_reply(link, worker):
+    asker = PortalClient(link.url, '甲')
+    worker(echo)
+    body = json.dumps({'type': 'cloudyfami.compute.request', 'v': 1, 'prompt': ''}).encode()
+    sent = asker.send('算力', body)
+    [reply] = _wait_for_reply(asker)
+    decoded = ComputeReply.from_body(reply.body)
+    assert decoded.status == 'error' and decoded.request == sent.id and 'prompt' in decoded.reason
+
+
+def test_a_handler_that_fails_once_still_produces_exactly_one_reply(link, worker):
+    calls = []
+
+    def flaky(request, envelope):
+        calls.append(envelope.id)
+        if len(calls) == 1:
+            raise RuntimeError('model crashed')
+        return echo(request, envelope)
+
+    worker(flaky)
+    asker = PortalClient(link.url, '甲')
+    reply = ask(asker, '算力', ComputeRequest('再試一次'), timeout=15, poll=1)
+    assert reply.status == 'ok' and len(calls) == 2 and calls[0] == calls[1]
+    assert asker.receive(wait=1.5) == []
+
+
+def test_only_rejects_ids_that_are_not_message_ids(link):
+    with pytest.raises(error.HTTPError) as raised:
+        request.urlopen(link.url + '/v1/inbox/%E7%94%B2?only=xyz')
+    assert raised.value.code == 400
+
+
+def test_ask_from_the_command_line(portal):  # noqa: F811
+    stop = threading.Event()
+    thread = threading.Thread(target=serve, args=(PortalClient(portal, '算力'), echo),
+                              kwargs={'stop': stop, 'wait': 0.5}, daemon=True)
+    thread.start()
+    try:
+        answered = cli(portal, '甲', 'ask', '今天星期幾', '--to', '算力', '--wait', '20')
+        assert answered.returncode == 0, answered.stderr
+        assert answered.stdout.strip() == '答：今天星期幾' and 'test:echo' in answered.stderr
+        refused = cli(portal, '甲', 'ask', 'x', '--to', '算力', '--max-cost', '-1')
+        assert refused.returncode != 0 and 'max_cost_usd' in refused.stderr
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_the_ollama_worker_answers_with_the_local_model_and_drops_its_thinking(link, worker):
+    seen = []
+
+    class FakeOllama(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            body = json.dumps({'message': {'role': 'assistant', 'content': '<think>想一想</think>\n晴天'}}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    ollama = ThreadingHTTPServer(('127.0.0.1', 0), FakeOllama)
+    threading.Thread(target=ollama.serve_forever, daemon=True).start()
+    try:
+        spec = importlib.util.spec_from_file_location('ollama_worker', WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        worker(module.handler(f'http://127.0.0.1:{ollama.server_address[1]}', 'qwen2.5:3b', 'scout'))
+        worker(module.handler('http://127.0.0.1:1', 'qwen2.5:3b', 'scout'), name='壞掉的算力')
+        asker = PortalClient(link.url, '甲')
+        reply = ask(asker, '算力', ComputeRequest('明天天氣？', system='用一句話', data_class='care'), timeout=10, poll=1)
+        assert (reply.status, reply.text, reply.model, reply.cost_usd) == ('ok', '晴天', 'scout:qwen2.5:3b', 0.0)
+        assert seen[0]['messages'] == [{'role': 'system', 'content': '用一句話'}, {'role': 'user', 'content': '明天天氣？'}]
+        broken = ask(asker, '壞掉的算力', ComputeRequest('明天天氣？'), timeout=10, poll=1)
+        assert broken.status == 'error' and '本機模型沒有回應' in broken.reason
+    finally:
+        ollama.shutdown()
+
+
+def _wait_for_reply(client, attempts=20):
+    for _ in range(attempts):
+        found = client.receive(wait=0.5)
+        if found:
+            return found
+    raise AssertionError('no reply')

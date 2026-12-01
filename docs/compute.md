@@ -95,4 +95,4 @@ python3 -m cloudyfami_portal ask "今天適合出門散步嗎？" --to scout-com
 
 請求與回答都和一般訊息一樣端對端加密（#97）：`ask`、`serve` 用的客戶端在送出前加密、收到後解密，所以 MRC 與算力端看得到題目，平台與沿途的基地看不到。`ollama_worker.py` 與命令列 `ask` 第一次執行時會產生自己的金鑰（放在 `CLOUDYFAMI_PORTAL_STATE_DIR`），並把公鑰登記到平台。
 
-提問端與算力端都要有自己的憑證（#96）：營運者先用 `admin add scout-compute --role client --service --db ...` 登記算力端（`mrc` 也一樣加 `--service`）。標成平台服務，任何一戶的客戶端才能直接問它，它也能回任何人（#98，見 README 的「通訊許可」）；命令列 `ask` 與 `ollama_worker.py` 都從 `CLOUDYFAMI_PORTAL_TOKEN` 或 `--token-file` 讀憑證，見[使用說明](usage.md)的「身分與憑證」。
+提問端與算力端都要有自己的憑證（#96）：營運者先登記算力端：`mrc` 是 Cloudyfami 營運的平台服務，用 `admin add mrc --role client --service --db ...`，任何一戶都能問它、它也能回任何人；`scout-compute` 這類跑在住戶自己設備上的算力端，登記成那一戶的客戶端（`--customer <戶>`），同戶成員可以直接問它，`mrc` 也能把題目轉給它，別戶則不行（#98，見 README 的「通訊許可」）。命令列 `ask` 與 `ollama_worker.py` 都從 `CLOUDYFAMI_PORTAL_TOKEN` 或 `--token-file` 讀憑證，見[使用說明](usage.md)的「身分與憑證」。

@@ -173,7 +173,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 python3 -m cloudyfami_portal admin list --db <正式資料庫>                       # 看哪些客戶端還沒分戶
 python3 -m cloudyfami_portal admin set 家人 --customer 王家 --db <正式資料庫>    # 每個既有的客戶端補上它的戶
 python3 -m cloudyfami_portal admin set mrc --service --db <正式資料庫>           # mrc 是平台服務，誰都能找
-python3 -m cloudyfami_portal admin set scout-compute --service --db <正式資料庫> # 主控台「問 Scout」直接找它，它也是 Cloudyfami 自己跑的
+python3 -m cloudyfami_portal admin set scout-compute --customer 王家 --db <正式資料庫> # Scout 是這一戶自己的設備，算同一戶；mrc 是平台服務，照樣能把題目轉給它
 python3 -m cloudyfami_portal admin list --db <正式資料庫>                       # 確認該分戶的都分了
 ```
 

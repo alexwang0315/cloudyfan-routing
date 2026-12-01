@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -364,3 +365,7 @@ def test_the_owner_records_members_and_grants_and_reads_the_audit_from_the_comma
     endless = home('grant', 'hca-李家', '--category', 'event_summary', '--purpose', '家人關心', '--days', 'inf',
                    '--consent', '王一')
     assert endless.returncode == 2 and '3650 days' in endless.stderr
+    sqlite3.connect(tmp_path / 'draft.sqlite3').execute('CREATE TABLE grants (id INTEGER)').connection.close()
+    db = str(tmp_path / 'draft.sqlite3')
+    draft = home('grants')
+    assert draft.returncode == 2 and '舊版' in draft.stderr and 'Traceback' not in draft.stderr

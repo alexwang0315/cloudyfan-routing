@@ -392,7 +392,11 @@ NO_HOUSEHOLD_NOTE = ('還沒分戶的客戶端不和任何人同戶，只能和�
 def cmd_home(args):
     from .home_gate import GateError, HomeGate
 
-    gate = HomeGate(args.db, version='owner')
+    try:
+        gate = HomeGate(args.db, version='owner')
+    except GateError as error:
+        print(f'cloudyfami-portal home: {error}', file=sys.stderr)
+        return 2
     try:
         if args.action == 'member':
             gate.set_member(args.name, may_consent=not args.cannot_consent)

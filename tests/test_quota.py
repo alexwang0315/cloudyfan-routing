@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 from support import Accounts, clean_env
@@ -103,7 +104,7 @@ def test_the_operator_sets_and_resets_a_clients_limits(tmp_path):
     assert admin('甲', '--per-minute', '0').returncode == 2
 
 
-def test_files_registered_at_once_cannot_together_pass_the_senders_spool(portal, tmp_path):
+def test_files_registered_at_once_cannot_together_pass_the_senders_spool(portal, tmp_path, monkeypatch):
     import threading
 
     from support import opaque_manifest
@@ -123,6 +124,15 @@ def test_files_registered_at_once_cannot_together_pass_the_senders_spool(portal,
         except OverQuota:
             results.append('over')
 
+    # Widen the gap between checking the spool and reserving it, so a check outside the transaction loses.
+    original = Transfers._in_use
+
+    def slow_in_use(db, sender):
+        used = original(db, sender)
+        time.sleep(0.05)
+        return used
+
+    monkeypatch.setattr(Transfers, '_in_use', staticmethod(slow_in_use))
     threads = [threading.Thread(target=register, args=(manifest,)) for manifest in manifests]
     for thread in threads:
         thread.start()

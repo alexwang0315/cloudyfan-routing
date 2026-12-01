@@ -55,6 +55,8 @@ FORWARD = 'forward'
 DEFAULT_MAX_HOPS = 3
 # A base keeps trying for as long as an outage may last; ttl still bounds how long a message lives.
 BASE_POLICY = DeliveryPolicy(ack_timeout=120.0, max_attempts=50)
+# How long, in steps (about seconds), a sender the cloud rate limited waits before its next message goes.
+SLOWED_TICKS = 60
 _HOPS_TABLE = 'CREATE TABLE IF NOT EXISTS base_hops (message_id BLOB PRIMARY KEY, hops INTEGER NOT NULL)'
 
 
@@ -162,7 +164,7 @@ class Base:
         self._to_forget = deque()
         self.now = 0
         self._refused = set()
-        self._slowed = set()
+        self._slowed = {}
         self._key_problems = set()
         self._directory_problems = set()
         with relay.transaction() as db:
@@ -186,7 +188,6 @@ class Base:
 
     def step(self, now):
         self.now = now
-        self._slowed = set()
         while self._to_forget:
             self._forget(self._to_forget.popleft())
         if self.uplink is not None:
@@ -293,7 +294,7 @@ class Base:
 
     def _can_send_now(self, envelope):
         if self.online:
-            return envelope.sender not in self._slowed
+            return self._slowed.get(envelope.sender, 0) <= self.now
         return self.lora is not None and self.lora.accepts(envelope)
 
     def _send_on(self, envelope):
@@ -318,14 +319,16 @@ class Base:
                 self._record(envelope, 'held', f'cloud refused: {error}')
                 return
             except OverQuota as error:
-                if error.code == 'rate_limited':
-                    # Over the sender's messages a minute at the cloud: the rest of its this round waits too.
-                    self._slowed.add(envelope.sender)
-                    self._record(envelope, 'held', f'cloud over quota ({error.code}): {error}')
-                else:
-                    # Too large, or over the sender's spool: sending it again will not help.
+                if error.code == 'too_large':
+                    # Over the sender's size for one message: sending it again will not help.
                     self.relay.fail(envelope.message_id, CLOUD)
                     self._record(envelope, 'failed', f'cloud over quota ({error.code}): {error}')
+                    return
+                if error.code == 'rate_limited':
+                    # Over the sender's messages a minute at the cloud: its others wait out the minute too.
+                    self._slowed[envelope.sender] = self.now + SLOWED_TICKS
+                # Rate limited, or over the sender's spool until a file of its is collected: try again later.
+                self._record(envelope, 'held', f'cloud over quota ({error.code}): {error}')
                 return
             self._record(envelope, 'forwarded', 'cloud')
             if envelope.kind is Kind.RECEIPT or self.config.home_of(recipient) == CLOUD:

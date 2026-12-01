@@ -618,7 +618,9 @@ def test_a_base_holds_what_the_cloud_rate_limits_and_gives_up_on_what_it_never_w
     held = [entry for entry in net.history if entry['event'] == 'held' and 'rate_limited' in entry['detail']]
     assert held and all(entry['base'] == '甲基地' for entry in held)
 
-    net.accounts.registry.set_quota('alice', max_message_bytes=10)
+    assert net.bases['甲基地']._slowed['alice'] > net.bases['甲基地'].now
+    net.accounts.registry.set_quota('alice', max_message_bytes=10, per_minute=600)
+    net.bases['甲基地']._slowed.clear()
     too_big = net.send('甲基地', 'alice', 'dave', '這一則比十個位元組還長')
     net.run_until(lambda: net.state('甲基地', too_big) == 'failed', limit=200)
     assert any(event == 'failed' and 'too_large' in detail for _, event, detail in net.events(too_big))

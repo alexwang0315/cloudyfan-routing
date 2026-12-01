@@ -14,8 +14,14 @@ from cloudyfami_portal.http_link import AccessLog, FileCorrupted, HttpLink, Port
 from cloudyfami_portal.identity import Role
 from cloudyfami_portal.keys import KeyChanged, KeyStore
 from cloudyfami_portal.relay import DEFAULT_POLICY
-from cloudyfami_portal.sealing import Pair, seal
-from cloudyfami_portal.transfer import CHUNK_MIN, FileChanged, Manifest, TransferError, Transfers
+from cloudyfami_portal.sealing import CHUNK, Pair, SealError, seal, seal_chunk
+from cloudyfami_portal.transfer import (
+    CHUNK_MIN,
+    FileChanged,
+    Manifest,
+    Transfers,
+    open_file_info,
+)
 
 SECRET = '藏在客廳第三格抽屜的備用鑰匙'
 
@@ -223,12 +229,18 @@ def test_a_file_changed_after_it_was_prepared_is_not_sealed_again(portal, tmp_pa
 
 def test_a_file_a_base_reposts_under_another_clients_name_is_refused(portal, tmp_path):
     base = PortalClient(portal.url, '基地', token=portal.token('基地', Role.BASE))
-    manifest, _ = portal.client('丙').prepare_file('乙', a_file(tmp_path), chunk_size=CHUNK_MIN)
-    forged = dataclasses.replace(manifest.envelope(), sender='甲')
+    carol, source = portal.client('丙'), a_file(tmp_path)
+    manifest, _ = carol.prepare_file('乙', source, chunk_size=CHUNK_MIN)
+    pair = carol._keys().sending(carol.peer_key('乙'))
+    info, _ = open_file_info([pair], manifest)
+    key, data = pair.key(manifest.transfer_id, CHUNK), source.read_bytes()
+    forged = dataclasses.replace(manifest, sender='甲')
+    base.upload_chunks(forged, lambda index: seal_chunk(key, manifest.transfer_id, index,
+                                                        data[index * info.chunk_size:(index + 1) * info.chunk_size]))
     with pytest.raises(PortalError, match='400'):
-        base.resend(forged)
+        base.resend(forged.envelope())
     bob = portal.client('乙')
-    assert bob.receive(wait=1) == []
+    assert bob.receive(wait=2) == [] and [item['id'] for item in bob.refused] == [manifest.id]
     for read in (bob.file_info, lambda envelope: bob.fetch(envelope, tmp_path / 'received.bin')):
-        with pytest.raises(TransferError, match='header'):
-            read(forged)
+        with pytest.raises(SealError, match='does not open'):
+            read(forged.envelope())

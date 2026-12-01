@@ -463,7 +463,7 @@ def cmd_admin(args):
                       file=sys.stderr)
         elif args.action == 'set':
             changed = registry.set(args.name, customer=args.customer, external=args.external, service=args.service,
-                                   hca=args.hca, research=args.research)
+                                   hca=args.hca)
             print(f'已更新：{_describe(changed)}', file=sys.stderr)
         elif args.action == 'rotate':
             print(registry.rotate(args.name))
@@ -807,8 +807,6 @@ def build_parser():
     change.add_argument('--service', action=argparse.BooleanOptionalAction, default=None,
                         help='a Cloudyfami platform service')
     change.add_argument('--hca', action=argparse.BooleanOptionalAction, default=None, help="a household's HCA")
-    change.add_argument('--research', action=argparse.BooleanOptionalAction, default=None,
-                        help="one of the researcher's own clients (research mode)")
     for action, text in (('rotate', 'issue a new token; the old one stops working'),
                          ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')

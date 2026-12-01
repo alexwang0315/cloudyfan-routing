@@ -105,3 +105,38 @@ def test_each_kind_of_instance_needs_its_own_database_and_spool(tmp_path):
     _claim_spool(spool, normal)
     with pytest.raises(SettingsError, match='已經屬於'):
         _claim_spool(spool, tmp_path / 'lab.sqlite3')
+
+
+def test_a_failed_registration_does_not_decide_what_kind_a_new_database_is(tmp_path):
+    registry = Registry(tmp_path / 'new.sqlite3')
+    try:
+        with pytest.raises(RegistryError):
+            registry.add('X', 'client', research=True, hca=True)
+        assert registry.research is None
+        registry.add('王一', 'client')
+        assert registry.research is False
+    finally:
+        registry.close()
+
+
+def test_a_research_client_at_a_base_is_refused_over_http_when_writing_to_the_other_kind(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    from cloudyfami_portal.http_link import NotPermitted
+    from cloudyfami_portal.sealing import public_bytes
+
+    db = tmp_path / 'base.sqlite3'
+    relay, accounts = Relay(db), Accounts(db, at_base=True, cast=())
+    link = HttpLink(relay, registry=accounts.registry).start()
+    accounts.url = link.url
+    try:
+        accounts.token('alice', customer='王家', research=True)
+        accounts.registry.replace_cloud_copy([Party('dave', '王家')], set())
+        accounts.registry.keys.put('dave', public_bytes(X25519PrivateKey.generate()))
+        with pytest.raises(NotPermitted) as refused:
+            accounts.client('alice').send('dave', '越界')
+        assert refused.value.reason == 'research_boundary'
+    finally:
+        link.stop()
+        relay.close()
+        accounts.close()

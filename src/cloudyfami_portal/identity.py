@@ -190,8 +190,6 @@ class Registry:
         """Register a principal. Returns its token, or None for a client its base acts for."""
         check_name('name', name)
         role = Role(role)
-        if role is Role.CLIENT:
-            self.claim_mode(research)
         if home is not None:
             check_name('home', home)
             if role is not Role.CLIENT:
@@ -201,6 +199,8 @@ class Registry:
             if role is not Role.CLIENT:
                 raise RegistryError('only a client belongs to a household')
         _check_flags(role, external, service, hca, research)
+        if role is Role.CLIENT:
+            self.claim_mode(research)
         token = None if home else TOKEN_PREFIX + secrets.token_urlsafe(32)
         try:
             with self._lock:

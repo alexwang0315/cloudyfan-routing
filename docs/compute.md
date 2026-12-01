@@ -93,4 +93,6 @@ python3 -m cloudyfami_portal ask "今天適合出門散步嗎？" --to scout-com
 
 本機模型算力端範例：`examples/ollama_worker.py`，把題目轉給 Ollama 介面（Scout 的 AI HAT 服務在 `127.0.0.1:8000`，CPU 服務在 `127.0.0.1:11434`）。
 
+請求與回答都和一般訊息一樣端對端加密（#97）：`ask`、`serve` 用的客戶端在送出前加密、收到後解密，所以 MRC 與算力端看得到題目，平台與沿途的基地看不到。`ollama_worker.py` 與命令列 `ask` 第一次執行時會產生自己的金鑰（放在 `CLOUDYFAMI_PORTAL_STATE_DIR`），並把公鑰登記到平台。
+
 提問端與算力端都要有自己的憑證（#96）：營運者先用 `admin add scout-compute --role client --db ...` 登記算力端；命令列 `ask` 與 `ollama_worker.py` 都從 `CLOUDYFAMI_PORTAL_TOKEN` 或 `--token-file` 讀憑證，見[使用說明](usage.md)的「身分與憑證」。

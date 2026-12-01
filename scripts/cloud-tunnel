@@ -12,7 +12,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DATA="${CLOUDYFAMI_PORTAL_DATA:-$HOME/.local/share/cloudyfami-portal}"
 PORT="${CLOUDYFAMI_PORTAL_PORT:-8790}"
-PYTHON="${PYTHON:-python3}"
+# The relay needs the cryptography package; use the project's .venv when there is one.
+if [[ -x "$ROOT/.venv/bin/python" ]]; then PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"; else PYTHON="${PYTHON:-python3}"; fi
 CLOUDFLARED="${CLOUDFLARED:-cloudflared}"
 mkdir -p "$DATA"
 

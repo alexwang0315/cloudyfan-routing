@@ -1,6 +1,8 @@
 # 讓 AI 代理接上平台：MCP 伺服器
 
-`cloudyfami-portal mcp` 是一個 MCP 伺服器。支援 MCP 的代理掛上它之後，就成為平台上的一個客戶端，可以送訊息、收訊息、傳檔案。它走標準輸入輸出，不另開網路埠，也不需要安裝任何套件。
+`cloudyfami-portal mcp` 是一個 MCP 伺服器。支援 MCP 的代理掛上它之後，就成為平台上的一個客戶端，可以送訊息、收訊息、傳檔案。它走標準輸入輸出，不另開網路埠。需要 `cryptography` 套件，所以下面用專案的 `.venv/bin/python` 啟動（準備方式見 [README](../README.md) 的「執行」）。
+
+代理收發的訊息與檔案一樣端對端加密：伺服器在送出前加密、收到後解密並核對寄件人，代理看到的是原文。第一次啟動時會在 `--state-dir` 產生這個代理的金鑰，並在第一次呼叫工具時把公鑰登記到平台。被拒收的訊息（打不開、或寄件人金鑰變了）不會出現在 `portal_receive` 的結果裡；對方金鑰變了時，`portal_send` 會回錯誤並寫出新舊指紋，要人用 `cloudyfami-portal keys trust` 確認後才能再寄。
 
 ## 提供的工具
 
@@ -20,7 +22,7 @@
 先啟動轉送服務，並請營運者用 `admin add 甲 --role client` 登記這個代理、把憑證存成檔案（見[使用說明](usage.md)）。再登記伺服器。把 `<專案路徑>` 換成 `cloudyfami-portal` 資料夾的完整路徑，`甲` 換成這個代理在平台上的名稱，`<憑證檔>` 換成存憑證的檔案：
 
 ```bash
-claude mcp add cloudyfami-portal -s user -e PYTHONPATH=<專案路徑>/src -- python3 -B -m cloudyfami_portal mcp --url http://127.0.0.1:8790 --name 甲 --token-file <憑證檔>
+claude mcp add cloudyfami-portal -s user -e PYTHONPATH=<專案路徑>/src -- <專案路徑>/.venv/bin/python -B -m cloudyfami_portal mcp --url http://127.0.0.1:8790 --name 甲 --token-file <憑證檔>
 ```
 
 用 `--token-file` 而不是把憑證寫在 `-e` 裡，是因為 Claude Code 會把 `-e` 的值明文存在它的設定檔。
@@ -45,7 +47,7 @@ claude mcp remove cloudyfami-portal -s user
 {
   "mcpServers": {
     "cloudyfami-portal": {
-      "command": "python3",
+      "command": "<專案路徑>/.venv/bin/python",
       "args": ["-B", "-m", "cloudyfami_portal", "mcp", "--url", "http://127.0.0.1:8790", "--name", "甲",
                "--token-file", "<憑證檔>"],
       "env": {"PYTHONPATH": "<專案路徑>/src"}
@@ -62,7 +64,7 @@ claude mcp remove cloudyfami-portal -s user
 | `--name` | 這個代理在平台上的名稱 | 依序找 `CLOUDYFAMI_PORTAL_NAME`、設定檔 |
 | `--token-file` | 存這個代理憑證的檔案 | 先找 `CLOUDYFAMI_PORTAL_TOKEN`（它優先於這個參數），最後找設定檔的 `token` |
 | `--save-dir` | 收到的檔案存放處 | `~/Downloads/cloudyfami-portal` |
-| `--state-dir` | 回條過的訊息代號存放處，重開後不重複 | 依序找 `CLOUDYFAMI_PORTAL_STATE_DIR`、`~/.local/state/cloudyfami-portal` |
+| `--state-dir` | 這個代理的金鑰與記下的對方指紋，以及回條過的訊息代號（重開後不重複） | 依序找 `CLOUDYFAMI_PORTAL_STATE_DIR`、`~/.local/state/cloudyfami-portal` |
 
 設定檔的格式與位置見[使用說明](usage.md)的「設定檔」一節。
 

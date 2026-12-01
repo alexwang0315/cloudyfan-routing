@@ -2,11 +2,16 @@
 
 Cloudyfami 平台的平台轉送：把一個客戶端的訊息送給另一個客戶端，兩端各自連到平台，不必在同一個網路。依據 [ADR 0039](../docs/adr/0039-platform-relay-of-hca-summaries-to-granted-clients.md) 與 [ADR 0040](../docs/adr/0040-cloudyfami-platform-one-software-two-deployments.md)，整體規格見 [Cloudyfami 平台規格 v0.1](../docs/cloudyfami-portal-spec-v0.1-2026-11-27.md)。
 
-目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。還沒限制誰能寄給誰（#98），也還沒有加密（#97），所以仍只適用於測試環境。
+目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。從 [#97](https://github.com/alexwang0315/cloudyfan-routing/issues/97) 起，訊息與檔案端對端加密：平台與沿途的基地只轉送看不懂的密文，收件人能確認是署名的寄件人送的（見「端對端加密」）。還沒限制誰能寄給誰（#98），所以仍只適用於測試環境。
 
 ## 執行
 
-只用 Python 標準函式庫，需要 Python 3.12 以上。測試借用 `../cloudyfan-mrc` 的環境裡的 pytest。
+需要 Python 3.12 以上，以及加密用的 `cryptography` 套件（PyCA）。在這個資料夾準備一次環境，之後先 `source .venv/bin/activate`，下面的 `python3` 就是這個環境：
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install 'cryptography>=42' pytest ruff
+```
 
 **照著做一次來回：** 見[使用說明](docs/usage.md)，用三個終端機視窗完成文字、回條、傳檔與查紀錄。
 
@@ -32,7 +37,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 執行測試：
 
 ```bash
-../cloudyfan-mrc/.venv/bin/python -m pytest -q -p no:cacheprovider
+.venv/bin/python -m pytest -q -p no:cacheprovider
 ```
 
 ## 結構
@@ -41,16 +46,18 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 |---|---|
 | `envelope.py` | 訊息信封。完整形式是 JSON；精簡形式是一個不超過 200 位元組的封包，供 LoRa 使用。兩種形式可互相轉換，內容不變 |
 | `relay.py` | 轉送服務：排隊、領取、回條、狀態查詢、傳送紀錄與清理舊資料，存在 SQLite。它不知道訊息走哪條鏈路，也不知道誰在呼叫 |
-| `identity.py` | 身分登記與權限規則：客戶端、基地、營運者，各自的憑證只存雜湊值；誰能做什麼寫成一張規則表 |
-| `transfer.py` | 大檔：檔案清單、平台端的分塊暫存、續傳、損壞偵測與空間上限 |
+| `identity.py` | 身分登記與權限規則：客戶端、基地、營運者，各自的憑證只存雜湊值；誰能做什麼寫成一張規則表。也放公鑰目錄 |
+| `sealing.py` | 端對端加密的演算法與位元組排法：導出金鑰、封裝與拆封訊息內容和檔案分塊 |
+| `keys.py` | 裝置上的金鑰：自己的私鑰、換下來的舊私鑰、記下的對方指紋 |
+| `transfer.py` | 大檔：平台看得到的檔案清單與只有雙方看得到的檔案資訊、平台端的分塊暫存、續傳、損壞偵測與空間上限 |
 | `connectivity.py` | 斷線判定 |
 | `acked.py` | 收件端記住已回條的訊息代號，可存成檔案，重開後不重複處理 |
 | `http_link.py` | 網際網路這條鏈路：HTTP 轉接層，以及主動連出的客戶端 |
-| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp`、`admin` |
+| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp`、`keys`、`admin` |
 | `compute.py` | 經平台要算力：算力請求與回覆的格式、`ask` 與 `serve`（見 [docs/compute.md](docs/compute.md)） |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
 | `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
-| `console.html` | 網頁主控台：在瀏覽器當一個客戶端，只用上面的 HTTP 介面 |
+| `console.html` | 網頁主控台：在瀏覽器當一個客戶端，只用上面的 HTTP 介面；加解密用瀏覽器的 WebCrypto，位元組排法和 `sealing.py` 相同 |
 | `lora_link.py` | LoRa 這條鏈路：分段、重組、只補傳缺的段、優先順序、拒送過大的內容 |
 | `lora_sim.py` | 模擬的空中通道，會故意掉包、重複、亂序，可設定誰聽得到誰。不發射任何無線電 |
 | `gateway.py` | 基地角色：探測雲端、上下傳、斷網時經 LoRa 轉送、跳數上限、端對端回條 |
@@ -63,10 +70,10 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | 寄件與收件客戶端 | 名稱，1 到 32 位元組，不含控制字元與 `/` |
 | 建立時間 | 整數秒。用整數是為了讓精簡形式不損失精度 |
 | 類型 | 文字、短訊號、檔案 |
-| 內容 | 位元組 |
-| 大小與雜湊值 | 由內容算出。完整形式會附上並在接收時核對；精簡形式只帶雜湊值前 4 位元組 |
+| 內容 | 位元組。除了回條，一律是加密後的密文（見「端對端加密」） |
+| 大小與雜湊值 | 由內容算出，也就是密文的大小與雜湊值，平台看到並核對的就是這個。完整形式會附上並在接收時核對；精簡形式只帶雜湊值前 4 位元組 |
 
-精簡形式的固定開銷是 28 位元組加上兩個名稱的長度。超過 200 位元組時明確拒絕，不截斷；分段屬於 LoRa 鏈路轉接層（#93）。
+精簡形式的固定開銷是 28 位元組加上兩個名稱的長度，加密再多 29 位元組。超過 200 位元組時明確拒絕，不截斷；分段屬於 LoRa 鏈路轉接層（#93）。
 
 ## 投遞狀態
 
@@ -114,6 +121,9 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `POST /v1/inbox/{客戶端}/{id}/ack` | 回條 | 代表這個客戶端者 |
 | `GET /v1/transmissions` | 傳送紀錄，含每個檔案傳輸的統計 | 營運者 |
 | `GET /v1/clients` | 平台見過的客戶端與是否在線 | 營運者 |
+| `PUT /v1/keys/{客戶端}` | 登記這個客戶端的公鑰，內容是 `{"public_key": "<base64>"}`；同一把再登記一次不改紀錄 | 代表這個客戶端者 |
+| `GET /v1/keys/{客戶端}` | 查一個客戶端的公鑰與指紋 | 任何登入的身分 |
+| `GET /v1/keys` | 整份公鑰目錄，給基地同步用 | 基地、營運者 |
 | `POST /v1/transfers` | 登記一個檔案傳輸並預留暫存空間；再登記一次會回報還缺哪些塊 | 寄件人是自己的客戶端；任何基地 |
 | `GET /v1/transfers/{id}` | 檔案傳輸的狀態、缺少的塊與統計 | 營運者；代表寄件人或收件人者 |
 | `PUT /v1/transfers/{id}/chunks/{序號}` | 上傳一塊 | 代表寄件人者；任何基地 |
@@ -127,9 +137,27 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 - **憑證：** `cfp_` 開頭的隨機字串，由營運者用 `admin add` 發出，只印一次。資料庫只存它的 sha256，連線紀錄只記身分名稱，不記憑證。
 - **登記：** 客戶端不能自己註冊。營運者用 `admin add`、`rotate`、`disable`、`enable`、`list` 管理（見[使用說明](docs/usage.md)的「身分與憑證」）。換憑證不換身分，之前的訊息與歷程都還在；停用後這個身分的所有請求都被拒。
 - **住在基地的客戶端：** 在雲端登記時加 `--home 基地名稱`，它在雲端沒有自己的憑證，由那個基地代為收發。
-- **已知缺口：** 基地為了轉送，可以用任何寄件人名稱送出與上傳檔案，所以一個基地的憑證外流就能冒名寄件。這要等訊息簽章（#97）補上。誰能寄給誰（#98）、加密（#97）、LoRa 上的身分驗證都還沒做。
+- **基地可以用任何寄件人名稱送出：** 基地為了轉送別的基地的訊息，平台允許它用任何寄件人名稱送出與上傳檔案。#97 之後這不再能冒名：基地沒有那個寄件人的私鑰，封不出收件人會接受的訊息，收件人會拒收。基地仍能偽造回條（見「端對端加密」）。
+- **還沒做的：** 誰能寄給誰（#98）、LoRa 上的身分驗證。
 
 登記表和轉送服務共用同一個資料庫檔，但各自一張表；`relay.py` 不知道身分的存在，檢查都在 HTTP 這一層。
+
+## 端對端加密
+
+訊息與檔案在寄件端的裝置上就加密，只有收件人打得開（#97，ADR 0039 決定二第一條與第八條）。平台、通道與沿途的基地只轉送看不懂的密文；收件人也能確認訊息真的是署名的寄件人送的，途中沒被改過。
+
+- **平台還看得到什麼：** 誰寄給誰、什麼時候、類型、投遞狀態與回條，以及密文的大小。密文只比原文多 29 位元組，所以等於看得到原文大概多長。檔案看得到總大小、每塊大小、塊數與每塊密文的雜湊值；檔名、原文雜湊值看不到。
+- **怎麼做到的：** 每個客戶端在自己的裝置上有一把金鑰（X25519），公鑰登記在所屬的平台或基地。寄件時用自己的私鑰與對方的公鑰，以訊息代號當鹽，經 HKDF-SHA256 算出這一則專用的金鑰，內容用 AES-256-GCM 加密；信封上的代號、寄件人、收件人、時間與類型一起受保護，搬到別的信封下就打不開。只有寄件人與收件人算得出這把金鑰，所以打得開就代表是寄件人封的。位元組排法見 `sealing.py`，網頁主控台用同一套，`tests/test_sealing.py` 釘住一組固定結果。
+- **拒收：** 收件端的程式庫遇到沒加密、打不開、或寄件人金鑰跟記下的不一樣的訊息，一律不交給使用者或處理程式。它照樣回條，免得平台一直重送，並把原因寫進警告與 `PortalClient.refused`。要注意寄件人看到的是「已回條」，看不出被拒收。寄件人的公鑰在收件端所屬的地方還查不到時（例如基地還沒同步到），先不回條，等平台重新投遞時再試。
+- **補上 #96 的缺口：** 基地仍可以用任何寄件人名稱送出，但沒有那個人的私鑰，收件人不會接受。
+- **第一次相信平台（TOFU）：** 第一次用到對方的公鑰時，把它的指紋記在 `<狀態資料夾>/keys/<名稱>.peers.json`。之後目錄給的不一樣，就不再寄給對方、也不收對方的訊息（`KeyChanged`），直到你執行 `keys trust 對方`。第一次那把是相信平台給的；擔心時用 `keys show` 印出指紋，雙方當面或打電話核對。
+- **換金鑰：** `keys rotate` 產生新金鑰並登記，舊的移到 `<名稱>.old/` 保留 14 天（訊息最多在平台上留 7 天），換之前寄來的訊息照樣打得開。對方下次用到時會發現你的金鑰變了，要核對後 `keys trust`。
+- **一個名稱一台裝置：** 私鑰只在那台裝置上。同一個名稱在兩台裝置上用，兩把公鑰會互相蓋掉。網頁主控台請另外登記一個名稱。
+- **回條沒有加密：** 回條只帶它回覆的訊息代號，由基地或平台代收件人發出。基地可以偽造回條，但那是中繼資料，不是內容。
+- **沒有前向保密：** 用的是長期金鑰。私鑰外流時，過去被錄下的密文都能解開。
+- **LoRa 的代價：** 每則訊息多 29 位元組。一個 200 位元組的 LoRa 封包，在 alice 與 bob 之間扣掉加密後還放得下 125 位元組的內容（加密前 154 位元組），名稱越長越少；放不下就分成兩段，鏈路本來就會分段。
+
+金鑰預設放在 `~/.local/state/cloudyfami-portal/keys/`，私鑰檔只有自己讀得到（`0600`），資料夾 `0700`。`send`、`send-file`、`listen`、`mcp`、`ask` 第一次用時自動產生金鑰，並在第一次連上時登記公鑰。
 
 ## 大檔傳輸
 
@@ -145,7 +173,8 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
   │                            暫存空間釋放 ◄───────────────────── 回條
 ```
 
-- **分塊：** 預設每塊 1 MiB，可設 64 KiB 到 8 MiB。
+- **加密：** 每一塊各自用 AES-256-GCM 加密，多 16 位元組。平台看到的檔案清單只有密文的大小與雜湊值；檔名、原文大小與原文雜湊值加密放在清單的 `sealed` 欄，平台原封不動轉交。收件端逐塊核對密文雜湊值、解密、再核對原文雜湊值，最後核對整個檔案。同一塊重新加密會得到同樣的位元組，所以續傳照常；寄件端加密前先核對原文雜湊值，檔案在準備後被改過就停下來（`FileChanged`）。
+- **分塊：** 預設每塊 1 MiB，可設 64 KiB 到 8 MiB（原文大小）。
 - **續傳：** 上傳中斷後再呼叫一次上傳，客戶端只補傳平台回報缺少的塊。下載中斷時，已收到的塊留在 `<目的檔>.part`；下次下載同一個檔案時，先逐塊重新核對雜湊值，從第一個不符或缺少的塊接著下載。只有連不上平台才保留 `.part`，雜湊值不符等其他錯誤會刪掉重來。
 - **傳輸途中損壞：** 收件端發現某塊雜湊值不符，重新下載那一塊，最多 3 次。
 - **平台上損壞：** 平台在交出一塊之前重新核對。不符就把那塊標為缺少，回報收件端，寄件端再上傳一次即可。
@@ -167,7 +196,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 
 每個框不超過 200 位元組。標記是訊息代號的前 6 位元組。
 
-- **分段：** 訊息先編成精簡形式，每段最多 191 位元組。
+- **分段：** 訊息先編成精簡形式，每段最多 191 位元組。內容已經加密，鏈路原封不動地分段；加密讓每則多 29 位元組（見「端對端加密」）。
 - **只補缺的段：** 收件端湊齊就回完成框；段落停止進來時回狀態框，寄件端只補傳缺的段。寄件端等不到任何回應時整則重送。
 - **次數上限：** 預設最多 5 輪，用完標為失敗，原因記在鏈路紀錄。
 - **優先順序：** 短訊號先送，其次文字，最後小檔案。回應框永遠排在資料前面。

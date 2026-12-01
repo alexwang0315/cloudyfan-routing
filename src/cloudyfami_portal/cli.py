@@ -307,6 +307,7 @@ def cmd_demo(args):
             alice, bob = (connect(link.url, name, registry.add(name, Role.CLIENT, customer='示範戶'),
                                   state_dir=folder) for name in ('甲', '乙'))
             operator = PortalClient(link.url, '營運', token=registry.add('營運', Role.OPERATOR))
+            bob.publish_key()
             sent = alice.send('乙', '你好，這是經平台轉送的測試訊息')
             print(f'甲 送出 {sent.id}（{sent.size} 位元組，sha256 {sent.sha256[:12]}…）')
             print(f'平台上存的是密文（{relay.status(sent.message_id)["size"]} 位元組），平台自己打不開')

@@ -314,3 +314,10 @@ def test_keys_from_the_command_line_show_pin_rotate_and_trust(portal, tmp_path):
     trusted = cli(portal, '乙', 'keys trust', '甲', rotated['fingerprint'], *here)
     assert trusted.returncode == 0 and '取代' in trusted.stdout, trusted.stderr
     assert cli(portal, '乙', 'send', '甲', '核對過了', '--wait-ack', '0', *here).returncode == 0
+
+
+def test_demo_completes_a_round_trip():
+    demo = subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', 'demo'], check=False, capture_output=True,
+                          text=True, timeout=60, env=clean_env())
+    assert demo.returncode == 0, demo.stderr
+    assert '乙 核對雜湊值：一致' in demo.stdout and demo.stdout.count('查到回條：acked') == 2

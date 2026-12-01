@@ -6,7 +6,10 @@ Frames (every frame fits one packet of FRAME_MAX_BYTES):
     STATUS  0x02 | tag (6) | total (1) | bitmap of the segments received so far
     DONE    0x03 | tag (6)
 
-The tag is the first six bytes of the message id. `hops` is how many more LoRa transmissions the
+The high four bits of the first byte name the network the frame belongs to: 0 for a normal instance,
+1 for a research one (#104, #109). A link ignores every frame of another network, so a research base
+and a normal one within range of each other never take, acknowledge or answer each other's messages,
+even for clients of the same name. The tag is the first six bytes of the message id. `hops` is how many more LoRa transmissions the
 message may take; bases use it to stop forwarding (ADR 0040). The receiver answers DONE once it holds every
 segment, or STATUS with what it is missing when segments stop arriving. The sender resends only the
 missing segments, for a bounded number of rounds, then gives up and records why.
@@ -25,6 +28,7 @@ from .envelope import COMPACT_MAX_BYTES, Envelope, EnvelopeError, Kind
 FRAME_MAX_BYTES = COMPACT_MAX_BYTES
 TAG_BYTES = 6
 DATA, STATUS, DONE = 0x01, 0x02, 0x03
+GENERAL_NETWORK, RESEARCH_NETWORK = 0, 1
 _DATA_HEADER = 1 + TAG_BYTES + 2
 SEGMENT_BYTES = FRAME_MAX_BYTES - _DATA_HEADER
 MAX_SEGMENTS = 255
@@ -100,8 +104,12 @@ def _unbitmap(total, bits):
 class LoRaLink:
     """One end of a LoRa link. Feed it frames with `receive`, take frames to transmit with `poll`."""
 
-    def __init__(self, name, *, policy=DEFAULT_LINK_POLICY, on_message=None, on_delivered=None, on_failed=None):
+    def __init__(self, name, *, network=GENERAL_NETWORK, policy=DEFAULT_LINK_POLICY, on_message=None,
+                 on_delivered=None, on_failed=None):
+        if not 0 <= network <= 15:
+            raise ValueError('network must be 0..15')
         self.name = name
+        self.network = network
         self.policy = policy
         self.on_message = on_message or (lambda envelope, hops: None)
         self.on_delivered = on_delivered or (lambda envelope: None)
@@ -172,7 +180,7 @@ class LoRaLink:
                 heapq.heappop(self._queue)
                 continue
             index = item.pending.pop(0)
-            frames.append(bytes([DATA]) + tag + bytes([index, len(item.segments)]) + item.segments[index])
+            frames.append(self._head(DATA) + tag + bytes([index, len(item.segments)]) + item.segments[index])
             if not item.pending:
                 heapq.heappop(self._queue)
                 item.waiting_since = now
@@ -181,8 +189,8 @@ class LoRaLink:
     def receive(self, frame, now):
         if not frame:
             return
-        kind, tag = frame[0], frame[1:1 + TAG_BYTES]
-        if len(tag) != TAG_BYTES:
+        kind, tag = frame[0] & 0x0F, frame[1:1 + TAG_BYTES]
+        if frame[0] >> 4 != self.network or len(tag) != TAG_BYTES:
             return
         if kind == DATA and len(frame) > _DATA_HEADER:
             self._on_data(tag, frame[7], frame[8], frame[_DATA_HEADER:], now)
@@ -202,7 +210,7 @@ class LoRaLink:
 
     def _on_data(self, tag, index, total, segment, now):
         if tag in self._finished:
-            self._queue_control(bytes([DONE]) + tag)
+            self._queue_control(self._head(DONE) + tag)
             return
         if not 1 <= total <= MAX_SEGMENTS or index >= total:
             return
@@ -228,7 +236,7 @@ class LoRaLink:
         self._finished[tag] = None
         while len(self._finished) > _REMEMBERED_FINISHED:
             self._finished.popitem(last=False)
-        self._queue_control(bytes([DONE]) + tag)
+        self._queue_control(self._head(DONE) + tag)
         self._record(now, envelope.id, 'received', f'{len(packed)} bytes in {total} segments')
         self.on_message(envelope, hops)
 
@@ -277,8 +285,11 @@ class LoRaLink:
 
     def _send_status(self, tag, incoming, now):
         incoming.status_sent_at = now
-        self._queue_control(bytes([STATUS]) + tag + bytes([incoming.total]) + _bitmap(incoming.total,
+        self._queue_control(self._head(STATUS) + tag + bytes([incoming.total]) + _bitmap(incoming.total,
                                                                                       incoming.segments))
+
+    def _head(self, kind):
+        return bytes([self.network << 4 | kind])
 
     def _queue_control(self, frame):
         if frame not in self._control:

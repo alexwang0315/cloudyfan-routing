@@ -37,12 +37,20 @@ last on the air: its own short signals first, then the rest of its own, then eve
 its own HCA still sends only structured short signals (Q52): anything else from it waits for the
 internet. When the base a message is for refuses it (one of its clients may not get it), that base
 sends back a refusal, a receipt marked REFUSED, so the bases holding the message stop sending it.
+
+Receipts and refusals are signed (#109): the recipient's home base signs each with its own key, and
+every base takes the public keys of the others from its configuration (`base_keys`). A base drops a
+receipt that the recipient's home base did not sign, by whatever path it came, so nothing can mark a
+message delivered or refused but that base. Over LoRa, a research base and a normal one keep to
+networks of their own (see `lora_link`).
+
 Everything here is tried in the LoRa simulation only; no radio is used.
 """
 import threading
 from collections import deque
 from dataclasses import dataclass, field
 
+from . import receipt as receipts
 from .connectivity import Connectivity, Mode
 from .envelope import Envelope, Kind, check_name
 from .http_link import (
@@ -54,7 +62,7 @@ from .http_link import (
     PortalUnreachable,
     Unauthorized,
 )
-from .lora_link import Priority, RefusedOnLink
+from .lora_link import GENERAL_NETWORK, RESEARCH_NETWORK, Priority, RefusedOnLink
 from .permission import DISABLED, EXTERNAL, HCA_FILE, NO_CONSENT, Party
 from .relay import Conflict, DeliveryPolicy, NotFound, State
 from .transfer import Manifest, TransferError
@@ -66,7 +74,6 @@ DEFAULT_MAX_HOPS = 3
 BASE_POLICY = DeliveryPolicy(ack_timeout=120.0, max_attempts=50)
 # How long, in steps (about seconds), a sender the cloud rate limited waits before its next message goes.
 SLOWED_TICKS = 60
-REFUSED = b'R'
 # Refusals the recipient's base is sure of. Others (a name it has not synced yet, a research mismatch
 # that may be a setup mistake) may clear up, so the message is left to its usual retries instead.
 # A missing consent is sure only when it is the recipient's own: see `_refusal_is_final`.
@@ -86,6 +93,7 @@ class BaseConfig:
     relay_for_others: bool = True
     others_max_messages: int = DEFAULT_OTHERS_MAX_MESSAGES
     others_max_bytes: int = DEFAULT_OTHERS_MAX_BYTES
+    base_keys: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.name == CLOUD:
@@ -96,6 +104,9 @@ class BaseConfig:
             raise TypeError('relay_for_others must be true or false')
         if self.others_max_messages < 1 or self.others_max_bytes < 1:
             raise ValueError('others_max_messages and others_max_bytes must be at least 1')
+        for base, key in self.base_keys.items():
+            if not isinstance(key, bytes) or len(key) != receipts.PUBLIC_KEY_BYTES:
+                raise ValueError(f'the public key of {base} must be {receipts.PUBLIC_KEY_BYTES} bytes')
 
     def home_of(self, client):
         return self.homes.get(client, CLOUD)
@@ -170,16 +181,21 @@ class Base:
     pulls, and forwards.
 
     `registry` is the base's `Registry`, made with `at_base=True`: its own clients publish keys and give
-    consents there, and its HTTP link decides with it who may message whom.
+    consents there, and its HTTP link decides with it who may message whom. It also says whether this
+    is a research instance. `signing_key` signs this base's receipts; without one, a new key is made,
+    which no other base knows.
     """
 
-    def __init__(self, config, relay, transfers, *, uplink=None, lora=None, registry=None):
+    def __init__(self, config, relay, transfers, *, uplink=None, lora=None, registry=None, signing_key=None):
         self.config = config
         self.relay = relay
         self.transfers = transfers
         self.uplink = uplink
         self.lora = lora
         self.registry = registry
+        self.research = bool(registry is not None and registry.research)
+        self._signing_key = signing_key or receipts.new_key()
+        self.public_key = receipts.public_bytes(self._signing_key)
         self.connectivity = Connectivity(mode=Mode.ONLINE if uplink else Mode.OFFLINE)
         self.log = deque(maxlen=LOG_LIMIT)
         self.log_listeners = []
@@ -195,6 +211,7 @@ class Base:
         relay.settle_listeners.append(self._settled)
         if lora is not None:
             lora.on_message = self._from_lora
+            lora.network = RESEARCH_NETWORK if self.research else GENERAL_NETWORK
         self._to_forget.extend(item for item in relay.settled()
                                if not self.is_local(item[1]) and not self.is_local(item[2]))
 
@@ -479,7 +496,7 @@ class Base:
 
     def _send_refusal(self, envelope):
         """Tell the bases holding `envelope` that its recipient's home refused it, so they stop sending it."""
-        refusal = Envelope.new(envelope.recipient, envelope.sender, envelope.message_id + REFUSED, Kind.RECEIPT)
+        refusal = self._signed_receipt(envelope.recipient, envelope.sender, envelope.message_id, refused=True)
         self.relay.submit(refusal, FORWARD)
         self._record(refusal, 'refusal sent', f'for {envelope.id[:8]}')
 
@@ -490,19 +507,32 @@ class Base:
             data = self.uplink.fetch_chunk(envelope.recipient, manifest.id, index)
             self.transfers.put_chunk(manifest.transfer_id, index, data, CLOUD)
 
+    def _signed_receipt(self, sender, recipient, original, *, refused=False):
+        return Envelope.new(sender, recipient, receipts.body(
+            self._signing_key, research=self.research, original=original, sender=sender, recipient=recipient,
+            refused=refused), Kind.RECEIPT)
+
+    def _public_key_of(self, base):
+        return self.public_key if base == self.name else self.config.base_keys.get(base)
+
     def _receipt(self, receipt, via, hops):
-        if len(receipt.body) == 16:
-            original, refused = receipt.body, False
-        elif len(receipt.body) == 17 and receipt.body[16:] == REFUSED:
-            original, refused = receipt.body[:16], True
-        else:
+        signer = self.config.home_of(receipt.sender)
+        key = self._public_key_of(signer)
+        verified = receipts.read(receipt, key, research=self.research)
+        if verified is None:
+            # Not acted on and not carried on. Nothing in the entry says which message it named.
+            why = f'{signer} did not sign' if key else f'no key for {signer} under base_keys'
+            self._record(None, 'discarded', f'a receipt via {via}: {why}')
             return
+        original = verified.original
         try:
             record = self.relay.status(original)
         except NotFound:
             record = None
-        if refused:
-            if record and record['recipient'] == receipt.sender and self.relay.fail(original, via):
+        if record and (record['recipient'], record['sender']) != (receipt.sender, receipt.recipient):
+            record = None
+        if verified.refused:
+            if record and self.relay.fail(original, via):
                 self._record(receipt, 'refused by recipient', f'for {original.hex()[:8]} via {via}')
         elif record and record['state'] == State.DELIVERED.value:
             try:
@@ -554,7 +584,7 @@ class Base:
             self.lora.forget(gone)
 
     def _send_receipt(self, record):
-        receipt = Envelope.new(record['recipient'], record['sender'], bytes.fromhex(record['id']), Kind.RECEIPT)
+        receipt = self._signed_receipt(record['recipient'], record['sender'], bytes.fromhex(record['id']))
         self.relay.submit(receipt, FORWARD)
         self._record(receipt, 'receipt sent', f'for {record["id"][:8]}')
 

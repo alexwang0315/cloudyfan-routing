@@ -504,9 +504,10 @@ def _base_config(path):
         config = BaseConfig(data['name'], dict(data.get('homes', {})), data.get('max_hops', 3),
                             data.get('relay_for_others', True),
                             data.get('others_max_messages', DEFAULT_OTHERS_MAX_MESSAGES),
-                            data.get('others_max_bytes', DEFAULT_OTHERS_MAX_BYTES))
+                            data.get('others_max_bytes', DEFAULT_OTHERS_MAX_BYTES),
+                            {base: bytes.fromhex(key) for base, key in data.get('base_keys', {}).items()})
         cloud, tick = data.get('cloud'), float(data.get('tick_seconds', 1.0))
-    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError) as error:
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, ValueError, AttributeError) as error:
         raise SettingsError(f'cannot use base config {path}: {error}') from error
     token = os.environ.get('CLOUDYFAMI_PORTAL_CLOUD_TOKEN') or data.get('cloud_token')
     if cloud and not token:
@@ -588,10 +589,11 @@ def cmd_serve(args):
     tidy.start()
     if args.role == 'base':
         from .gateway import Base, HttpUplink
+        from .receipt import signing_key
 
         config, cloud, tick, cloud_token = _base_config(args.base_config)
         base = Base(config, relay, transfers, uplink=HttpUplink(cloud, cloud_token) if cloud else None,
-                    registry=registry)
+                    registry=registry, signing_key=signing_key(f'{args.db}.base-key'))
 
         def run_base():
             ticks = 0
@@ -606,6 +608,8 @@ def cmd_serve(args):
         worker.start()
         print(f'Cloudyfami portal base {config.name!r} listening on {link.url} (db: {args.db}, '
               f'cloud: {cloud or "none"}, no LoRa radio configured)', flush=True)
+        print(f'receipt signing key of {config.name!r} (list it under [base_keys] at every other base): '
+              f'{base.public_key.hex()}', flush=True)
     else:
         print(f'Cloudyfami portal relay listening on {link.url} (db: {args.db})', flush=True)
     try:

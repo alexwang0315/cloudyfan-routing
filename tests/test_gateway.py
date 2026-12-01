@@ -10,12 +10,15 @@ import pytest
 from support import Accounts, clean_env, free_port, opaque_manifest, start_server
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
+from cloudyfami_portal import receipt as receipts
+from cloudyfami_portal.cli import SettingsError, _base_config
 from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.gateway import Base, BaseConfig, HttpUplink
 from cloudyfami_portal.http_link import HttpLink, NotPermitted
 from cloudyfami_portal.identity import Registry, Role
-from cloudyfami_portal.lora_link import LoRaLink
+from cloudyfami_portal.lora_link import SEGMENT_BYTES, LoRaLink
 from cloudyfami_portal.lora_sim import Channel, LossyAir
+from cloudyfami_portal.permission import Party
 from cloudyfami_portal.transfer import Transfers
 
 
@@ -57,6 +60,8 @@ class Net:
             neighbors[b].add(a)
         self.bases, self.at_base, self.base_links = {}, {}, {}
         self.history = []
+        self.signing_keys = {name: receipts.new_key() for name in bases}
+        base_keys = {name: receipts.public_bytes(key) for name, key in self.signing_keys.items()}
         for name in bases:
             relay = Relay(tmp_path / f'{name}.sqlite3', clock=self.clock, policy=self.policy)
             transfers = Transfers(relay, tmp_path / f'{name}.spool')
@@ -69,9 +74,10 @@ class Net:
                 for client, home in homes.items():
                     if home == name:
                         accounts.token(client, **_household(households, client))
-            self.bases[name] = Base(BaseConfig(name, homes, max_hops, **(options or {}).get(name, {})), relay, transfers,
-                                    uplink=uplink,
-                                    lora=LoRaLink(name), registry=registry)
+            self.bases[name] = Base(BaseConfig(name, homes, max_hops, base_keys=base_keys,
+                                               **(options or {}).get(name, {})), relay, transfers,
+                                    uplink=uplink, lora=LoRaLink(name), registry=registry,
+                                    signing_key=self.signing_keys[name])
             self.bases[name].log_listeners.append(self.history.append)
         self.channel = Channel([base.lora for base in self.bases.values()],
                                air or LossyAir(random.Random(0)), neighbors)
@@ -325,13 +331,17 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
     config = tmp_path / 'base.toml'
     config.write_text(f'name = "甲基地"\ncloud = "http://127.0.0.1:{cloud_port}"\ntick_seconds = 0.2\n'
                       f'cloud_token = "{at_cloud.token("甲基地", Role.BASE)}"\n'
-                      '[homes]\nalice = "甲基地"\ndave = "cloud"\n', encoding='utf-8')
+                      '[homes]\nalice = "甲基地"\ndave = "cloud"\n'
+                      f'[base_keys]\n"乙基地" = "{receipts.public_bytes(receipts.new_key()).hex()}"\n', encoding='utf-8')
     base = subprocess.Popen(
         [sys.executable, '-B', '-m', 'cloudyfami_portal', 'serve', '--role', 'base', '--base-config', str(config),
          '--db', str(tmp_path / 'base.sqlite3'), '--port', str(base_port)],
         env=clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert '甲基地' in base.stdout.readline()
+        key_file = tmp_path / 'base.sqlite3.base-key'
+        assert key_file.stat().st_mode & 0o777 == 0o600
+        assert base.stdout.readline().split()[-1] == receipts.public_bytes(receipts.signing_key(key_file)).hex()
         alice, dave = at_base.client('alice'), at_cloud.client('dave')
         deadline = time.monotonic() + 10
         while at_base.registry.keys.get('dave') is None and time.monotonic() < deadline:
@@ -356,6 +366,15 @@ def test_the_same_program_runs_as_cloud_or_as_base_by_configuration(tmp_path):
         cloud.wait()
         at_cloud.close()
         at_base.close()
+
+
+@pytest.mark.parametrize('key', ['"not hex"', '"abcd"', '7'])
+def test_a_base_config_with_an_unusable_base_key_is_refused(tmp_path, key):
+    config = tmp_path / 'base.toml'
+    config.write_text(f'name = "甲基地"\n[base_keys]\n"乙基地" = {key}\n', encoding='utf-8')
+    with pytest.raises(SettingsError, match='cannot use base config') as refused:
+        _base_config(config)
+    assert 'line' not in str(refused.value)
 
 
 class RecordingLoRa:
@@ -707,32 +726,124 @@ def test_a_base_that_has_not_synced_the_sender_yet_sends_no_refusal_and_the_mess
     assert net.state('甲基地', waiting) == 'delivered'
 
 
-def test_only_the_recipient_can_refuse_and_an_odd_receipt_is_ignored(tmp_path):
+def _receipt(key, original, *, sender='carol', recipient='alice', refused=False, research=False):
+    return Envelope.new(sender, recipient, receipts.body(key, research=research, original=original, sender=sender,
+                                                         recipient=recipient, refused=refused), Kind.RECEIPT)
+
+
+def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
+    """#109: only the recipient's home base can mark a message delivered or refused."""
     relay = Relay(tmp_path / '甲基地.sqlite3')
+    carols_base, mallory = receipts.new_key(), receipts.new_key()
     try:
-        base = Base(BaseConfig('甲基地', {'alice': '甲基地', 'carol': '丙基地'}), relay,
-                    Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
+        base = Base(BaseConfig('甲基地', {'alice': '甲基地', 'carol': '丙基地'},
+                               base_keys={'丙基地': receipts.public_bytes(carols_base)}),
+                    relay, Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
         sent = Envelope.new('alice', 'carol', '給 carol')
         relay.submit(sent, 'http')
         relay.claim('carol', 'forward')
-        for sender, body in (('mallory', sent.message_id + b'R'), ('carol', sent.message_id + b'XX'),
-                             ('carol', sent.message_id + b'Q')):
-            base._from_lora(Envelope.new(sender, 'alice', body, Kind.RECEIPT), 3)
-        assert relay.status(sent.message_id)['state'] == 'delivered'
-        base._from_lora(Envelope.new('carol', 'alice', sent.message_id + b'R', Kind.RECEIPT), 3)
-        assert relay.status(sent.message_id)['state'] == 'failed'
+        original = sent.message_id
+        genuine = _receipt(carols_base, original).body
+        forged = [
+            _receipt(mallory, original), _receipt(mallory, original, refused=True),
+            _receipt(carols_base, original, refused=True, research=True),
+            _receipt(carols_base, original, sender='mallory', refused=True),
+            Envelope.new('carol', 'alice', genuine[:16] + b'R' + genuine[17:], Kind.RECEIPT),
+            Envelope.new('carol', 'bob', genuine, Kind.RECEIPT),
+            Envelope.new('carol', 'alice', original, Kind.RECEIPT),
+            Envelope.new('carol', 'alice', original + b'R', Kind.RECEIPT),
+        ]
+        for envelope in forged:
+            base._from_lora(envelope, 3)
+        assert relay.status(original)['state'] == 'delivered'
+        assert not any(relay.exists(envelope.message_id) for envelope in forged)
+        assert [entry['event'] for entry in base.log] == ['discarded'] * len(forged)
+        assert all(entry['id'] is None for entry in base.log)
+        base._from_lora(_receipt(carols_base, original, refused=True), 3)
+        assert relay.status(original)['state'] == 'failed'
     finally:
         relay.close()
+
+
+def test_a_signed_receipt_between_the_longest_names_fits_one_lora_packet():
+    longest = 'x' * 32
+    receipt = _receipt(receipts.new_key(), os.urandom(16), sender=longest, recipient=longest, refused=True)
+    assert 1 + len(receipt.to_compact(limit=None)) <= SEGMENT_BYTES
+
+
+def test_receipts_forged_over_the_air_are_neither_believed_nor_carried(tmp_path, nets):
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地')],
+               homes={'alice': '甲基地', 'carol': '丙基地'})
+    attacker = LoRaLink('mallory')
+    net.channel.links.append(attacker)
+    net.channel.neighbors['mallory'] = {'甲基地', '乙基地'}
+    sent = net.send('甲基地', 'alice', 'carol', '丙基地收不到，但有人假冒它')
+    net.run_until(lambda: net.bases['乙基地'].relay.exists(sent.message_id))
+    mallory = receipts.new_key()
+    forged = [_receipt(mallory, sent.message_id), _receipt(mallory, sent.message_id, refused=True)]
+    for envelope in forged:
+        attacker.send(envelope, net.channel.now, hops=3)
+    net.run(30)
+    for name in ('甲基地', '乙基地'):
+        assert net.state(name, sent) == 'delivered'
+        assert not any(net.bases[name].relay.exists(envelope.message_id) for envelope in forged)
+    discarded = [entry['base'] for entry in net.history if entry['event'] == 'discarded']
+    assert sorted(discarded) == ['乙基地', '乙基地', '甲基地', '甲基地']
+
+
+def test_research_and_normal_bases_in_range_never_cross_even_for_the_same_names(tmp_path):
+    """#104 and #109: alice and bob exist in both instances; each instance's message reaches its own bob."""
+    instances = {False: {'alice': '甲基地', 'bob': '乙基地'}, True: {'alice': '研甲', 'bob': '研乙'}}
+    bases, registries = {}, []
+    try:
+        for research, homes in instances.items():
+            keys = {name: receipts.new_key() for name in homes.values()}
+            public = {name: receipts.public_bytes(key) for name, key in keys.items()}
+            for client, name in homes.items():
+                registry = Registry(tmp_path / f'{name}.sqlite3', at_base=True)
+                registries.append(registry)
+                registry.add(client, 'client', customer='王家', research=research)
+                other = next(peer for peer in homes if peer != client)
+                registry.replace_cloud_copy([Party(other, '王家', research=research)], set())
+                relay = Relay(tmp_path / f'{name}.sqlite3')
+                bases[name] = Base(BaseConfig(name, homes, base_keys=public), relay,
+                                   Transfers(relay, tmp_path / f'{name}.spool'), lora=LoRaLink(name),
+                                   registry=registry, signing_key=keys[name])
+        channel = Channel([base.lora for base in bases.values()], LossyAir(random.Random(0)))
+        normal = Envelope.new('alice', 'bob', '一般實例')
+        research = Envelope.new('alice', 'bob', '研究實例')
+        bases['甲基地'].relay.submit(normal, 'http')
+        bases['研甲'].relay.submit(research, 'http')
+        for _ in range(200):
+            channel.step()
+            for base in bases.values():
+                base.step(channel.now)
+                for envelope in base.relay.claim('bob', 'http', limit=10):
+                    base.relay.ack('bob', envelope.message_id, 'http')
+        assert bases['甲基地'].relay.status(normal.message_id)['state'] == 'acked'
+        assert bases['研甲'].relay.status(research.message_id)['state'] == 'acked'
+        assert bases['乙基地'].relay.exists(normal.message_id) and not bases['乙基地'].relay.exists(research.message_id)
+        assert bases['研乙'].relay.exists(research.message_id) and not bases['研乙'].relay.exists(normal.message_id)
+        assert {frame[0] >> 4 for _, sender, frame in channel.on_air if sender.startswith('研')} == {1}
+        assert {frame[0] >> 4 for _, sender, frame in channel.on_air if not sender.startswith('研')} == {0}
+    finally:
+        for base in bases.values():
+            base.relay.close()
+        for registry in registries:
+            registry.close()
 
 
 def test_with_relaying_off_a_base_does_not_carry_other_households_receipts_either(tmp_path):
     relay = Relay(tmp_path / '乙基地.sqlite3')
     try:
-        base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}, relay_for_others=False),
+        carols_base = receipts.new_key()
+        base = Base(BaseConfig('乙基地', {'alice': '甲基地', 'bob': '乙基地', 'carol': '丙基地'}, relay_for_others=False,
+                               base_keys={'丙基地': receipts.public_bytes(carols_base)}),
                     relay, Transfers(relay, tmp_path / 'spool'), lora=RecordingLoRa())
-        receipt = Envelope.new('carol', 'alice', os.urandom(16), Kind.RECEIPT)
+        receipt = _receipt(carols_base, os.urandom(16))
         base._from_lora(receipt, 3)
         assert not relay.exists(receipt.message_id)
+        assert not any(entry['event'] == 'discarded' for entry in base.log)
     finally:
         relay.close()
 

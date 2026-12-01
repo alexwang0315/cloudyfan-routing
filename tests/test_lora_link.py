@@ -204,3 +204,19 @@ def test_a_message_its_base_forgot_still_goes_out_but_leaves_nothing_in_the_log(
     link.forget(envelope.id)
     sent = [frame for now in range(60) for frame in link.poll(now)]
     assert sent and all(entry['id'] != envelope.id for entry in link.log)
+
+
+def test_a_link_ignores_every_frame_of_another_network():
+    """#109: a research link and a normal one in range neither take nor acknowledge each other's frames."""
+    a, b, channel = pair()
+    b.link.network = 1
+    sent = message_of(2)
+    a.link.send(sent, 0)
+    channel.run(60)
+    assert b.received == [] and a.delivered == [] and [envelope for envelope, _ in a.failed] == [sent]
+    assert not any(sender == b.link.name for _, sender, _ in channel.on_air)
+
+
+def test_a_network_is_one_of_sixteen():
+    with pytest.raises(ValueError):
+        LoRaLink('基地-甲', network=16)

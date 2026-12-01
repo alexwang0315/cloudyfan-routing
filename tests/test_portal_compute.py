@@ -1,0 +1,278 @@
+"""MRC 經平台提供算力：派工規則、費用上限、照護資料不出家門、本機算力端逾時。
+
+全部離線：平台是本機起的 ``Relay``＋``HttpLink``（只連 127.0.0.1），本機算力端是測試裡的假 worker，
+雲端廠商是 ``httpx.MockTransport``。``cloudyfami_portal`` 取自 ``CLOUDYFAMI_PORTAL_SRC``，或往上層資料夾找
+``cloudyfami-portal/src``；找不到就略過整個檔案。
+"""
+import json
+import os
+import socket
+import sys
+import threading
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+
+def _portal_src():
+    if os.environ.get('CLOUDYFAMI_PORTAL_SRC'):
+        return Path(os.environ['CLOUDYFAMI_PORTAL_SRC'])
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / 'cloudyfami-portal' / 'src'
+        if (candidate / 'cloudyfami_portal' / 'compute.py').is_file():
+            return candidate
+    return None
+
+
+if (_src := _portal_src()) is not None and str(_src) not in sys.path:
+    sys.path.insert(0, str(_src))
+compute = pytest.importorskip('cloudyfami_portal.compute', reason='cloudyfami-portal/src not found')
+from cloudyfami_portal import DeliveryPolicy, Relay  # noqa: E402
+from cloudyfami_portal.http_link import HttpLink, PortalClient  # noqa: E402
+
+from cloudyfan_jev.client import CHAT, Client, usage  # noqa: E402
+from cloudyfan_jev.portal_compute import (  # noqa: E402
+    CloudModel, LocalModel, PortalWorkerVendor, build_service)
+from cloudyfan_jev.vendors import VendorTransport  # noqa: E402
+
+HAIKU = CloudModel('anthropic:claude-haiku-5-5', 'low', {'input_per_mtok': '0.10', 'output_per_mtok': '0.50'})
+SONNET = CloudModel('anthropic:claude-sonnet-5-5', 'mid', {'input_per_mtok': '2', 'output_per_mtok': '10'})
+FREE = CloudModel('openrouter:example/free-oss', 'open_source', {'input_per_mtok': '0', 'output_per_mtok': '0'},
+                  accepted_models=('example/free-oss',), provider='example')
+SCOUT = LocalModel('scout:qwen3:4b', 'scout-compute', timeout=1.5)
+
+
+def _loopback(address):
+    return isinstance(address, tuple) and address[0] in ('127.0.0.1', '::1', 'localhost')
+
+
+@pytest.fixture(autouse=True)
+def no_real_network(monkeypatch):
+    """覆寫 tests/conftest.py 的同名防線：只放行本機平台（127.0.0.1），其他連線照樣擋下。"""
+    real_connect, real_create = socket.socket.connect, socket.create_connection
+
+    def connect(self, address):
+        if not _loopback(address):
+            raise AssertionError('Real network access is forbidden in core tests')
+        return real_connect(self, address)
+
+    def create_connection(address, *args, **kwargs):
+        if not _loopback(address):
+            raise AssertionError('Real network access is forbidden in core tests')
+        return real_create(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, 'connect', connect)
+    monkeypatch.setattr(socket, 'create_connection', create_connection)
+
+
+@pytest.fixture
+def link(tmp_path):
+    relay = Relay(tmp_path / 'portal.sqlite3', policy=DeliveryPolicy(ack_timeout=1))
+    link = HttpLink(relay).start()
+    yield link
+    link.stop()
+    relay.close()
+
+
+@pytest.fixture
+def run(link):
+    """在背景跑一個平台客戶端的 ``serve``；測試結束時停掉。"""
+    stops = []
+
+    def start(name, handle):
+        stop = threading.Event()
+        thread = threading.Thread(target=compute.serve, args=(PortalClient(link.url, name), handle),
+                                  kwargs={'stop': stop, 'wait': 0.3}, daemon=True)
+        thread.start()
+        stops.append((stop, thread))
+
+    yield start
+    for stop, thread in stops:
+        stop.set()
+        thread.join(timeout=5)
+
+
+class Cloud:
+    """假的雲端廠商，記下每次被呼叫的模型。"""
+
+    def __init__(self, *, anthropic_status=200):
+        self.calls, self.anthropic_status = [], anthropic_status
+
+    def anthropic(self, request):
+        body = json.loads(request.read())
+        self.calls.append('anthropic:' + body['model'])
+        if self.anthropic_status != 200:
+            return httpx.Response(self.anthropic_status, json={'type': 'error', 'error': {'type': 'overloaded_error'}})
+        return httpx.Response(200, json={
+            'type': 'message', 'id': f'msg_{len(self.calls)}', 'model': body['model'], 'stop_reason': 'end_turn',
+            'content': [{'type': 'text', 'text': '雲端答'}], 'usage': {'input_tokens': 100, 'output_tokens': 50}})
+
+    def openrouter(self, request):
+        body = json.loads(request.read())
+        self.calls.append('openrouter:' + body['model'])
+        return httpx.Response(200, json={
+            'id': f'gen-free{len(self.calls)}', 'model': body['model'], 'provider': 'Example',
+            'choices': [{'message': {'role': 'assistant', 'content': '免費答'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'cost': 0}})
+
+    def transports(self):
+        return {'anthropic': httpx.MockTransport(self.anthropic), 'openrouter': httpx.MockTransport(self.openrouter)}
+
+
+def scout_answer(request, envelope):
+    return compute.ComputeReply(envelope.id, 'ok', text=f'本機答：{request.prompt}（{request.data_class}）',
+                                model='scout:qwen3:4b', cost_usd=0.0)
+
+
+def mrc(link, run, tmp_path, cloud, *, local=(SCOUT,), models=(HAIKU,), spend_cap='1'):
+    service = build_service(PortalClient(link.url, 'mrc'), local, models, tmp_path / 'mrc', spend_cap_usd=spend_cap,
+                            openrouter_key='test-openrouter', anthropic_key='test-anthropic',
+                            transports=cloud.transports())
+    run('mrc', service.handle)
+    return service
+
+
+def ask(link, **fields):
+    request = compute.ComputeRequest(fields.pop('prompt', '今天適合出門散步嗎？'), **fields)
+    return compute.ask(PortalClient(link.url, 'mac'), 'mrc', request, timeout=20, poll=1)
+
+
+def test_care_goes_to_the_home_worker_even_when_cloud_is_allowed_and_preferred(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud)
+    run('scout-compute', scout_answer)
+    reply = ask(link, data_class='care', prefer='cloud', max_cost_usd=1.0)
+    assert (reply.status, reply.model, reply.cost_usd) == ('ok', 'scout:qwen3:4b', 0.0)
+    assert reply.text == '本機答：今天適合出門散步嗎？（care）'
+    assert cloud.calls == []
+
+
+def test_care_is_refused_when_there_is_no_home_worker(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, local=())
+    reply = ask(link, data_class='care', max_cost_usd=1.0)
+    assert reply.status == 'refused' and '照護資料' in reply.reason and '沒有可用的本機算力端' in reply.reason
+    assert cloud.calls == []
+
+
+def test_care_is_refused_not_sent_to_cloud_when_the_home_worker_times_out(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))  # scout-compute 沒有在跑
+    reply = ask(link, data_class='care', prefer='cloud', max_cost_usd=1.0)
+    assert reply.status == 'refused' and '不改送雲端' in reply.reason and '1.5 秒內沒有回覆' in reply.reason
+    assert cloud.calls == []
+
+
+def test_prefer_local_uses_only_the_home_worker(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))
+    reply = ask(link, prefer='local', max_cost_usd=1.0)
+    assert reply.status == 'refused' and '只用本機模型' in reply.reason
+    assert cloud.calls == []
+
+
+def test_auto_asks_home_first_and_answers_there(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))
+    run('scout-compute', scout_answer)
+    reply = ask(link, max_cost_usd=1.0)
+    assert (reply.status, reply.model, reply.cost_usd) == ('ok', 'scout:qwen3:4b', 0.0)
+    assert cloud.calls == []
+
+
+def test_zero_ceiling_falls_back_only_to_a_free_model_when_home_times_out(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(HAIKU, FREE))
+    reply = ask(link)  # max_cost_usd 預設 0
+    assert (reply.status, reply.model, reply.cost_usd, reply.text) == (
+        'ok', 'openrouter:example/free-oss', 0.0, '免費答')
+    assert cloud.calls == ['openrouter:example/free-oss']
+
+
+def test_zero_ceiling_without_free_models_never_calls_a_paid_one(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, local=(), models=(HAIKU, SONNET))
+    reply = ask(link)
+    assert reply.status == 'refused' and '費用上限是 0' in reply.reason
+    assert cloud.calls == []
+
+
+def test_a_paid_model_is_skipped_when_its_worst_case_exceeds_the_askers_ceiling(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, local=(), models=(SONNET, HAIKU))
+    # Haiku 最壞約 US$0.0007、Sonnet 約 US$0.014：上限 0.005 只容得下 Haiku。
+    reply = ask(link, prefer='cloud', max_cost_usd=0.005)
+    assert (reply.status, reply.model, reply.text) == ('ok', 'anthropic:claude-haiku-5-5', '雲端答')
+    assert reply.cost_usd == pytest.approx(0.000035)  # 100 × 0.10 + 50 × 0.50，每百萬
+    assert cloud.calls == ['anthropic:claude-haiku-5-5']
+    reply = ask(link, prompt='另一題', prefer='cloud', max_cost_usd=0.0001)
+    assert reply.status == 'refused' and '超過上限' in reply.reason
+    assert len(cloud.calls) == 1
+
+
+def test_mrc_spend_cap_blocks_paid_models_even_when_the_asker_would_pay(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, local=(), models=(HAIKU,), spend_cap='0')
+    reply = ask(link, prefer='cloud', max_cost_usd=1.0)
+    assert reply.status == 'refused' and 'spend_cap_usd 為 0' in reply.reason
+    assert cloud.calls == []
+
+
+def test_a_failed_paid_call_is_not_retried_on_another_paid_model(link, run, tmp_path):
+    cloud = Cloud(anthropic_status=529)
+    mrc(link, run, tmp_path, cloud, local=(), models=(HAIKU, SONNET))
+    reply = ask(link, prefer='cloud', max_cost_usd=1.0)
+    assert reply.status == 'error' and reply.model == 'anthropic:claude-haiku-5-5' and reply.cost_usd == 0.0
+    assert cloud.calls == ['anthropic:claude-haiku-5-5']
+
+
+def test_handling_the_same_request_twice_pays_once(tmp_path):
+    cloud = Cloud()
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', transports=cloud.transports())
+    request = compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0)
+    envelope = SimpleNamespace(id='ab' * 16)
+    first, second = service.handle(request, envelope), service.handle(request, envelope)
+    assert first == second and first.status == 'ok' and first.request == envelope.id
+    assert cloud.calls == ['anthropic:claude-haiku-5-5']
+
+
+def test_spend_cap_counts_what_mrc_already_spent(tmp_path):
+    cloud = Cloud()
+    ceiling = HAIKU.ceiling(compute.ComputeRequest('一加一'))
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd=ceiling + Decimal('0.00002'),
+                            anthropic_key='test-anthropic', openrouter_key='test-openrouter',
+                            transports=cloud.transports())
+    request = compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0)
+    assert service.handle(request, SimpleNamespace(id='01' * 16)).status == 'ok'
+    blocked = service.handle(request, SimpleNamespace(id='02' * 16))
+    assert blocked.status == 'refused' and 'MRC 付費額度不夠' in blocked.reason
+    assert len(cloud.calls) == 1
+
+
+def test_home_worker_vendor_answers_chat_requests_at_no_cost(link, run, tmp_path):
+    run('scout-compute', scout_answer)
+    vendor = PortalWorkerVendor(PortalClient(link.url, 'mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=10)
+    unreachable = httpx.MockTransport(lambda request: pytest.fail('OpenRouter must not be called'))
+    client = Client(httpx.Client(transport=VendorTransport(unreachable, {'scout': vendor})), 'test-openrouter',
+                    tmp_path / 'receipts')
+    payload = {'model': 'scout:qwen3:4b', 'max_tokens': 64,
+               'messages': [{'role': 'system', 'content': '簡短'}, {'role': 'user', 'content': '一加一'}]}
+    record = client.call('route-1', CHAT, payload)
+    info = usage(record)
+    assert (info['model'], info['cost_usd'], info['cost_unknown']) == ('scout:qwen3:4b', '0', False)
+    assert json.loads(record['raw'])['choices'][0]['message']['content'] == '本機答：一加一（general）'
+    shaped = client.call('route-2', CHAT, {**payload, 'messages': payload['messages'] * 2})
+    assert shaped['http_status'] == 400 and usage(shaped)['cost_usd'] == '0'
+
+
+def test_home_worker_vendor_reports_a_timeout_without_charge(link, tmp_path):
+    vendor = PortalWorkerVendor(PortalClient(link.url, 'mrc-router'), {'qwen3:4b': 'scout-compute'}, timeout=1)
+    response = vendor.handle({'model': 'scout:qwen3:4b', 'max_tokens': 16,
+                              'messages': [{'role': 'user', 'content': '一加一'}]}, 'qwen3:4b', 'scout:qwen3:4b')
+    body = response.json()
+    assert response.status_code == 504 and body['error']['message'] == 'home_worker_unavailable'
+    assert body['usage']['cost'] == '0'

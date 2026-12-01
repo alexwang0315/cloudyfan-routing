@@ -1,0 +1,88 @@
+# MRC 經 Cloudyfami 平台提供算力（ADR 0039、0040）
+
+## 白話說明
+
+Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息傳給 `mrc`；MRC 依規則挑一個模型算，
+再用回覆送回去。可挑的模型有兩種：
+
+- **本機算力端**：在家裡跑的模型，例如 Scout 上 Ollama 介面的 `qwen3:4b`。它在平台上是另一個客戶端
+  （例如 `scout-compute`），MRC 把題目轉過去，不收費。照護資料只能交給它。
+- **雲端模型**：照 ADR 0037 的「廠商:模型」寫法（`anthropic:claude-haiku-5-5`、`openrouter:作者/模型`），
+  經既有的收據與記帳送出。
+
+兩段都走平台，所以 Mac、Scout、MRC 在不同網路也能用。訊息格式由平台定義：
+`cloudyfami-portal/docs/compute.md`（`cloudyfami.compute.request`／`.reply` v1）。
+
+程式：`src/cloudyfan_jev/portal_compute.py`。
+
+## 派工規則
+
+| 情況 | MRC 怎麼做 |
+|---|---|
+| `data_class` 為 `care` | 只派本機算力端（ADR 0003）。沒有本機算力端、或它逾時／出錯，回 `refused` 並說明，**絕不改送雲端** |
+| `prefer` 為 `local` | 同上，只用本機 |
+| `prefer` 為 `auto` | 先問本機算力端；沒回應再依序試雲端 |
+| `prefer` 為 `cloud` | 先試雲端；都不行再問本機 |
+| `max_cost_usd` 為 0（預設） | 只用不花錢的模型（本機，或牌價為 0 的雲端模型） |
+| 付費模型 | 這一題的最壞花費（牌價 × token 上限，`pilot_bounds` 的算法）不得超過提問者的 `max_cost_usd` |
+| MRC 付費總額度 `--spend-cap` | 帳本已知花費＋這一題最壞花費不得超過；預設 0＝完全不用付費模型；帳本有費用不明的呼叫時停止付費派工 |
+| 付費呼叫失敗 | 不自動換另一個付費模型重試，直接回 `error`，附上實際花費 |
+
+雲端模型的先後：開源 → 低 → 中 → 高（`tier`），同層依最壞花費由低到高。這是「開源先答」慣例的單次版本；
+沒有驗證器可判斷開放題的答案對錯，所以不做逐層升級。依題目難易分流（ADR 0038 顧問先分流，在
+`core/claude/mrc-user-controls` 分支、尚未合併）還沒接上。
+
+回覆的 `model` 是實際作答的「廠商:模型」；`cost_usd` 是實際花費（本機一律 0；雲端費用未知時先以上限計並在
+`reason` 註明）。平台重交同一題時，雲端呼叫用同一個呼叫代號，直接讀回收據，不會再付一次。
+
+## 本機算力端廠商（`PortalWorkerVendor`）
+
+同一個本機算力端也可以掛在 `VendorTransport` 上，讓 MRC 既有的路由用 `scout:<模型>` 定址派工：
+
+```python
+from cloudyfan_jev.portal_compute import PortalWorkerVendor
+scout = PortalWorkerVendor(portal_client, {'qwen3:4b': 'scout-compute'})
+http = httpx.Client(transport=VendorTransport(openrouter_transport, {'scout': scout}))
+```
+
+只接受「系統提示＋一則使用者訊息」，不支援工具；費用記 0（`cost_basis: home_compute_no_charge`）；
+逾時回 504。這條路經過 `Client`，題目會寫進收據，所以**照護資料不要走這條路**，一律走上面的平台客戶端 `mrc`
+（它把照護題直接轉給本機算力端，不在 MRC 留收據）。
+
+## 啟動 `mrc` 客戶端
+
+`cloudyfami_portal` 不是 MRC 的套件相依，要把平台的 `src` 放進 `PYTHONPATH`：
+
+```bash
+PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m cloudyfan_jev.portal_compute \
+  --portal <平台網址> --config examples/portal-compute.json --root runtime/portal-compute
+```
+
+- 預設 `--spend-cap 0`：設定檔裡的付費模型永遠不會被選上，不花錢；但設定檔有 Anthropic／OpenRouter 模型時，
+  啟動仍要給金鑰（`--anthropic-key-file`、`--anthropic-env-file`＋`--anthropic-env-name`，OpenRouter 同理）。
+  只想用本機算力端時，用只有 `local` 的設定檔，就不需要任何金鑰。
+- 要用付費模型：`--spend-cap <美元> --confirm-paid`，必須有使用者當次同意與金額上限。
+- `--root` 放收據、帳本與已回條的訊息代號，不要進版本控制。
+
+設定檔格式見 `examples/portal-compute.json`：`local` 列本機模型位址與平台上的算力端名稱、逾時秒數；
+`cloud` 列位址、層級（`open_source`／`low`／`mid`／`high`）、每百萬 token 牌價，可加 `effort`、OpenRouter 的
+`provider`（固定供應商）與 `accepted_models`（OpenRouter 回報不含前綴的名稱，要列進來）。
+
+## 已測（`tests/test_portal_compute.py`，14 項，全部離線）
+
+平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線），本機算力端是假的 worker，雲端廠商是
+`MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端
+一次都沒被呼叫；`prefer=local` 只用本機；`auto` 先本機；上限 0 時本機逾時只退到免費模型；上限 0 且沒有免費模型
+時不呼叫付費模型；最壞花費超過提問者上限的模型被跳過；MRC 付費總額度為 0 或已用完時擋下；付費呼叫失敗不換模型
+重試；同一題處理兩次只付一次；本機算力端廠商經 `VendorTransport` 回答、形狀不符回 400、逾時回 504 且不收費。
+
+測試從 `CLOUDYFAMI_PORTAL_SRC`，或往上層資料夾找 `cloudyfami-portal/src` 取得平台程式；找不到就整個略過
+（例如 CI 沒有簽出平台時）。
+
+## 未做／未知
+
+- **沒有接過真的平台、真的 Scout 或真的付費模型**；全部是本機假平台與假廠商。
+- 依難易挑模型（ADR 0038）尚未接上；目前是固定順序。
+- MRC 一次處理一題；本機模型慢的時候，後面的題目要排隊。
+- 平台的算力請求沒有「指定模型」欄位，所以一個算力端只服務一個模型；要用 Scout 上好幾個模型，就要起好幾個
+  算力端（名稱不同），各自寫進 `local`。

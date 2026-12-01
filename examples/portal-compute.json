@@ -1,0 +1,12 @@
+{
+  "local": [
+    {"address": "scout:qwen3:4b", "worker": "scout-compute", "timeout": 120}
+  ],
+  "cloud": [
+    {"address": "anthropic:claude-haiku-5-5", "tier": "low", "effort": "low",
+     "price": {"input_per_mtok": "0.10", "output_per_mtok": "0.50", "long_context_tokens": 100000,
+               "long_input_per_mtok": "0.50", "long_output_per_mtok": "2.50"}},
+    {"address": "anthropic:claude-sonnet-5-5", "tier": "mid", "effort": "medium",
+     "price": {"input_per_mtok": "2", "output_per_mtok": "10"}}
+  ]
+}

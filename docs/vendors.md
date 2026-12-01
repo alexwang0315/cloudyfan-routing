@@ -104,3 +104,7 @@ python -m cloudyfan_jev.pilot compare --root .scratch/pilot81/compare-01 --cap 1
   階段 1 實際只花 US$1.32 就因暫扣 US$8.78 碰到 US$10 授權而擋下 3 題。同一資料夾已完成的題直接讀回，不受上限影響。
 - `--task` 只跑指定題目。
 - 已測：`tests/test_pilot_compare.py` 5 項（MockTransport）。尚未對真實模型執行。
+
+## 本機算力端廠商與平台算力（2026-12-01）
+
+`scout:<模型>` 這類在家裡跑的模型，以及 MRC 在 Cloudyfami 平台上當算力端 `mrc` 的做法，見 [portal-compute.md](portal-compute.md)。

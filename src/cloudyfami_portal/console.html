@@ -444,6 +444,12 @@ async function openIncoming(name, message) {
   if (age > MAX_MESSAGE_AGE) {
     return { message, refused: `${(age / 86400).toFixed(1)} 天前寫的，超過平台保留訊息的期限，可能是重播` };
   }
+  const opened = await openWithPeerKey(name, message);
+  // The sender's key was looked up earlier on this page and may have changed since: look it up again.
+  if (opened.unopened && peerKeys.delete(`${name}\n${message.sender}`)) return openWithPeerKey(name, message);
+  return opened;
+}
+async function openWithPeerKey(name, message) {
   let pair;
   try { pair = await pairWith(name, message.sender, false); } catch (error) {
     if (error.unknownPeer) return { message, waiting: error.message };
@@ -459,7 +465,7 @@ async function openIncoming(name, message) {
     const aad = headerAad(message.id, message.sender, message.recipient, message.created_at, message.kind);
     return { message, plain: await openBody(await pairKey(pair, unhex(message.id), 'msg'), aad, body) };
   } catch (_) {
-    return { message, refused: `打不開：內容在途中被改過，或不是 ${message.sender} 封裝的` };
+    return { message, refused: `打不開：內容在途中被改過，或不是 ${message.sender} 封裝的`, unopened: true };
   }
 }
 

@@ -127,6 +127,20 @@ def test_a_message_written_longer_ago_than_a_relay_keeps_one_is_refused_as_a_rep
     assert [item['id'] for item in bob.refused] == [replayed.id] and 'replay' in bob.refused[0]['reason']
 
 
+def test_a_running_client_notices_a_peers_new_key_and_opens_its_messages_once_trusted(portal):
+    alice, bob = portal.client('甲'), portal.client('乙')
+    alice.send('乙', '換金鑰前')
+    [first] = bob.receive(wait=2)
+    bob.ack(first)
+    alice.keys.rotate()
+    alice.publish_key()
+    after = alice.send('乙', '換金鑰後')
+    assert bob.receive(wait=2) == [] and 'changed' in bob.refused[-1]['reason']
+    bob.keys.trust('甲', bob.directory_key('甲'), alice.keys.fingerprint)
+    portal.clock.now += DEFAULT_POLICY.ack_timeout + 1
+    assert bob.receive() == [after]
+
+
 def test_a_message_sealed_before_the_recipient_rotated_still_opens(portal):
     sent = portal.client('甲').send('乙', '換金鑰前送出')
     bob = portal.client('乙')

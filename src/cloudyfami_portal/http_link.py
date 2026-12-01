@@ -532,10 +532,13 @@ class PortalClient:
             if envelope.created_at + MAX_MESSAGE_AGE < self._clock():
                 raise TooOld(f'written {(self._clock() - envelope.created_at) / 86400:.1f} days ago, longer than '
                              f'a relay keeps a message: a replay')
-            if envelope.kind is Kind.TRANSFER:
-                self._open_file(Manifest.from_envelope(envelope))
-                return envelope
-            return open_sealed(self._keys().receiving(self.peer_key(envelope.sender)), envelope)[0]
+            try:
+                return self._open_with_peer_key(envelope)
+            except SealError:
+                # The sender's key was looked up earlier in this process and may have changed since.
+                if self._peer_keys.pop(envelope.sender, None) is None:
+                    raise
+                return self._open_with_peer_key(envelope)
         except UnknownPeer as error:
             log.warning('message %s waits until its sender\'s key is known: %s', envelope.id, error)
         except (KeyChanged, SealError, TransferError, TooOld) as error:
@@ -543,6 +546,12 @@ class PortalClient:
                 log.warning('refused message %s from %s: %s', envelope.id, envelope.sender, error)
                 self.refused.append({'id': envelope.id, 'sender': envelope.sender, 'reason': str(error)})
         return None
+
+    def _open_with_peer_key(self, envelope):
+        if envelope.kind is Kind.TRANSFER:
+            self._open_file(Manifest.from_envelope(envelope))
+            return envelope
+        return open_sealed(self._keys().receiving(self.peer_key(envelope.sender)), envelope)[0]
 
     def ack(self, envelope):
         self.acked.add(envelope.id)

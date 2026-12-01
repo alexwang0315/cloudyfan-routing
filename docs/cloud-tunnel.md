@@ -55,7 +55,7 @@ scripts/cloud-tunnel status
 `admin` 直接作用在雲端資料庫（`$CLOUDYFAMI_PORTAL_DATA/cloud.sqlite3`），平台開著也能做，下一個請求就生效：
 
 ```bash
-scripts/cloud-tunnel admin add 甲 --role client > 甲.token
+scripts/cloud-tunnel admin add 甲 --role client --customer 王家 > 甲.token
 scripts/cloud-tunnel admin add 營運 --role operator > 營運.token
 scripts/cloud-tunnel admin list
 ```

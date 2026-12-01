@@ -2,7 +2,7 @@
 
 Cloudyfami 平台的平台轉送：把一個客戶端的訊息送給另一個客戶端，兩端各自連到平台，不必在同一個網路。依據 [ADR 0039](../docs/adr/0039-platform-relay-of-hca-summaries-to-granted-clients.md) 與 [ADR 0040](../docs/adr/0040-cloudyfami-platform-one-software-two-deployments.md)，整體規格見 [Cloudyfami 平台規格 v0.1](../docs/cloudyfami-portal-spec-v0.1-2026-11-27.md)。
 
-目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。從 [#97](https://github.com/alexwang0315/cloudyfan-routing/issues/97) 起，訊息與檔案端對端加密：平台與沿途的基地只轉送看不懂的密文，收件人能確認是署名的寄件人送的（見「端對端加密」）。還沒限制誰能寄給誰（#98），所以仍只適用於測試環境。
+目前完成 [#85](https://github.com/alexwang0315/cloudyfan-routing/issues/85)、[#86](https://github.com/alexwang0315/cloudyfan-routing/issues/86)、[#87](https://github.com/alexwang0315/cloudyfan-routing/issues/87)、[#88](https://github.com/alexwang0315/cloudyfan-routing/issues/88)、[#89](https://github.com/alexwang0315/cloudyfan-routing/issues/89)、[#93](https://github.com/alexwang0315/cloudyfan-routing/issues/93)、[#94](https://github.com/alexwang0315/cloudyfan-routing/issues/94)：訊息信封、轉送服務、網際網路（HTTP）這一條鏈路、離線排隊與重新投遞、大檔分塊傳輸、客戶端程式庫與命令列工具、給 AI 代理用的 MCP 伺服器、LoRa 鏈路，以及基地部署與斷網切換。LoRa 只在模擬中測過。**只在本機驗證過**，還沒有部署，也還沒在兩台不同網路的設備上測過。從 [#96](https://github.com/alexwang0315/cloudyfan-routing/issues/96) 起，每個客戶端用自己的憑證連線，平台依憑證認人：不能冒用別人的名字寄件，只能領自己的收件匣。從 [#97](https://github.com/alexwang0315/cloudyfan-routing/issues/97) 起，訊息與檔案端對端加密：平台與沿途的基地只轉送看不懂的密文，收件人能確認是署名的寄件人送的（見「端對端加密」）。從 [#98](https://github.com/alexwang0315/cloudyfan-routing/issues/98) 起，平台檢查誰能寄給誰：同一戶隨時能互傳，不同戶要雙方都同意，平台服務（例如 `mrc`）誰都能找（見「通訊許可」）。照護資料的分享授權（#100）還沒做。
 
 ## 執行
 
@@ -30,7 +30,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal demo
 登記一個客戶端，再啟動轉送服務：
 
 ```bash
-PYTHONPATH=src python3 -m cloudyfami_portal admin add 甲 --role client --db /tmp/portal.sqlite3 > 甲.token
+PYTHONPATH=src python3 -m cloudyfami_portal admin add 甲 --role client --customer 王家 --db /tmp/portal.sqlite3 > 甲.token
 PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --port 8790
 ```
 
@@ -46,14 +46,15 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 |---|---|
 | `envelope.py` | 訊息信封。完整形式是 JSON；精簡形式是一個不超過 200 位元組的封包，供 LoRa 使用。兩種形式可互相轉換，內容不變 |
 | `relay.py` | 轉送服務：排隊、領取、回條、狀態查詢、傳送紀錄與清理舊資料，存在 SQLite。它不知道訊息走哪條鏈路，也不知道誰在呼叫 |
-| `identity.py` | 身分登記與權限規則：客戶端、基地、營運者，各自的憑證只存雜湊值；誰能做什麼寫成一張規則表。也放公鑰目錄 |
+| `identity.py` | 身分登記與權限規則：客戶端、基地、營運者，各自的憑證只存雜湊值；誰能做什麼寫成一張規則表。也放公鑰目錄、每個客戶端屬於哪一戶、跨戶的同意，以及基地抄下的雲端名冊副本 |
+| `permission.py` | 通訊許可的規則：兩個客戶端能不能互傳，寫在一個純函式 `permitted` 裡（見「通訊許可」） |
 | `sealing.py` | 端對端加密的演算法與位元組排法：導出金鑰、封裝與拆封訊息內容和檔案分塊 |
 | `keys.py` | 裝置上的金鑰：自己的私鑰、換下來的舊私鑰、記下的對方公鑰 |
 | `transfer.py` | 大檔：平台看得到的檔案清單與只有雙方看得到的檔案資訊、平台端的分塊暫存、續傳、損壞偵測與空間上限 |
 | `connectivity.py` | 斷線判定 |
 | `acked.py` | 收件端記住已回條的訊息代號，可存成檔案，重開後不重複處理 |
 | `http_link.py` | 網際網路這條鏈路：HTTP 轉接層，以及主動連出的客戶端 |
-| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`mcp`、`keys`、`admin` |
+| `cli.py` | `cloudyfami-portal` 指令：`serve`、`demo`、`send`、`send-file`、`listen`、`ask`、`status`、`log`、`clients`、`contacts`、`mcp`、`keys`、`admin` |
 | `compute.py` | 經平台要算力：算力請求與回覆的格式、`ask` 與 `serve`（見 [docs/compute.md](docs/compute.md)） |
 | `inbox.py` | 收到訊息後的處理：描述內容、把檔案存下來。命令列與 MCP 共用 |
 | `mcp_server.py` | MCP 伺服器，走標準輸入輸出 |
@@ -107,7 +108,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 
 ## HTTP 介面
 
-客戶端一律主動連出，每個請求帶 `Authorization: Bearer <憑證>`。沒帶、帶錯、已換掉或已停用的憑證回 401（`unauthorized`）；平台認得但這個身分不能做的事回 403（`forbidden`）。權限在長輪詢開始等待之前就判定。
+客戶端一律主動連出，每個請求帶 `Authorization: Bearer <憑證>`。沒帶、帶錯、已換掉或已停用的憑證回 401（`unauthorized`）；平台認得但這個身分不能做的事回 403（`forbidden`）；兩個客戶端之間沒有通訊許可時回 403（`not_permitted`，見「通訊許可」）。權限在長輪詢開始等待之前就判定。
 
 「代表」的意思：客戶端代表自己；基地代表登記成住在它那裡的客戶端（見下一節）。
 
@@ -115,7 +116,7 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 |---|---|---|
 | `GET /`、`GET /console` | 網頁主控台（見[使用說明](docs/usage.md)的「網頁主控台」） | 不需憑證 |
 | `GET /health` | 健康檢查 | 不需憑證 |
-| `POST /v1/messages` | 送出一則訊息 | 寄件人是自己的客戶端；任何基地 |
+| `POST /v1/messages` | 送出一則訊息。寄件人與收件人之間要有通訊許可；回條類型（`receipt`）只收基地送的 | 寄件人是自己的客戶端；任何基地 |
 | `GET /v1/messages/{id}?until=acked&wait=秒` | 查一則訊息的狀態與歷程；可等到指定狀態 | 營運者；代表寄件人或收件人者 |
 | `GET /v1/inbox/{客戶端}?wait=秒&limit=則數&only=代號,…` | 領取排隊中的訊息，沒有訊息時可等待；給 `only` 時只領指定的訊息，其餘照樣排隊 | 代表這個客戶端者 |
 | `POST /v1/inbox/{客戶端}/{id}/ack` | 回條 | 代表這個客戶端者 |
@@ -124,7 +125,11 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 | `PUT /v1/keys/{客戶端}` | 登記這個客戶端的公鑰，內容是 `{"public_key": "<base64>"}`；同一把再登記一次不改紀錄 | 代表這個客戶端者 |
 | `GET /v1/keys/{客戶端}` | 查一個客戶端的公鑰與指紋 | 任何登入的身分 |
 | `GET /v1/keys` | 整份公鑰目錄，給基地同步用 | 基地、營運者 |
-| `POST /v1/transfers` | 登記一個檔案傳輸並預留暫存空間；再登記一次會回報還缺哪些塊 | 寄件人是自己的客戶端；任何基地 |
+| `GET /v1/contacts/{客戶端}` | 這個客戶端能互傳的對象與原因（`same_household`、`mutual`、`service`），以及對方已同意、等它同意的（`asked_me`）與它已同意、等對方的（`i_asked`） | 代表這個客戶端者 |
+| `PUT /v1/contacts/{客戶端}/{對象}` | 這個客戶端同意和對象互傳。回覆兩邊現在的關係與白話說明；對同戶或平台服務的同意照收，但說明它沒有作用 | 代表這個客戶端者 |
+| `DELETE /v1/contacts/{客戶端}/{對象}` | 收回這個客戶端的同意 | 代表這個客戶端者 |
+| `GET /v1/directory` | 所有客戶端（屬於哪一戶、是否外部代理或平台服務、家在哪）與所有同意，給基地同步用 | 基地、營運者 |
+| `POST /v1/transfers` | 登記一個檔案傳輸並預留暫存空間；再登記一次會回報還缺哪些塊。寄件人與收件人之間要有通訊許可 | 寄件人是自己的客戶端；任何基地 |
 | `GET /v1/transfers/{id}` | 檔案傳輸的狀態、缺少的塊與統計 | 營運者；代表寄件人或收件人者 |
 | `PUT /v1/transfers/{id}/chunks/{序號}` | 上傳一塊 | 代表寄件人者；任何基地 |
 | `GET /v1/transfers/{id}/chunks/{序號}` | 下載一塊 | 營運者；代表寄件人或收件人者 |
@@ -138,9 +143,41 @@ PYTHONPATH=src python3 -m cloudyfami_portal serve --db /tmp/portal.sqlite3 --por
 - **登記：** 客戶端不能自己註冊。營運者用 `admin add`、`rotate`、`disable`、`enable`、`list` 管理（見[使用說明](docs/usage.md)的「身分與憑證」）。換憑證不換身分，之前的訊息與歷程都還在；停用後這個身分的所有請求都被拒。
 - **住在基地的客戶端：** 在雲端登記時加 `--home 基地名稱`，它在雲端沒有自己的憑證，由那個基地代為收發。
 - **基地可以用任何寄件人名稱送出：** 基地為了轉送別的基地的訊息，平台允許它用任何寄件人名稱送出與上傳檔案。#97 之後這不再能冒名：基地沒有那個寄件人的私鑰，封不出收件人會接受的訊息，收件人會拒收。基地仍能偽造回條（見「端對端加密」）。
-- **還沒做的：** 誰能寄給誰（#98）、LoRa 上的身分驗證。
+- **還沒做的：** LoRa 上的身分驗證。誰能寄給誰見下一節「通訊許可」。
 
 登記表和轉送服務共用同一個資料庫檔，但各自一張表；`relay.py` 不知道身分的存在，檢查都在 HTTP 這一層。
+
+## 通訊許可
+
+兩個客戶端能不能互傳，由平台在收下訊息時判斷（ADR 0039 決定二第二條的第一層，#98）。照護資料要分享給誰是另一層（#100），還沒做。
+
+- **同一戶隨時能互傳：** 每個客戶端屬於一戶（`customer`，例如「王家」），由營運者用 `admin add --customer` 或 `admin set --customer` 設定。同一戶的手機、HCA、代理不用另外同意。
+- **不同戶要雙方都同意：** 像加好友。甲同意乙、乙也同意甲，兩邊才能互傳；任一方收回，雙方都不能再傳。同意由客戶端自己做（命令列 `contacts add`、主控台的「通訊對象」）。
+- **還沒分戶的客戶端：** 不和任何人同戶，只能和雙方都同意的對象、平台服務互傳。`admin list` 會標「還沒分戶」。
+- **外部代理：** 不是 Cloudyfami 自己跑的代理（OpenClaw、Hermes），登記時加 `--external`。在自己那一戶照常互傳；跨戶的同意兩個方向都不收，等之後另行決定（ADR 的第二步）。
+- **平台服務：** Cloudyfami 自己跑的服務（目前是 `mrc`），登記時加 `--service`。任何客戶端都能找它，它也能回任何人，不用同意。平台服務不能同時是外部代理。
+- **什麼時候檢查：** 送出訊息（`POST /v1/messages`）與登記檔案傳輸（`POST /v1/transfers`）時，不論送出的是客戶端本人，還是代轉的基地。不允許時回 403，代碼 `not_permitted`，附白話原因（`error`）與原因代碼（`reason`：`no_consent`、`external`、`unknown`），訊息不進佇列。連線紀錄的那一行多一個 `not_permitted` 欄位記原因代碼。Python 客戶端拋出 `NotPermitted`，不會重試。
+- **不認得的收件人：** 雲端上每個客戶端都登記過，不認得就拒絕。基地上，收件人不在基地的名冊或它抄下的雲端名冊副本裡也拒絕，原因會說副本可能還沒從雲端同步（見[基地部署說明](docs/base.md)）。
+- **回條：** 只有基地能送回條類型的訊息，客戶端送會被拒（403 `forbidden`）。回條不檢查通訊許可，因為它記的是已經放行過的訊息。
+- **AI 代理不能改許可：** MCP 伺服器只提供唯讀的 `portal_contacts`。給出或收回同意是人的決定，ADR 第五條也規定收到的內容不能擴大權限。
+- **規則在一個地方：** `permission.py` 的 `permitted` 就是整套規則，是不碰資料庫的純函式；研究模式（#104）日後從這裡接。
+- **已知限制：** 基地斷網時用最後同步的那份名冊。斷網期間在某個基地收回的同意，別的基地要等網路恢復才知道；在那之前，對方從別的基地經 LoRa 寄來的訊息仍會送達，因為基地收下 LoRa 進來的訊息時不再檢查。
+
+## 正式平台換版要做的（#108）
+
+這一版在資料庫加了三個欄位（戶、外部代理、平台服務）與兩張表，舊資料庫一打開就自動補上，原本的憑證照樣能用。但補上的欄位是空的：所有既有的客戶端都會是「還沒分戶」，`mrc` 也還不是平台服務。不補的話，換版後不同客戶端之間的訊息會全部被擋（403 `not_permitted`）。
+
+新欄位不影響舊版程式（實測：新版 `admin set` 補過欄位的資料庫，舊版照常認憑證、登記新客戶端），所以可以在舊版還在跑的時候先補，再換新版，中間不會有被擋的空檔。`<正式資料庫>` 換成正式平台 `serve --db` 用的那個檔：
+
+```bash
+python3 -m cloudyfami_portal admin list --db <正式資料庫>                       # 看哪些客戶端還沒分戶
+python3 -m cloudyfami_portal admin set 家人 --customer 王家 --db <正式資料庫>    # 每個既有的客戶端補上它的戶
+python3 -m cloudyfami_portal admin set mrc --service --db <正式資料庫>           # mrc 是平台服務，誰都能找
+python3 -m cloudyfami_portal admin set scout-compute --service --db <正式資料庫> # 主控台「問 Scout」直接找它，它也是 Cloudyfami 自己跑的
+python3 -m cloudyfami_portal admin list --db <正式資料庫>                       # 確認該分戶的都分了
+```
+
+誰和誰算同一戶要由營運者決定；目前只有研究者自己一戶時，全部客戶端設成同一戶即可。外部代理（例如 OpenClaw）另外加 `--external`。住在基地的客戶端，雲端與基地兩邊的資料庫要設成同一戶。
 
 ## 端對端加密
 
@@ -223,7 +260,7 @@ SQLite 刪掉的空間會留給之後的資料重複使用，資料庫檔案不�
 
 ## 新增一條鏈路
 
-鏈路轉接層只需要呼叫 `Relay` 的 `submit`、`claim`、`ack`，並傳入自己的鏈路名稱。對外開放的鏈路要自己先認人、照 `identity.py` 的規則表檢查，`Relay` 不會替它擋。`tests/test_relay.py` 裡的 `FakeLink` 是最小範例，它用精簡形式收發，`relay.py` 不需要修改。
+鏈路轉接層只需要呼叫 `Relay` 的 `submit`、`claim`、`ack`，並傳入自己的鏈路名稱。對外開放的鏈路要自己先認人、照 `identity.py` 的規則表檢查，送出訊息時也要用 `Registry.permission` 檢查通訊許可，`Relay` 不會替它擋。`tests/test_relay.py` 裡的 `FakeLink` 是最小範例，它用精簡形式收發，`relay.py` 不需要修改。
 
 ## 還沒做的
 

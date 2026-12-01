@@ -7,7 +7,8 @@ cloud: its base acts for it.
 
 Every client belongs to one household (`customer`) and may be flagged external (an agent Cloudyfami
 does not run), service (a platform service such as `mrc`) or hca (a household's HCA, which may not send
-files and must label what it sends; #99). Consents across households are kept here;
+files and must label what it sends; #99), or research (the researcher's own, fully open among themselves
+and cut off from everyone else; #104). Only the operator sets these: no request a client makes can. Consents across households are kept here;
 `permission.permitted` decides with them. A base also keeps a copy of the cloud's clients and consents,
 so it can decide offline for clients homed elsewhere.
 
@@ -25,7 +26,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .envelope import check_name
-from .permission import EXTERNAL, UNKNOWN, Party, Refused, Verdict, permitted, relation
+from .permission import EXTERNAL, RESEARCH_BOUNDARY, UNKNOWN, Party, Refused, Verdict, permitted, relation
 from .sealing import KEY_BYTES, display_fingerprint
 
 TOKEN_PREFIX = 'cfp_'
@@ -43,8 +44,9 @@ CREATE TABLE IF NOT EXISTS principals (
 '''
 # Added by #98 and #99. Databases made before them get them in place.
 _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 0',
-                      'service': 'INTEGER NOT NULL DEFAULT 0', 'hca': 'INTEGER NOT NULL DEFAULT 0'}
-_CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0'}
+                      'service': 'INTEGER NOT NULL DEFAULT 0', 'hca': 'INTEGER NOT NULL DEFAULT 0',
+                      'research': 'INTEGER NOT NULL DEFAULT 0'}
+_CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0'}
 _CONSENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS consents (
     granter TEXT NOT NULL,
@@ -92,10 +94,11 @@ class Principal:
     external: bool = False
     service: bool = False
     hca: bool = False
+    research: bool = False
 
     @property
     def party(self):
-        return Party(self.name, self.customer, self.external, self.service, self.hca)
+        return Party(self.name, self.customer, self.external, self.service, self.hca, self.research)
 
 
 class RegistryError(ValueError):
@@ -112,14 +115,14 @@ def _digest(token):
 
 def _principal(row):
     return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
-                     bool(row['external']), bool(row['service']), bool(row['hca']))
+                     bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']))
 
 
-def _check_flags(role, external, service, hca):
-    if (external or service or hca) and role is not Role.CLIENT:
-        raise RegistryError('only a client can be external, a service or an HCA')
-    if external + service + hca > 1:
-        raise RegistryError('a client is at most one of external, service and HCA')
+def _check_flags(role, external, service, hca, research=False):
+    if (external or service or hca or research) and role is not Role.CLIENT:
+        raise RegistryError('only a client can be external, a service, an HCA or in research mode')
+    if external + service + hca + research > 1:
+        raise RegistryError('a client is at most one of external, service, HCA and research')
 
 
 def _add_columns(db, table, columns):
@@ -156,7 +159,7 @@ class Registry:
         with self._lock:
             self._db.close()
 
-    def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False):
+    def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False, research=False):
         """Register a principal. Returns its token, or None for a client its base acts for."""
         check_name('name', name)
         role = Role(role)
@@ -168,20 +171,20 @@ class Registry:
             check_name('customer', customer)
             if role is not Role.CLIENT:
                 raise RegistryError('only a client belongs to a household')
-        _check_flags(role, external, service, hca)
+        _check_flags(role, external, service, hca, research)
         token = None if home else TOKEN_PREFIX + secrets.token_urlsafe(32)
         try:
             with self._lock:
                 self._db.execute(
                     'INSERT INTO principals (name, role, home, token_sha256, created_at, customer, external, service,'
-                    ' hca) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    ' hca, research) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (name, role.value, home, token and _digest(token), self._clock(), customer, int(external),
-                     int(service), int(hca)))
+                     int(service), int(hca), int(research)))
         except sqlite3.IntegrityError as error:
             raise RegistryError(f'{name} is already registered') from error
         return token
 
-    def set(self, name, *, customer=None, external=None, service=None, hca=None):
+    def set(self, name, *, customer=None, external=None, service=None, hca=None, research=None):
         """Change a client's household or flags. None leaves that one as it is."""
         principal = self._existing(name)
         if principal.role is not Role.CLIENT:
@@ -192,10 +195,11 @@ class Registry:
         external = principal.external if external is None else external
         service = principal.service if service is None else service
         hca = principal.hca if hca is None else hca
-        _check_flags(principal.role, external, service, hca)
+        research = principal.research if research is None else research
+        _check_flags(principal.role, external, service, hca, research)
         with self._lock:
-            self._db.execute('UPDATE principals SET customer = ?, external = ?, service = ?, hca = ? WHERE name = ?',
-                             (customer, int(external), int(service), int(hca), name))
+            self._db.execute('UPDATE principals SET customer = ?, external = ?, service = ?, hca = ?, research = ?'
+                             ' WHERE name = ?', (customer, int(external), int(service), int(hca), int(research), name))
         return self.get(name)
 
     def rotate(self, name):
@@ -315,7 +319,7 @@ class Registry:
         """Record `client`'s consent to message `peer`. Returns how the two stand now."""
         me, them = self._pair(client, peer)
         verdict = permitted(me, them, set())
-        if verdict.reason == EXTERNAL:
+        if verdict.reason in (EXTERNAL, RESEARCH_BOUNDARY):
             raise Refused(verdict)
         with self._lock:
             self._db.execute('INSERT OR IGNORE INTO consents (granter, peer, created_at) VALUES (?, ?, ?)',
@@ -344,10 +348,10 @@ class Registry:
             try:
                 self._db.execute('DELETE FROM cloud_clients')
                 self._db.execute('DELETE FROM cloud_consents')
-                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service, hca)'
-                                     ' VALUES (?, ?, ?, ?, ?)',
-                                     [(p.name, p.customer, int(p.external), int(p.service), int(p.hca))
-                                      for p in parties])
+                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service, hca, research)'
+                                     ' VALUES (?, ?, ?, ?, ?, ?)',
+                                     [(p.name, p.customer, int(p.external), int(p.service), int(p.hca),
+                                       int(p.research)) for p in parties])
                 self._db.executemany('INSERT INTO cloud_consents (granter, peer) VALUES (?, ?)', sorted(consents))
             except BaseException:
                 self._db.execute('ROLLBACK')
@@ -424,7 +428,8 @@ class KeyDirectory:
 
 
 def _cloud_party(row):
-    return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']), bool(row['hca']))
+    return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']), bool(row['hca']),
+                 bool(row['research']))
 
 
 def _published(row):

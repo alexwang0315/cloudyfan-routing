@@ -267,7 +267,7 @@ def cmd_clients(args):
     return 0
 
 
-REASON_TEXT = {'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
+REASON_TEXT = {'research': '研究模式', 'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
 
 
 def cmd_contacts(args):
@@ -394,7 +394,7 @@ def _describe(principal):
         elif not principal.service:
             parts.append('還沒分戶')
         parts += [label for flag, label in ((principal.external, '外部代理'), (principal.service, '平台服務'),
-                                            (principal.hca, 'HCA')) if flag]
+                                            (principal.hca, 'HCA'), (principal.research, '研究模式')) if flag]
     if principal.disabled:
         parts.append('已停用')
     return ' '.join(parts)
@@ -453,7 +453,8 @@ def cmd_admin(args):
     try:
         if args.action == 'add':
             token = registry.add(args.name, args.role, args.home, customer=args.customer,
-                                 external=args.external, service=args.service, hca=args.hca)
+                                 external=args.external, service=args.service, hca=args.hca,
+                                 research=args.research)
             if token is None:
                 print(f'已登記 {args.name}：住在 {args.home}，由基地代為收發，沒有自己的憑證。', file=sys.stderr)
             else:
@@ -462,7 +463,7 @@ def cmd_admin(args):
                       file=sys.stderr)
         elif args.action == 'set':
             changed = registry.set(args.name, customer=args.customer, external=args.external, service=args.service,
-                                   hca=args.hca)
+                                   hca=args.hca, research=args.research)
             print(f'已更新：{_describe(changed)}', file=sys.stderr)
         elif args.action == 'rotate':
             print(registry.rotate(args.name))
@@ -543,7 +544,17 @@ def cmd_serve(args):
     if retention and retention < policy.ttl:
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
                             f'({policy.ttl / 86400:g} days)')
-    relay, registry = Relay(args.db, policy=policy), Registry(args.db, at_base=args.role == 'base')
+    registry = Registry(args.db, at_base=args.role == 'base')
+    clients = [principal for principal in registry.list() if principal.role is Role.CLIENT]
+    wrong = sorted(principal.name for principal in clients if principal.research != args.research)
+    if wrong:
+        registry.close()
+        if args.research:
+            raise SettingsError(f'serve --research 只服務研究模式的客戶端，但 {args.db} 裡有一般客戶端：'
+                                f'{"、".join(wrong)}。研究模式要用另一個資料庫')
+        raise SettingsError(f'{args.db} 裡有研究模式的客戶端：{"、".join(wrong)}。它們要放在另一個資料庫，'
+                            '用 serve --research 另外啟動')
+    relay = Relay(args.db, policy=policy)
     if not registry.list():
         print(f'warning: no one is registered in {args.db}, so every request except /health and the console '
               f'will be refused. Register with: cloudyfami-portal admin add NAME --role client --db {args.db}',
@@ -613,6 +624,10 @@ def build_parser():
 
     serving = commands.add_parser('serve', help='run the relay over HTTP')
     serving.add_argument('--db', required=True)
+    serving.add_argument('--research', action='store_true',
+                         help="run the research-mode instance: only research clients, fully open among themselves "
+                              '(#104). It needs a database and spool of its own; the normal instance refuses '
+                              'research clients and this one refuses everyone else')
     serving.add_argument('--host', default='127.0.0.1')
     serving.add_argument('--port', type=int, default=8790)
     serving.add_argument('--role', choices=('cloud', 'base'), default='cloud',
@@ -772,6 +787,9 @@ def build_parser():
                      help='a Cloudyfami platform service, such as mrc; every client may message it')
     add.add_argument('--hca', action='store_true',
                      help="a household's HCA: it may not send files, and what it sends must carry a full label")
+    add.add_argument('--research', action='store_true',
+                     help="one of the researcher's own clients: fully open among research clients and cut off "
+                          'from everyone else; it belongs in the database of a serve --research instance')
     change = actions.add_parser('set', parents=[on_db], help="change a client's household or flags")
     change.add_argument('name')
     change.add_argument('--customer', help='the household the client belongs to')
@@ -780,6 +798,8 @@ def build_parser():
     change.add_argument('--service', action=argparse.BooleanOptionalAction, default=None,
                         help='a Cloudyfami platform service')
     change.add_argument('--hca', action=argparse.BooleanOptionalAction, default=None, help="a household's HCA")
+    change.add_argument('--research', action=argparse.BooleanOptionalAction, default=None,
+                        help="one of the researcher's own clients (research mode)")
     for action, text in (('rotate', 'issue a new token; the old one stops working'),
                          ('disable', 'refuse every request from this principal'), ('enable', 'undo disable')):
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')

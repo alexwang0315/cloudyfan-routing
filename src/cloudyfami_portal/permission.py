@@ -6,6 +6,10 @@ consented to the other, like adding a friend; either side withdrawing ends it. A
 Cloudyfami does not run, cannot get a consent across households yet. A Cloudyfami platform service such
 as `mrc` is reachable by everyone and may answer anyone. A household's HCA sends no files at all (#99).
 
+Research mode (#104, ADR 0039 decision 2, rule 14): the researcher's own clients keep phase 1's
+openness among themselves (any of them may send anything, files included, to any other), and between
+a research client and any other client nothing passes, either way.
+
 `permitted` is the whole rule. It is pure: the registry looks the parties and consents up and hands
 them in. Research mode (#104) plugs in here.
 """
@@ -20,6 +24,8 @@ EXTERNAL = 'external'
 NO_CONSENT = 'no_consent'
 UNKNOWN = 'unknown'
 HCA_FILE = 'hca_file'
+RESEARCH = 'research'
+RESEARCH_BOUNDARY = 'research_boundary'
 I_ASKED = 'i_asked'
 ASKED_ME = 'asked_me'
 
@@ -32,10 +38,11 @@ class Party:
     external: bool = False
     service: bool = False
     hca: bool = False
+    research: bool = False
 
     def to_json(self):
         return {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service,
-                'hca': self.hca}
+                'hca': self.hca, 'research': self.research}
 
     @classmethod
     def from_json(cls, data):
@@ -44,9 +51,9 @@ class Party:
         check_name('name', data['name'])
         if data['customer'] is not None:
             check_name('customer', data['customer'])
-        if not all(isinstance(data[flag], bool) for flag in ('external', 'service', 'hca')):
-            raise TypeError('external, service and hca must be true or false')
-        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'])
+        if not all(isinstance(data[flag], bool) for flag in ('external', 'service', 'hca', 'research')):
+            raise TypeError('external, service, hca and research must be true or false')
+        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'], data['research'])
 
 
 @dataclass(frozen=True)
@@ -71,6 +78,11 @@ def permitted(sender, recipient, consents, kind=None):
     Apart from what kind of message, the rule is symmetric: if one may message the other, the other
     may answer."""
     s, r = sender, recipient
+    if s.research or r.research:
+        if s.research and r.research:
+            return Verdict(True, RESEARCH, '研究模式的客戶端之間全開')
+        outside = r.name if s.research else s.name
+        return Verdict(False, RESEARCH_BOUNDARY, f'研究模式與一般客戶端之間不能互傳（{outside} 不是研究模式的另一邊）')
     if s.hca and kind in FILE_KINDS:
         return Verdict(False, HCA_FILE, f'{s.name} 是 HCA，不能送檔案類訊息；研究用的錄製檔改由研究模式的客戶端搬運')
     if s.service or r.service:
@@ -102,6 +114,7 @@ def relation(client, peer, consents):
 
 
 RELATION_TEXT = {
+    RESEARCH: '研究模式，彼此全開',
     SAME_HOUSEHOLD: '同一戶，本來就能互傳',
     SERVICE: '平台服務，本來就能互傳',
     MUTUAL: '雙方都同意了，可以互傳',

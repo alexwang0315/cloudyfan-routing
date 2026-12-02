@@ -33,16 +33,20 @@ fi
 MAC_IP=${MAC_IP:-$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)}
 [ -n "$MAC_IP" ] || { echo "抓不到 Mac 的網路位址，請設定 MAC_IP"; exit 2; }
 PY=$MRC_DIR/.venv/bin/python; [ -x "$PY" ] || PY=python3
+# 平台加密（#97）要 cryptography：優先用平台專案自己的環境。
+PORTAL_PY=$PORTAL_DIR/.venv/bin/python; [ -x "$PORTAL_PY" ] || PORTAL_PY=python3
 
 RUN=$HOME/cf-trial/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$RUN" && chmod 700 "$RUN"
 URL=http://127.0.0.1:$PORT
 LAN_URL=http://$MAC_IP:$PORT
-portal() { PYTHONPATH="$PORTAL_DIR/src" python3 -m cloudyfami_portal "$@"; }
+# 這次實測的金鑰與已回條紀錄放在本次資料夾，不碰正式客戶端的金鑰。
+export CLOUDYFAMI_PORTAL_STATE_DIR=$RUN/state
+portal() { PYTHONPATH="$PORTAL_DIR/src" "$PORTAL_PY" -m cloudyfami_portal "$@"; }
 scout() { ssh -n -o ConnectTimeout=10 "$SCOUT" "$@"; }
 # 只停本腳本自己起的算力端：行程代號記在 Scout 的 worker.pid，確認它真的是 ollama_worker 才停。
 STOP_WORKER="cd ~/$REMOTE_DIR 2>/dev/null && if [ -f worker.pid ]; then pid=\$(cat worker.pid); \
-  grep -q ollama_worker /proc/\$pid/cmdline 2>/dev/null && kill \$pid; rm -f worker.pid; fi; rm -f ~/$REMOTE_DIR/scout-compute.token"
+  grep -q ollama_worker /proc/\$pid/cmdline 2>/dev/null && kill \$pid; rm -f worker.pid; fi; rm -rf ~/$REMOTE_DIR/scout-compute.token ~/$REMOTE_DIR/state"
 say() { printf '\n== %s\n' "$*"; }
 
 PIDS=()
@@ -60,7 +64,7 @@ if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "連接埠 $PO
 
 say "起臨時平台 $LAN_URL"
 # 直接起 python（不經 portal 函式），$! 才是平台本身的行程代號，結束時才收得掉。
-PYTHONPATH="$PORTAL_DIR/src" python3 -m cloudyfami_portal serve --db "$RUN/portal.sqlite3" --host 0.0.0.0 \
+PYTHONPATH="$PORTAL_DIR/src" "$PORTAL_PY" -m cloudyfami_portal serve --db "$RUN/portal.sqlite3" --host 0.0.0.0 \
   --port "$PORT" >"$RUN/portal.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 50); do curl -s -m 1 "$URL/health" >/dev/null && break; sleep 0.2; done
@@ -80,7 +84,7 @@ scout "chmod 600 ~/$REMOTE_DIR/scout-compute.token; curl -s -m 3 $LAN_URL/health
   || { echo "Scout 連不到 $LAN_URL：確認 Scout 與 Mac 在同一個網路，或設定 MAC_IP"; exit 1; }
 # 大括號讓 & 只作用在算力端這一個指令上；不然背景那層 shell 會抓著 SSH 的輸出，SSH 永遠不返回。
 REMOTE_STARTED=1
-scout "cd ~/$REMOTE_DIR && { PYTHONPATH=src nohup python3 examples/ollama_worker.py --url $LAN_URL \
+scout "cd ~/$REMOTE_DIR && { PYTHONPATH=src CLOUDYFAMI_PORTAL_STATE_DIR=state nohup python3 examples/ollama_worker.py --url $LAN_URL \
   --token-file scout-compute.token --ollama $OLLAMA --model $MODEL >worker.log 2>&1 </dev/null & echo \$! >worker.pid; }"
 
 say "起 mrc（只接 scout:$MODEL，等候上限 $WAIT 秒，不接雲端）"

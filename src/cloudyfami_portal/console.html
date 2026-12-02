@@ -746,11 +746,15 @@ async function askCompute() {
   $('#answers').prepend(card);
   $('#askPrompt').value = '';
   const started = Date.now();
+  const waiting = status.firstChild;
+  const ticker = setInterval(() => {
+    waiting.textContent = `等待回答… ${Math.floor((Date.now() - started) / 1000)} 秒`;
+  }, 1000);
   let answer;
   try { answer = await waitForAnswer(me, worker, await replyId(id, worker, me)); } catch (error) {
     status.replaceChildren(chip(`等不到回答：${error.message}`, 'bad'));
     return;
-  }
+  } finally { clearInterval(ticker); }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (!answer) { status.replaceChildren(chip(`${ASK_TIMEOUT} 秒內沒有回答`, 'bad')); return; }
   if (answer.refused) { status.replaceChildren(chip(`回答被拒收：${answer.refused}`, 'bad')); return; }

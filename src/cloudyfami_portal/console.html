@@ -233,7 +233,6 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
 /*{{CLIENT}}*/
 function myToken() { return $('#token').value.trim(); }
 const $ = (selector) => document.querySelector(selector);
-const MAX_FILE = 200 * 1024 * 1024;
 const KIND_NAMES = { text: '文字', signal: '訊號', file: '小檔案', transfer: '檔案', receipt: '回條' };
 const STATE_NAMES = { queued: '已排隊', delivered: '已送達', acked: '已回條', expired: '已過期', failed: '失敗' };
 const TRANSFER_STATES = { uploading: '上傳中', queued: '待領取', done: '完成', expired: '已過期', failed: '失敗', rejected: '拒收' };
@@ -513,7 +512,7 @@ async function ack(name, message, card) {
   if (card) card.querySelector('.ackState').replaceChildren(chip('已回條', 'ok'));
 }
 function download(bytes, name) {
-  const url = URL.createObjectURL(new Blob([bytes]));
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   const link = el('a', { href: url, download: name }, `儲存 ${name}`);
   return link;
 }

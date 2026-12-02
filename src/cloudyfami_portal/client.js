@@ -2,6 +2,7 @@
 // A page defines myToken() and setConnection(ok); everything here is free of the page's own elements.
 const encoder = new TextEncoder();
 const CHUNK = 1024 * 1024;
+const MAX_FILE = 200 * 1024 * 1024;
 
 // ---- bytes, hashes, ids ----
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -108,7 +109,7 @@ function keyDb() {
     request.onupgradeneeded = () => request.result.createObjectStore('keys');
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
-    setTimeout(() => reject(new Error('IndexedDB did not answer')), 3000);
+    setTimeout(() => reject(Object.assign(new Error('IndexedDB did not answer'), { silent: true })), 3000);
   });
 }
 function keyRequest(db, mode, work) {
@@ -127,18 +128,24 @@ function importPrivate(pkcs8) {
 }
 async function loadKey(name) {
   let record = null;
+  let silent = false;
   try {
     const found = await keyRequest(await keyDb(), 'readonly', (store) => store.get(name));
     if (found && found.privateKey && found.publicKey) {  // a CryptoKey pair saved by an earlier version
       return { privateKey: found.privateKey, publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', found.publicKey)) };
     }
     if (found && found.pkcs8 && found.publicRaw) record = { pkcs8: new Uint8Array(found.pkcs8), publicRaw: new Uint8Array(found.publicRaw) };
-  } catch (_) { /* fall through to localStorage */ }
+  } catch (error) { silent = !!error.silent; /* fall through to localStorage */ }
   if (!record) {
     try {
       const text = JSON.parse(localStorage.getItem(keySlot(name)) || 'null');
       if (text) record = { pkcs8: fromBase64(text.pkcs8), publicRaw: fromBase64(text.publicRaw) };
     } catch (_) { /* no usable copy */ }
+  }
+  if (!record && silent) {
+    // IndexedDB may still hold a key only it has (pages before 2565626 kept none in localStorage). Making a
+    // new one now would replace it on the platform and make every peer refuse this device.
+    throw Object.assign(new Error('這台裝置存的資料一時讀不到，請重新整理頁面'), { reload: true });
   }
   if (!record) return null;
   try { return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw }; } catch (_) { return null; }
@@ -168,6 +175,7 @@ function myIdentity(name) {
       try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
       return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, publishedWith: null };
     })());
+    identities.get(name).catch(() => identities.delete(name));  // let a later call try again
   }
   return identities.get(name);
 }
@@ -215,7 +223,7 @@ async function peerKey(me, peer) {
   const known = pinned[peer];
   if (known !== hex(raw)) {
     if (known && known !== hex(await fingerprint(raw))) {
-      const changed = new Error(`${peer} 的金鑰變了：記下的是 ${await pinnedFp(known)}，現在是 ${await displayFp(raw)}。`
+      const changed = new Error(`${peer} 的金鑰變了：記下的是 ${await pinnedFp(known)}。`
         + `請對方用電話或當面唸出指紋，填進「信任對方的新金鑰」旁邊的欄位再按`);
       changed.keyChanged = true;
       throw changed;

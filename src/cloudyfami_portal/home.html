@@ -167,7 +167,7 @@ const $ = (selector) => document.querySelector(selector);
 /*{{CLIENT}}*/
 
 // ---- who this page is: the name and token kept on this device, the same slots console.html uses ----
-const SLOTS = { me: `cloudyfami-me${STORE}`, token: `cloudyfami-token${STORE}`, moved: `cloudyfami-moved${STORE}` };
+const SLOTS = { me: `cloudyfami-me${STORE}`, token: `cloudyfami-token${STORE}`, moved: () => `cloudyfami-moved${STORE}/${me}` };
 const kept = (slot) => { try { return localStorage.getItem(slot) || ''; } catch (_) { return ''; } };
 function keep(slot, value) { try { value ? localStorage.setItem(slot, value) : localStorage.removeItem(slot); } catch (_) {} }
 let me = '';
@@ -200,6 +200,7 @@ function plain(error, peer = '') {
   if (error.status === 401) return '這組登入碼不能用了（打錯、換新或停用）。請向 Cloudyfami 要一組新的。';
   if (error.status === 403) return '這個名稱和登入碼對不起來，或沒有權限做這件事。';
   if (error.status === 413 || error.status === 429 || error.status === 507) return '一次傳太多或太快了，請稍等一下再試。';
+  if (error.reload) return error.message + '。';
   if (error.message === '連不上平台') return '連不上 Cloudyfami，請確認網路後再試一次。';
   return '沒有成功，請再試一次。如果一直這樣，請告訴 Cloudyfami。';
 }
@@ -219,20 +220,20 @@ async function startIdentity() {
     try { before = fromBase64((await api('GET', `/v1/keys/${path(me)}`)).public_key); } catch (error) {
       if (error.status !== 404) throw error;
     }
-    if (before && hex(before) !== hex(mine.publicRaw)) keep(SLOTS.moved, '1');
+    if (before && hex(before) !== hex(mine.publicRaw)) keep(SLOTS.moved(), '1');
   }
   await publishedIdentity(me);
   $('#myCode').textContent = await displayFp(mine.publicRaw);
   showDeviceState();
 }
-const moved = () => kept(SLOTS.moved) === '1';
+const moved = () => kept(SLOTS.moved()) === '1';
 function showDeviceState() {
   $('#deviceState').textContent = moved()
     ? `這支手機是「${me}」的新手機。家人與 Cloudyfami 要先確認它，你傳的訊息才收得到：請打電話唸下面的確認碼給他們。`
     : `「${me}」正在用這支手機。`;
   $('#deviceState').className = moved() ? 'state warn' : '';
 }
-function confirmedByOthers() { if (moved()) { keep(SLOTS.moved, ''); showDeviceState(); } }
+function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDeviceState(); } }
 
 // ---- people this person may write to ----
 let people = [];  // [{ name, reason }] from /v1/contacts, services left out
@@ -335,7 +336,7 @@ async function sendFile(file) {
   note('#sendNote', '');
   sentCard(id, peer, el('div', { class: 'text' }, `📎 ${file.name}（${sizeText(file.size)}）`));
 }
-const IMAGE = /\.(jpe?g|png|gif|webp|heic)$/i;
+const IMAGE = /\.(jpe?g|png|gif|webp)$/i;
 function fileButton(incoming) {
   const { manifest, file } = incoming;
   const status = el('div', { class: 'muted' });
@@ -348,10 +349,13 @@ function fileButton(incoming) {
         if (total) status.textContent = `下載中… ${Math.round(done / total * 100)}%`;
       } };
       const bytes = await fetchTransfer(manifest, file, progress);
-      const url = URL.createObjectURL(new Blob([bytes]));
       const name = file.name || '檔案';
+      // Typed, so a file a peer names .html can never be shown as a page on this site.
+      const image = { jpg: 'jpeg', jpeg: 'jpeg', png: 'png', gif: 'gif', webp: 'webp' }[name.split('.').pop().toLowerCase()];
+      const url = URL.createObjectURL(new Blob([bytes], { type: image ? `image/${image}` : 'application/octet-stream' }));
       status.replaceChildren(IMAGE.test(name) ? el('img', { src: url, alt: name }) : '',
         el('a', { href: url, download: name, class: 'save' }, `存到這支手機`));
+      button.closest('.msg').dataset.ack = '1';
       await acknowledge(me, manifest.id).catch(() => {});
       button.hidden = true;
     } catch (error) { status.textContent = '打不開這個檔案，可能傳送中出了問題。請請對方再傳一次。'; button.disabled = false; }
@@ -370,7 +374,12 @@ async function handle(message) {
   if (message.kind === 'receipt') { await acknowledge(me, message.id); return; }
   if (pendingAnswers.get(message.id)?.worker !== message.sender) {
     if (ackedSet(me).has(message.id)) { await acknowledge(me, message.id); return; }  // its receipt was lost
-    if (cards.has(message.id)) return;  // handed out again before it was acknowledged
+    const shown = cards.get(message.id);
+    if (shown && !shown.dataset.refused) {
+      // Handed out again: the ack was lost, or (a file) it was not opened yet.
+      if (shown.dataset.ack) await acknowledge(me, message.id);
+      return;
+    }
   }
   const incoming = await openIncoming(me, message);
   if (incoming.waiting) return;
@@ -392,9 +401,7 @@ async function handle(message) {
     }
     return;
   }
-  const old = cards.get(message.id);
-  if (old?.dataset.refused) old.remove();
-  if (old && !old.dataset.refused) return;
+  cards.get(message.id)?.remove();  // a refused card, now that it opens
   if (message.kind === 'text' && asking && message.sender === asking) {
     // A compute service writes only to answer: one nobody here waits for any more (the page was reloaded
     // while it worked) goes under the questions.
@@ -403,7 +410,9 @@ async function handle(message) {
     return;
   }
   const body = message.kind === 'transfer' ? fileButton(incoming)
-    : [el('div', { class: 'text' }, message.kind === 'file' ? '（小檔案，請用電腦打開）' : new TextDecoder().decode(incoming.plain))];
+    : message.kind === 'file' ? [el('div', { class: 'text' }, '📎 小檔案'), el('a', { class: 'save', download: `${message.id.slice(0, 8)}.bin`,
+      href: URL.createObjectURL(new Blob([incoming.plain], { type: 'application/octet-stream' })) }, '存到這支手機')]
+    : [el('div', { class: 'text' }, new TextDecoder().decode(incoming.plain))];
   const card = el('div', { class: 'msg' }, el('div', { class: 'meta' }, `${message.sender} 傳來`, when(message.created_at)), ...body,
     el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => {
       $('#to').value = message.sender; show('messages'); $('#text').focus();
@@ -411,7 +420,7 @@ async function handle(message) {
   cards.set(message.id, card);
   place(card);
   bump();
-  if (message.kind !== 'transfer') await acknowledge(me, message.id);
+  if (message.kind !== 'transfer') { card.dataset.ack = '1'; await acknowledge(me, message.id); }
 }
 let receiving = 0;
 async function receive() {
@@ -522,13 +531,16 @@ async function start() {
   $('#nav').hidden = false;
   $('#who').textContent = me;
   show('messages');
-  try {
-    await startIdentity();
-    await loadPeople();
-  } catch (error) {
-    if (error.status === 401 || error.status === 403) { signOut(plain(error)); return; }
-    banner(plain(error), 'bad');
+  // The key is settled (and a moved device noticed) before anything publishes it.
+  for (;;) {
+    try { await startIdentity(); break; } catch (error) {
+      if (error.status === 401 || error.status === 403) { signOut(plain(error)); return; }
+      banner(plain(error), 'bad');
+      await sleep(5000);
+    }
   }
+  banner('');
+  loadPeople().catch((error) => banner(plain(error), 'bad'));
   receive();
 }
 function signOut(reason = '') {

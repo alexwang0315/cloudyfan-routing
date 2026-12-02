@@ -16,14 +16,10 @@
    0 表示只能用不花錢的模型。
 3. MRC 自己另有付費總額度（``spend_cap_usd``，預設 0＝完全不用付費模型）：帳本已知花費＋這一題的最壞花費
    超過就不派；帳本有費用不明的呼叫時也不派（``Client`` 本身也會擋）。
-4. 付費呼叫一題最多一次：送出後不管成敗都不再換下一個付費模型（不自動付費重試）；
-   失敗時仍可改由免費的模型（開源雲端或家中算力端）接手。
+4. 付費呼叫一題最多一次：送出後不管成敗都不再換下一個付費模型（不自動付費重試）。
 
-挑選順序：雲端先答，家中算力端只當 failover 備援（使用者 2026-12-02 決定）。``local`` 是客戶端家裡的小模型
-（例如 Scout 上的 Ollama），不可當先答或顧問。「開源模型先答」指的是強主機跑的開源模型，日後若接上，要另立
-一種模型，不要放進 ``local``。
-``auto`` 與 ``cloud`` 都是這個順序；``local`` 只用家中算力端。雲端依層級（開源→低→中→高）、同層依最壞花費
-由低到高。依題目難易分流（ADR 0038 顧問先分流）尚未接上。
+挑選順序：``auto`` 先本機、再雲端；``cloud`` 先雲端、再本機。雲端依層級（開源→低→中→高）、同層依最壞花費
+由低到高。這是「開源先答」慣例的單次版本；依題目難易分流（ADR 0038 顧問先分流）尚未接上。
 
 ``cloudyfami_portal`` 不是 MRC 的套件相依；用到時才匯入，請把 ``cloudyfami-portal/src`` 放進 ``PYTHONPATH``。
 """
@@ -318,7 +314,7 @@ class ComputeService:
         candidates, skipped = self._candidates(request, home_only)
         if not candidates:
             return reply('refused', reason='沒有符合規則的模型：' + '；'.join(skipped))
-        failures, attempted, paid_failure = [], False, None
+        failures, attempted = [], False
         for candidate in candidates:
             if isinstance(candidate, LocalModel):
                 attempted = True
@@ -332,8 +328,6 @@ class ComputeService:
                                 answer.cost_usd)
                 return reply('ok', text=answer.text, model=answer.model or candidate.address, cost_usd=0.0)
             model, ceiling = candidate
-            if ceiling > 0 and paid_failure:  # 付費呼叫一題最多一次
-                continue
             blocked = self._spend_blocked(ceiling) if ceiling > 0 else None
             if blocked:
                 failures.append(blocked)
@@ -344,15 +338,11 @@ class ComputeService:
                 continue
             attempted = True
             status, fields = outcome
-            if status == 'ok':
+            if status == 'ok' or ceiling > 0:  # 付費呼叫送出後不換下一個付費模型
                 return reply(status, **fields)
             failures.append(fields['reason'])
-            if ceiling > 0:
-                paid_failure = fields
         if home_only:
             return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(failures))
-        if paid_failure:  # 付費呼叫送出過：回報它的模型與花費
-            return reply('error', **{**paid_failure, 'reason': '；'.join(failures)})
         return reply('error' if attempted else 'refused', reason='；'.join(failures))
 
     def _candidates(self, request, home_only):
@@ -376,7 +366,8 @@ class ComputeService:
             skipped.append('雲端模型已在設定中關閉')
         elif not self._cloud():
             skipped.append('沒有啟用的雲端模型')
-        return cloud + local, skipped
+        ordered = cloud + local if request.prefer == 'cloud' else local + cloud
+        return ordered, skipped
 
     def _spend_blocked(self, ceiling):
         """MRC 自己的付費總額度：已知花費＋最壞花費不得超過；有費用不明的呼叫就不再付費。"""

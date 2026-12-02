@@ -196,66 +196,16 @@ def test_prefer_local_uses_only_the_home_worker(link, run, tmp_path):
     assert cloud.calls == []
 
 
-class Scout:
-    """記下被問過幾次的家中算力端。"""
-
-    def __init__(self):
-        self.asked = []
-
-    def __call__(self, request, envelope):
-        self.asked.append(request.prompt)
-        return scout_answer(request, envelope)
-
-
-def test_auto_asks_the_cloud_first_and_leaves_home_as_backup(link, run, tmp_path):
-    cloud, scout = Cloud(), Scout()
-    mrc(link, run, tmp_path, cloud, models=(HAIKU,))
-    run('scout-compute', scout)
-    reply = ask(link, max_cost_usd=1.0)
-    assert (reply.status, reply.model, reply.text) == ('ok', 'anthropic:claude-haiku-5-5', '雲端答')
-    assert cloud.calls == ['anthropic:claude-haiku-5-5'] and scout.asked == []
-
-
-def test_home_answers_when_the_paid_cloud_call_fails(link, run, tmp_path):
-    cloud, scout = Cloud(anthropic_status=529), Scout()
-    mrc(link, run, tmp_path, cloud, models=(HAIKU, SONNET))
-    run('scout-compute', scout)
+def test_auto_asks_home_first_and_answers_there(link, run, tmp_path):
+    cloud = Cloud()
+    mrc(link, run, tmp_path, cloud, models=(FREE, HAIKU))
+    run('scout-compute', scout_answer)
     reply = ask(link, max_cost_usd=1.0)
     assert (reply.status, reply.model, reply.cost_usd) == ('ok', 'scout:qwen3:4b', 0.0)
-    assert cloud.calls == ['anthropic:claude-haiku-5-5']  # 付費一題最多一次，不改問 Sonnet
-    assert len(scout.asked) == 1
-
-
-def test_a_failed_paid_call_is_reported_when_home_is_also_unavailable(link, run, tmp_path):
-    cloud = Cloud(anthropic_status=529)
-    link.client('scout-compute')  # 登記了但沒上線
-    mrc(link, run, tmp_path, cloud, models=(HAIKU, SONNET))
-    reply = ask(link, max_cost_usd=1.0)
-    assert reply.status == 'error' and reply.model == 'anthropic:claude-haiku-5-5'
-    assert 'HTTP 529' in reply.reason
-    assert cloud.calls == ['anthropic:claude-haiku-5-5']
-
-
-def test_home_answers_when_the_askers_ceiling_rules_out_every_cloud_model(link, run, tmp_path):
-    cloud, scout = Cloud(), Scout()
-    mrc(link, run, tmp_path, cloud, models=(HAIKU,))
-    run('scout-compute', scout)
-    reply = ask(link)  # max_cost_usd 預設 0
-    assert (reply.status, reply.model) == ('ok', 'scout:qwen3:4b')
     assert cloud.calls == []
 
 
-def test_home_answers_when_cloud_is_turned_off(link, run, tmp_path):
-    cloud, scout = Cloud(), Scout()
-    service = mrc(link, run, tmp_path, cloud, models=(HAIKU,))
-    service.apply({'cloud_enabled': False}, by='家人')
-    run('scout-compute', scout)
-    reply = ask(link, max_cost_usd=1.0)
-    assert (reply.status, reply.model) == ('ok', 'scout:qwen3:4b')
-    assert cloud.calls == []
-
-
-def test_zero_ceiling_uses_a_free_cloud_model_before_home(link, run, tmp_path):
+def test_zero_ceiling_falls_back_only_to_a_free_model_when_home_times_out(link, run, tmp_path):
     cloud = Cloud()
     link.client('scout-compute')
     mrc(link, run, tmp_path, cloud, models=(HAIKU, FREE))

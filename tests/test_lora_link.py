@@ -271,3 +271,16 @@ def test_the_signature_counts_against_the_lora_size_limit():
     assert link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead - 64)))
     assert not link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead - 63)))
     assert link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead), Kind.RECEIPT))
+
+
+def test_a_copy_claiming_another_number_of_segments_does_not_hold_up_the_real_one():
+    """#110 review: a small frame that claims 255 segments, sent again and again, never completes; the
+    real message under the same tag is put together on its own."""
+    a, b, channel = pair()
+    real = Envelope.new('基地-甲', '乙', '真的')
+    tag = real.message_id[:6]
+    for _ in range(3):
+        b.link.receive(bytes([1]) + tag + bytes([0, 255]) + b'x' * 10, channel.now)
+        a.link.send(real, channel.now)
+        channel.run(40)
+    assert b.received == [real]

@@ -233,16 +233,15 @@ class LoRaLink:
             return
         if not 1 <= total <= MAX_SEGMENTS or index >= total:
             return
-        incoming = self._incoming.setdefault(tag, _Incoming(total))
-        if incoming.total != total:
-            return
+        # Kept apart by count too: a copy claiming another number of segments cannot hold up this one.
+        incoming = self._incoming.setdefault((tag, total), _Incoming(total))
         incoming.segments[index] = segment
         incoming.last_heard = now
         if len(incoming.segments) < total:
             if index == total - 1:
                 self._send_status(tag, incoming, now)
             return
-        del self._incoming[tag]
+        del self._incoming[(tag, total)]
         packed = b''.join(incoming.segments[i] for i in range(total))
         if self.trusted_keys and len(packed) > _KIND_AT and packed[_KIND_AT] != Kind.RECEIPT.value:
             packed, signature = packed[:-SIGNATURE_BYTES], packed[-SIGNATURE_BYTES:]
@@ -286,9 +285,9 @@ class LoRaLink:
             if item.waiting_since is not None and now - item.waiting_since >= self.policy.status_timeout:
                 self._retransmit(tag, item, list(range(len(item.segments))), now)
         give_up = self.policy.status_timeout * (self.policy.max_rounds + 1)
-        for tag, incoming in list(self._incoming.items()):
+        for (tag, total), incoming in list(self._incoming.items()):
             if now - incoming.last_heard > give_up:
-                del self._incoming[tag]
+                del self._incoming[(tag, total)]
                 self._record(now, tag.hex(), 'abandoned', f'{len(incoming.segments)} of {incoming.total} '
                                                           'segments arrived before the sender went quiet')
                 continue

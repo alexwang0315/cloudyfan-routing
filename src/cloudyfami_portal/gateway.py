@@ -46,8 +46,9 @@ key for may sign. Over LoRa, a research base and a normal one keep to
 networks of their own (see `lora_link`).
 
 Every message a base puts on LoRa is signed with the same key, and a base takes from the air only
-what a base in `base_keys` signed (#110, see `lora_link`): someone transmitting without a base's key
-cannot hold up a message by sending a copy of their own under its id.
+what a base in `base_keys` signed (#110, see `lora_link`). Receipts carry their own signature instead,
+and a receipt's id follows from its content. So someone transmitting without a base's key cannot get a
+copy of their own, or a genuine receipt under another id, taken under a message's id.
 
 Everything here is tried in the LoRa simulation only; no radio is used.
 """
@@ -57,7 +58,7 @@ from dataclasses import dataclass, field
 
 from . import receipt as receipts
 from .connectivity import Connectivity, Mode
-from .envelope import Envelope, Kind, check_name
+from .envelope import Kind, check_name
 from .http_link import (
     Forbidden,
     NotPermitted,
@@ -187,8 +188,9 @@ class Base:
 
     `registry` is the base's `Registry`, made with `at_base=True`: its own clients publish keys and give
     consents there, and its HTTP link decides with it who may message whom. It also says whether this
-    is a research instance. `signing_key` signs this base's receipts; without one, a new key is made,
-    which no other base knows.
+    is a research instance. `signing_key` signs this base's receipts and every message it puts on LoRa;
+    without one, a new key is made, which no other base knows, so other bases take nothing it sends over
+    LoRa.
     """
 
     def __init__(self, config, relay, transfers, *, uplink=None, lora=None, registry=None, signing_key=None):
@@ -438,7 +440,8 @@ class Base:
 
     def _from_lora(self, envelope, hops):
         """True when this base keeps the message; otherwise its link takes the next copy under that id."""
-        return self._arrived(envelope, 'lora', hops)
+        # Hops are signed for messages, not for receipts: no copy goes further than this base would send it.
+        return self._arrived(envelope, 'lora', min(hops, self.config.max_hops))
 
     def _arrived(self, envelope, via, hops):
         """Take in a message from the cloud or LoRa. False when it is not kept: refused, so not to be
@@ -527,9 +530,8 @@ class Base:
             self.transfers.put_chunk(manifest.transfer_id, index, data, CLOUD)
 
     def _signed_receipt(self, sender, recipient, original, content, *, refused=False):
-        return Envelope.new(sender, recipient, receipts.body(
-            self._signing_key, research=self.research, original=original, content=content, sender=sender,
-            recipient=recipient, refused=refused), Kind.RECEIPT)
+        return receipts.envelope(self._signing_key, research=self.research, original=original, content=content,
+                                 sender=sender, recipient=recipient, refused=refused)
 
     def _signers(self, client):
         """Who may sign receipts from `client`: the base it lives at; any known base when this base's

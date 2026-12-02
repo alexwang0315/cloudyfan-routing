@@ -729,9 +729,8 @@ def test_a_base_that_has_not_synced_the_sender_yet_sends_no_refusal_and_the_mess
 def _receipt(key, original, *, content=None, sender='carol', recipient='alice', refused=False, research=False):
     """A receipt for `original`, a text message unless `content` gives another digest."""
     content = content or receipts.digest(Kind.TEXT, original.sha256)
-    return Envelope.new(sender, recipient, receipts.body(
-        key, research=research, original=original.message_id, content=content, sender=sender, recipient=recipient,
-        refused=refused), Kind.RECEIPT)
+    return receipts.envelope(key, research=research, original=original.message_id, content=content, sender=sender,
+                             recipient=recipient, refused=refused)
 
 
 def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
@@ -873,6 +872,32 @@ def test_a_forged_receipt_does_not_take_the_id_of_the_real_one(tmp_path):
         assert relay.status(sent.message_id)['state'] == 'acked'
     finally:
         relay.close()
+
+
+@pytest.mark.parametrize('at', ['乙基地', '丙基地'])
+def test_a_genuine_receipt_sent_again_under_a_messages_id_does_not_take_it(tmp_path, nets, at):
+    """#110 review: someone without any key overhears a genuine receipt, here for another household, and
+    sends it again under the id of a signal they also overheard. Its id no longer follows from its body,
+    so no base takes it, and the signal gets through."""
+    net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
+               homes={'hca': '甲基地', 'carol': '丙基地', 'dave': '甲基地', 'erin': '丙基地'}, serve_bases=True,
+               policy=DeliveryPolicy(ack_timeout=10, max_attempts=3))
+    net.at_base['甲基地'].registry.set('hca', hca=True)
+    net.bases['丙基地'].registry.replace_cloud_copy([Party('hca', HOUSEHOLD, hca=True)], set())
+    overheard = _receipt(net.signing_keys['丙基地'], Envelope.new('dave', 'erin', '別戶的'), sender='erin',
+                         recipient='dave')
+    signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
+    net.bases['甲基地'].relay.submit(signal, 'http')
+    attacker = LoRaLink('mallory')
+    net.channel.links.append(attacker)
+    net.channel.neighbors['mallory'] = {at}
+    attacker.send(Envelope(signal.message_id, overheard.sender, overheard.recipient, overheard.created_at,
+                           Kind.RECEIPT, overheard.body), 0, hops=3)
+    net.run(1)
+    assert net.channel.on_air[0][1] == 'mallory'
+    net.run_until(lambda: net.bases['丙基地'].relay.exists(signal.message_id), limit=200)
+    assert [envelope.message_id for envelope in net.take('丙基地', 'carol')] == [signal.message_id]
+    net.run_until(lambda: net.state('甲基地', signal) == 'acked', limit=200)
 
 
 def test_receipts_forged_over_the_air_are_neither_believed_nor_carried(tmp_path, nets):

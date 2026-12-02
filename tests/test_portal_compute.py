@@ -414,3 +414,279 @@ def test_a_home_worker_without_a_published_key_is_reported_not_retried(link, run
     reply = ask(link, data_class='care', max_cost_usd=1.0)
     assert reply.status == 'refused' and '金鑰還沒準備好' in reply.reason
     assert cloud.calls == []
+
+
+# ---- 品質檢查：連續失敗就封鎖派工，探測通過才解除（#111） ----
+
+from cloudyfan_jev.model_quality import PROBES, QualityRules  # noqa: E402
+
+RIGHT = {'17 加 25': '42', '台灣的首都': '臺北市', '藍色雲朵': ' 藍色 雲朵 '}
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1_800_000_000.0
+
+    def __call__(self):
+        return self.now
+
+    def minutes(self, count):
+        self.now += count * 60
+
+
+class ProbeCloud:
+    """可控的假雲端：答案、狀態碼、耗時（推進假時鐘）都能換；記下每次呼叫的題目。"""
+
+    def __init__(self, clock):
+        self.clock, self.prompts = clock, []
+        self.healthy, self.delay, self.answer = True, 0, None
+
+    def anthropic(self, request):
+        body = json.loads(request.read())
+        prompt = body['messages'][-1]['content']
+        self.prompts.append(prompt)
+        self.clock.now += self.delay
+        if not self.healthy:
+            return httpx.Response(529, json={'type': 'error', 'error': {'type': 'overloaded_error'}},
+                                  headers={'request-id': f'req-{len(self.prompts)}'})
+        text = self.answer if self.answer is not None else next(
+            (right for key, right in RIGHT.items() if key in prompt), '雲端答')
+        return httpx.Response(200, json={
+            'type': 'message', 'id': f'msg_{len(self.prompts)}', 'model': body['model'], 'stop_reason': 'end_turn',
+            'content': [{'type': 'text', 'text': text}], 'usage': {'input_tokens': 20, 'output_tokens': 10}})
+
+    def transports(self):
+        return {'anthropic': httpx.MockTransport(self.anthropic)}
+
+
+def quality_service(tmp_path, *, local=(), models=(HAIKU,), rules=None, spend_cap='1', clock=None, cloud=None):
+    clock = clock or FakeClock()
+    cloud = cloud or ProbeCloud(clock)
+    service = build_service(None, local, models, tmp_path / 'mrc', spend_cap_usd=spend_cap,
+                            anthropic_key='test-anthropic', openrouter_key='test-openrouter',
+                            transports=cloud.transports(), quality_rules=rules, clock=clock)
+    return service, cloud, clock
+
+
+def question(text='今天適合出門散步嗎？'):
+    return compute.ComputeRequest(text, prefer='cloud', max_cost_usd=1.0)
+
+
+_ids = iter(range(1, 10_000))
+
+
+def handle(service, text='今天適合出門散步嗎？'):
+    return service.handle(question(text), SimpleNamespace(id=f'{next(_ids):032x}'))
+
+
+def state(service, model=HAIKU):
+    return service.settings()['models'][[m['address'] for m in service.settings()['models']].index(model.address)][
+        'quality']
+
+
+def test_two_failures_in_the_last_four_block_the_model_and_the_reason_reaches_the_asker(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    assert handle(service).status == 'ok'
+    cloud.healthy = False
+    assert handle(service).status == 'error' and state(service)['state'] == 'ok'
+    assert handle(service).status == 'error' and state(service)['state'] == 'blocked'
+    calls = len(cloud.prompts)
+    reply = handle(service)
+    assert reply.status == 'refused'
+    assert f'{HAIKU.address} 品質檢查未過，暫停派工：' in reply.reason and 'HTTP 529' in reply.reason
+    assert len(cloud.prompts) == calls
+
+
+def test_one_failure_among_good_results_does_not_block(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    for healthy in (True, True, False, True, True, True, False, True):
+        cloud.healthy = healthy
+        handle(service)
+    assert state(service)['state'] == 'ok'
+
+
+def test_a_blocked_model_is_skipped_and_the_next_model_answers(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, models=(HAIKU, SONNET))
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    reply = handle(service)
+    assert (reply.status, reply.model) == ('ok', SONNET.address)
+
+
+def test_two_passing_probes_in_a_row_lift_the_block(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    cloud.healthy = False
+    handle(service), handle(service)
+    cloud.healthy = True
+    assert service.run_due_probes() == []  # 剛封鎖，還沒到 10 分鐘
+    clock.minutes(10)
+    assert service.run_due_probes() == [HAIKU.address] and state(service)['state'] == 'blocked'
+    assert service.run_due_probes() == []
+    clock.minutes(10)
+    assert service.run_due_probes() == [HAIKU.address] and state(service)['state'] == 'ok'
+    assert handle(service).status == 'ok'
+    assert len(set(cloud.prompts[2:4])) == 2  # 探測題輪流用
+
+
+def test_a_wrong_probe_answer_is_a_failure_and_resets_the_recovery_count(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    clock.minutes(10)
+    service.run_due_probes()  # 答對
+    cloud.answer = '我不知道'
+    clock.minutes(10)
+    service.run_due_probes()
+    assert state(service)['state'] == 'blocked' and '探測題答錯' in state(service)['reason']
+    cloud.answer = None
+    for _ in range(2):
+        clock.minutes(10)
+        service.run_due_probes()
+    assert state(service)['state'] == 'ok'
+
+
+def test_every_probe_question_accepts_sloppy_right_answers_and_rejects_wrong_ones():
+    rights = [('１７＋２５＝４２', '先算：<think>43?</think> 答案 42。'), ('台北', 'Taipei 市'), ('藍色雲朵', '\n藍色雲朵\n')]
+    wrongs = [('43', '<think>42</think>'), ('高雄', '台中'), ('藍色', '紅色雲朵')]
+    for probe, good, bad in zip(PROBES, rights, wrongs):
+        assert all(probe.passes(text) for text in good), probe.prompt
+        assert not any(probe.passes(text) for text in bad), probe.prompt
+
+
+def test_a_correct_but_slow_answer_counts_as_a_failure(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    cloud.delay = 31
+    assert handle(service).status == 'ok'  # 提問者仍拿到答案
+    assert handle(service).status == 'ok'
+    assert state(service)['state'] == 'blocked' and '超過時限 30 秒' in state(service)['reason']
+
+
+def test_timeout_limit_can_be_overridden_in_the_quality_settings(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, rules=QualityRules.from_config({'cloud_timeout_s': 60}))
+    cloud.delay = 31
+    handle(service), handle(service)
+    assert state(service)['state'] == 'ok'
+    with pytest.raises(ValueError):
+        QualityRules.from_config({'windo': 4})
+
+
+def test_a_not_dispatched_call_is_not_a_quality_result(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, spend_cap='1')
+    service.quality.record(SONNET.address, True, 1)  # 不在設定檔的模型被略過，不會出錯
+    from cloudyfan_jev.portal_compute import ComputeService
+    record = {'not_dispatched': True, 'http_status': None, 'raw': None, 'error': 'connect_failed_before_request'}
+    status, fields = ComputeService._judge_cloud(HAIKU, Decimal('0.001'), record)
+    assert status == 'error' and '沒有送出' in fields['reason']
+
+
+def test_quality_survives_a_restart_and_forgets_models_removed_from_the_config(tmp_path):
+    first, cloud, clock = quality_service(tmp_path, models=(HAIKU, SONNET))
+    first.quality.path = tmp_path / 'quality.json'
+    first.quality.record(HAIKU.address, False, 1, '壞了')
+    first.quality.record(HAIKU.address, False, 1, '壞了')
+    first.quality.record(SONNET.address, True, 1)
+    second, _, _ = quality_service(tmp_path, models=(HAIKU,), clock=clock)
+    second.quality.path = tmp_path / 'quality.json'
+    second.quality.load()
+    assert state(second)['state'] == 'blocked' and state(second)['reason'] == '壞了'
+    assert handle(second).status == 'refused'
+    assert list(second.quality.models) == [HAIKU.address]
+
+
+def test_daily_probe_cap_stops_paid_probes_and_resets_the_next_day(tmp_path):
+    rules = QualityRules(daily_probe_cap_usd='0.0006', probe_max_output_tokens=512)
+    service, cloud, clock = quality_service(tmp_path, rules=rules)
+    clock.minutes(61)
+    assert service.run_due_probes() == [HAIKU.address] and len(cloud.prompts) == 1
+    clock.minutes(61)
+    assert service.run_due_probes() == [] and len(cloud.prompts) == 1  # 第二題的最壞花費會超過今天的上限
+    clock.minutes(24 * 60)
+    assert service.run_due_probes() == [HAIKU.address] and len(cloud.prompts) == 2
+
+
+def test_probes_also_respect_the_mrc_spend_cap(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, spend_cap='0')
+    clock.minutes(61)
+    assert service.run_due_probes() == [] and cloud.prompts == []
+
+
+def test_a_healthy_model_is_probed_only_after_an_idle_hour(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    clock.minutes(59)
+    assert service.run_due_probes() == []
+    handle(service)  # 真實派工也算「有結果」
+    clock.minutes(59)
+    assert service.run_due_probes() == []
+    clock.minutes(2)
+    assert service.run_due_probes() == [HAIKU.address] and len(cloud.prompts) == 2
+
+
+def test_probes_use_recognisable_receipt_ids_and_count_in_the_ledger(tmp_path):
+    service, cloud, clock = quality_service(tmp_path)
+    clock.minutes(61)
+    service.run_due_probes()
+    calls = sorted(p.name for p in (tmp_path / 'mrc' / 'calls').iterdir())
+    assert len(calls) == 1 and calls[0].startswith('probe-')
+
+
+def test_a_disabled_model_is_not_probed(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, models=(HAIKU, SONNET))
+    service.apply({'models': {HAIKU.address: False}}, '營運')
+    clock.minutes(61)
+    assert service.run_due_probes() == [SONNET.address]
+
+
+def test_a_failing_home_worker_is_blocked_and_probed_without_cost(tmp_path, monkeypatch):
+    service, cloud, clock = quality_service(tmp_path, local=(SCOUT,), models=())
+    behaviour = {'fail': True}
+
+    def fake_ask(portal_client, worker, request, timeout):
+        if behaviour['fail']:
+            raise portal_compute.LocalUnavailable('本機算力端 scout-compute 在 1.5 秒內沒有回覆')
+        return SimpleNamespace(text=next((r for k, r in RIGHT.items() if k in request.prompt), '好'),
+                               model='scout:qwen3:4b', cost_usd=0.0)
+
+    monkeypatch.setattr(portal_compute, 'ask_worker', fake_ask)
+    care = compute.ComputeRequest('頭暈怎麼辦', data_class='care')
+    envelope = lambda: SimpleNamespace(id=f'{next(_ids):032x}')  # noqa: E731
+    assert service.handle(care, envelope()).status == 'refused'
+    assert service.handle(care, envelope()).status == 'refused'
+    assert state(service, SCOUT)['state'] == 'blocked'
+    reply = service.handle(care, envelope())
+    assert reply.status == 'refused' and '品質檢查未過，暫停派工' in reply.reason
+    behaviour['fail'] = False
+    for _ in range(2):
+        clock.minutes(10)
+        assert service.run_due_probes() == [SCOUT.address]
+    assert state(service, SCOUT)['state'] == 'ok'
+    assert service.handle(care, envelope()).status == 'ok'
+
+
+def test_settings_reply_carries_quality_for_every_model(tmp_path):
+    service, cloud, clock = quality_service(tmp_path, local=(SCOUT,), models=(HAIKU, SONNET))
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    service.quality.record(HAIKU.address, False, 1, '壞了')
+    models = service.settings()['models']
+    assert [m['quality']['state'] for m in models] == ['ok', 'blocked', 'ok']
+    assert models[1]['quality']['reason'] == '壞了' and models[1]['quality']['since']
+
+
+def test_serve_runs_due_probes_between_listen_rounds(link, tmp_path):
+    cloud = Cloud()
+    rules = QualityRules(idle_probe_minutes=0.005)
+    service = build_service(link.client('mrc'), (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1',
+                            anthropic_key='test-anthropic', openrouter_key='test-openrouter',
+                            transports=cloud.transports(), quality_rules=rules)
+    stop = threading.Event()
+    thread = threading.Thread(target=portal_compute.serve, args=(link.client('mrc'), service),
+                              kwargs={'stop': stop, 'wait': 0.2, 'probe_every': 0.3}, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if cloud.calls:
+                break
+            threading.Event().wait(0.1)
+        assert cloud.calls and cloud.calls[0] == 'anthropic:claude-haiku-5-5'
+    finally:
+        stop.set()
+        thread.join(timeout=5)

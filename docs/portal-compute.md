@@ -134,6 +134,38 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 `cloud` 列位址、層級（`open_source`／`low`／`mid`／`high`）、每百萬 token 牌價，可加 `effort`、OpenRouter 的
 `provider`（固定供應商）與 `accepted_models`（OpenRouter 回報不含前綴的名稱，要列進來）。
 
+## 模型品質檢查（#111，2026-12-02）
+
+白話：MRC 隨時檢查自己用的每個模型（本機算力端、Anthropic、OpenRouter）能不能維持正常品質。連續出問題就先不派題給它，
+題目交給下一個還健康的模型；它恢復後自動解除。這一層只做「封鎖」，**上面的派工規則與先後順序完全沒變**：被封鎖的模型
+只是從候選名單裡拿掉。
+
+| 項目 | 做法 |
+|---|---|
+| 一筆結果算成功 | 狀態 ok、有答案文字、回報的模型與派工的一致、在時限內（雲端預設 30 秒；本機用它自己的等候秒數）。超時但有答案也算失敗 |
+| 結果從哪來 | 被動：每次真實派工；主動：MRC 自己出的探測題（固定 3 題、可程式判斷、輪流用；答案先去掉 `<think>` 推理區塊、全形轉半形再比對） |
+| 正常 → 封鎖 | 最近 4 筆結果有 2 筆失敗 |
+| 封鎖 → 正常 | 封鎖期間連續 2 次探測答對（答錯就從頭算） |
+| 探測頻率 | 健康模型超過 60 分鐘沒有任何結果才探一次；被封鎖的每 10 分鐘探一次 |
+| 探測的花費 | 走既有的付費總額度（`spend_cap_usd`）與收據帳本，呼叫代號 `probe-<時間>-<摘要>`；另有每日探測上限（預設 US$0.20，以最壞花費累計，隔天歸零），超過就不探測付費模型。探測題輸出上限預設 512 token，推理模型才答得完 |
+| 不算品質結果 | 付費呼叫結果不明（帳務問題，已有別的防線）、呼叫根本沒送出（`not_dispatched`）；管理者在主控台關掉的模型也不探測 |
+| 被擋時 | `refused` 理由寫「<模型> 品質檢查未過，暫停派工：<最後失敗原因>」；與管理者的模型開關是兩回事 |
+| 看得到 | 設定回覆每個模型多一個 `quality`：`state`（`ok`／`blocked`）、`reason`、`since` |
+| 存檔 | `--root` 下的 `quality.json`，重開沿用；設定檔已移除的模型略過 |
+
+探測在 `serve` 的同一個執行緒做：每 30 秒收訊一輪，輪與輪之間跑到期的探測，沒有背景執行緒。所以探測進行時
+（本機算力端可能要等到逾時秒數）不會同時收新題。
+
+設定檔可選 `"quality"` 覆寫門檻，沒給就用預設：
+
+```json
+"quality": {"window": 4, "max_failures": 2, "recover_probes": 2, "idle_probe_minutes": 60,
+            "blocked_probe_minutes": 10, "cloud_timeout_s": 30, "daily_probe_cap_usd": "0.20",
+            "probe_max_output_tokens": 512}
+```
+
+與 `scores/health.py` 的 `HealthStore` 無關：那個是研究用、只看 OpenRouter 供應商外部觀測、不做付費探測、要人明確核可才恢復。
+
 ## 已測（`tests/test_portal_compute.py`，21 項，全部離線）
 
 平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是

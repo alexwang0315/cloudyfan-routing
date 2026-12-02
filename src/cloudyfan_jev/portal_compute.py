@@ -33,11 +33,14 @@ import logging
 import math
 import os
 from pathlib import Path
+import threading
+import time
 
 import httpx
 
 from .client import CHAT, Client, UnresolvedCallsError, usage
 from .ledger import summarize
+from .model_quality import QualityRegistry, QualityRules
 from .pilot_bounds import ListPriceBounds
 from .receipt_store import _encoded
 from .vendors import ANTHROPIC, OPENROUTER, AnthropicVendor, VendorTransport, split_address
@@ -181,6 +184,9 @@ class ComputeService:
     settings_path: Path | None = None
     updated_at: str | None = None
     updated_by: str | None = None
+    quality: QualityRegistry | None = None
+    quality_rules: QualityRules = QualityRules()
+    clock: object = time.time
 
     def __post_init__(self):
         self.local, self.cloud = tuple(self.local), tuple(self.cloud)
@@ -190,6 +196,8 @@ class ComputeService:
         if self.cloud and self.client is None:
             raise ValueError('cloud models need a Client')
         self.disabled, self.admins = frozenset(self.disabled), tuple(self.admins)
+        if self.quality is None:
+            self.quality = QualityRegistry(self._addresses(), self.quality_rules, clock=self.clock)
 
     # ---- 設定 ----
 
@@ -197,11 +205,12 @@ class ComputeService:
         return [m.address for m in (*self.local, *self.cloud)]
 
     def settings(self):
-        models = [{'address': m.address, 'kind': 'local', 'enabled': m.address not in self.disabled}
-                  for m in self.local]
+        models = [{'address': m.address, 'kind': 'local', 'enabled': m.address not in self.disabled,
+                   'quality': self.quality.view(m.address)} for m in self.local]
         models += [{'address': m.address, 'kind': 'cloud', 'tier': m.tier, 'enabled': m.address not in self.disabled,
                     'input_per_mtok': str(m.price.get('input_per_mtok')),
-                    'output_per_mtok': str(m.price.get('output_per_mtok'))} for m in self.cloud]
+                    'output_per_mtok': str(m.price.get('output_per_mtok')),
+                    'quality': self.quality.view(m.address)} for m in self.cloud]
         timeout = self.local_timeout_s if self.local_timeout_s is not None else (
             self.local[0].timeout if self.local else None)
         return {'spend_cap_usd': float(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
@@ -319,7 +328,7 @@ class ComputeService:
             if isinstance(candidate, LocalModel):
                 attempted = True
                 try:
-                    answer = ask_worker(self.portal_client, candidate.worker, request, candidate.timeout)
+                    answer = self._ask_local(candidate, request)
                 except LocalUnavailable as error:
                     failures.append(str(error))
                     continue
@@ -332,7 +341,8 @@ class ComputeService:
             if blocked:
                 failures.append(blocked)
                 continue
-            outcome = self._ask_cloud(model, ceiling, request, envelope.id)
+            digest = hashlib.sha256(model.address.encode()).hexdigest()[:12]
+            outcome = self._ask_cloud(model, ceiling, request, f'{envelope.id}.{digest}')
             if outcome is None:
                 failures.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
@@ -345,14 +355,27 @@ class ComputeService:
             return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(failures))
         return reply('error' if attempted else 'refused', reason='；'.join(failures))
 
+    def _quality_skip(self, address):
+        reason = self.quality.blocked(address)
+        return None if reason is None else f'{address} 品質檢查未過，暫停派工：{reason}'
+
     def _candidates(self, request, home_only):
-        """依規則排好可派的模型；回傳（候選清單, 被排除的原因）。雲端候選是（模型, 最壞花費）。"""
-        local = self._local()
+        """依規則排好可派的模型；回傳（候選清單, 被排除的原因）。雲端候選是（模型, 最壞花費）。
+        品質檢查封鎖的模型最後才濾掉，所以不改既有的派工規則與順序。"""
+        skipped = []
+        local = []
+        for model in self._local():
+            blocked = self._quality_skip(model.address)
+            (skipped.append(blocked) if blocked else local.append(model))
         if home_only:
-            return local, []
+            return local, skipped
         limit = Decimal(str(request.max_cost_usd))
-        cloud, skipped = [], []
+        cloud = []
         for model in self._cloud():
+            blocked = self._quality_skip(model.address)
+            if blocked:
+                skipped.append(blocked)
+                continue
             ceiling = model.ceiling(request)
             if ceiling > limit:
                 skipped.append(f'{model.address} 這題最多可能花 US${ceiling:.6f}，超過上限 US${limit}'
@@ -360,7 +383,7 @@ class ComputeService:
                 continue
             cloud.append((model, ceiling))
         cloud.sort(key=lambda item: (_TIER_ORDER[item[0].tier], item[1]))
-        if not local:
+        if not self._local():
             skipped.append('沒有可用的本機算力端')
         if not self.cloud_enabled:
             skipped.append('雲端模型已在設定中關閉')
@@ -382,13 +405,51 @@ class ComputeService:
                     f'總額度 US${self.spend_cap_usd}')
         return None
 
-    def _ask_cloud(self, model, ceiling, request, request_id):
-        """送一次雲端呼叫。回傳（狀態, 回覆欄位）；被 Client 的未結呼叫防線擋下（沒送出）時回傳 None。"""
-        digest = hashlib.sha256(model.address.encode()).hexdigest()[:12]
+    def _ask_local(self, model, request, *, probe=None):
+        """問本機算力端並記一筆品質結果；失敗照樣丟 ``LocalUnavailable``。"""
+        started = self.clock()
         try:
-            record = self.client.call(f'{request_id}.{digest}', CHAT, model.payload(request))
+            answer = ask_worker(self.portal_client, model.worker, request, model.timeout)
+        except LocalUnavailable as error:
+            self.quality.record(model.address, False, self.clock() - started, str(error), bool(probe))
+            raise
+        seconds = self.clock() - started
+        reason = self._flaw(answer.text, seconds, model.timeout, probe)
+        self.quality.record(model.address, not reason, seconds, f'{model.address} {reason}' if reason else '',
+                            bool(probe))
+        return answer
+
+    def _flaw(self, text, seconds, limit, probe):
+        """答案哪裡不合格；合格回傳空字串。超時就算失敗，即使有答案。"""
+        if not (text or '').strip():
+            return '沒有給出答案'
+        if seconds > limit:
+            return f'回答花了 {seconds:.0f} 秒，超過時限 {limit:g} 秒'
+        if probe is not None and not probe.passes(text):
+            return f'探測題答錯：{_plain_head(text)}'
+        return ''
+
+    def _ask_cloud(self, model, ceiling, request, call_id, *, probe=None):
+        """送一次雲端呼叫並記一筆品質結果。回傳（狀態, 回覆欄位）；被 Client 的未結呼叫防線擋下（沒送出）時回傳
+        None。沒送出的呼叫（``not_dispatched``）沒碰到模型，不算品質結果。"""
+        started = self.clock()
+        try:
+            record = self.client.call(call_id, CHAT, model.payload(request))
         except UnresolvedCallsError:
             return None
+        seconds = self.clock() - started
+        status, fields = self._judge_cloud(model, ceiling, record)
+        if record.get('not_dispatched'):
+            return status, fields
+        reason = fields['reason'] if status != 'ok' else self._flaw(fields['text'], seconds,
+                                                                     self.quality.rules.cloud_timeout_s, probe)
+        if status == 'ok' and reason:
+            reason = f'{model.address} {reason}'
+        self.quality.record(model.address, not reason, seconds, reason, bool(probe))
+        return status, fields
+
+    @staticmethod
+    def _judge_cloud(model, ceiling, record):
         info = usage(record)
         cost = None if info['cost_usd'] is None else Decimal(info['cost_usd'])
         fields = {'model': model.address, 'cost_usd': float(ceiling if cost is None else cost)}
@@ -409,6 +470,50 @@ class ComputeService:
                 f'回答的模型是 {info["model"]}，不是派工的 {model.address}，不採用', note]))}
         return 'ok', {**fields, 'text': text, 'reason': note}
 
+    # ---- 主動探測 ----
+
+    def run_due_probes(self):
+        """對該探測的啟用模型各問一題（在 ``serve`` 的主執行緒跑，不開背景執行緒）。回傳探測過的位址。"""
+        compute = portal()
+        active = {m.address: m for m in (*self._local(), *self._cloud())}
+        probed = []
+        for address in self.quality.due_probes(set(active)):
+            model = active[address]
+            probe = self.quality.next_probe(address)
+            request = compute.ComputeRequest(probe.prompt, max_output_tokens=self.quality.rules.probe_max_output_tokens)
+            if isinstance(model, LocalModel):
+                try:
+                    self._ask_local(model, request, probe=probe)
+                except LocalUnavailable:
+                    pass
+            elif not self._probe_cloud(model, request, probe):
+                continue
+            probed.append(address)
+        return probed
+
+    def _probe_cloud(self, model, request, probe):
+        ceiling = model.ceiling(request)
+        if ceiling > 0:
+            blocked = self._spend_blocked(ceiling)
+            if blocked is None and not self.quality.probe_room(ceiling):
+                blocked = f'今天的探測花費已達上限 US${self.quality.rules.daily_probe_cap_usd}'
+            if blocked:
+                log.info('quality 不探測 %s：%s', model.address, blocked)
+                return False
+            self.quality.add_probe_spend(ceiling)
+        stamp = datetime.fromtimestamp(self.clock(), timezone.utc).strftime('%Y%m%dT%H%M%S')
+        digest = hashlib.sha256(model.address.encode()).hexdigest()[:12]
+        outcome = self._ask_cloud(model, ceiling, request, f'probe-{stamp}-{digest}', probe=probe)
+        if outcome is None:
+            log.warning('quality 探測 %s 被帳本的未結呼叫防線擋下', model.address)
+            return False
+        return True
+
+
+def _plain_head(text):
+    text = ' '.join((text or '').split())
+    return '「' + (text[:40] + '…' if len(text) > 40 else text) + '」'
+
 
 def _settings_data(envelope):
     """是設定訊息就回傳內容（dict），不是就回傳 None。"""
@@ -422,7 +527,7 @@ def _settings_data(envelope):
     return data if isinstance(data, dict) and data.get('type') == SETTINGS_REQUEST else None
 
 
-def serve(client, service, *, stop=None, wait=20.0):
+def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0):
     """以平台客戶端 ``client`` 持續收訊：算力請求交給 ``service.handle``、設定訊息交給
     ``service.settings_reply``，都用 ``client.reply`` 回覆。其他訊息回條略過（例如逾時後才到的本機回覆）。
 
@@ -447,7 +552,14 @@ def serve(client, service, *, stop=None, wait=20.0):
             return
         log.info('ignoring %s from %s: not a compute or settings request', envelope.id, envelope.sender)
 
-    client.listen(on_message, stop=stop, wait=wait)
+    stop = stop or threading.Event()
+    while not stop.is_set():
+        client.listen(on_message, stop=stop, until=time.monotonic() + probe_every, wait=wait)
+        if not stop.is_set():
+            try:
+                service.run_due_probes()
+            except Exception:
+                log.exception('quality probes failed; will try again next round')
 
 
 class PortalWorkerVendor:
@@ -521,8 +633,13 @@ def load_config(path):
     return local, cloud
 
 
+def load_quality_rules(path):
+    """設定檔可選的 ``quality`` 物件；沒給就用預設門檻。"""
+    return QualityRules.from_config(json.loads(Path(path).read_text()).get('quality'))
+
+
 def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrouter_key=None, anthropic_key=None,
-                  anthropic_workspace_id=None, transports=None):
+                  anthropic_workspace_id=None, transports=None, quality_rules=None, clock=time.time):
     """組出 ``ComputeService``。``transports`` 給測試替換對外通道：``{'openrouter': ..., 'anthropic': ...}``。"""
     transports = transports or {}
     vendors = {}
@@ -541,7 +658,8 @@ def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrou
         openrouter = transports.get(OPENROUTER) or (httpx.HTTPTransport() if openrouter_key else _NoOpenRouter())
         http = httpx.Client(transport=VendorTransport(openrouter, vendors))
         client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
-    return ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)))
+    return ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)),
+                          quality_rules=quality_rules or QualityRules(), clock=clock)
 
 
 def main(argv=None):
@@ -578,11 +696,14 @@ def main(argv=None):
     service = build_service(client, local, cloud, root, spend_cap_usd=spend_cap,
                             openrouter_key=key_from_args(args, OPENROUTER),
                             anthropic_key=key_from_args(args, ANTHROPIC),
-                            anthropic_workspace_id=args.anthropic_workspace_id)
+                            anthropic_workspace_id=args.anthropic_workspace_id,
+                            quality_rules=load_quality_rules(args.config))
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
     service.admins = tuple(args.admin or DEFAULT_ADMINS)
     service.settings_path = root / 'settings.json'
     service.load()
+    service.quality.path = root / 'quality.json'
+    service.quality.load()
     log.info('serving as %s: %d local, %d cloud, spend cap US$%s, cloud %s, admins %s', args.name, len(local),
              len(cloud), service.spend_cap_usd, 'on' if service.cloud_enabled else 'off', '、'.join(service.admins))
     try:

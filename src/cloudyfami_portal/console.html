@@ -350,6 +350,7 @@ function keyRequest(db, mode, work) {
     request.onerror = () => reject(request.error);
   });
 }
+const freshKeys = new Set();  // names whose key was generated in this page load
 const identities = new Map();  // name -> promise of { privateKey, publicRaw, publishedWith }
 function myIdentity(name) {
   if (!identities.has(name)) {
@@ -359,6 +360,9 @@ function myIdentity(name) {
       if (!pair) {
         pair = await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
         await keyRequest(db, 'readwrite', (store) => store.put(pair, name));
+        freshKeys.add(name);
+        // Ask the browser not to evict this site's storage; losing the key means every peer must re-trust.
+        try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
       }
       return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)),
         publishedWith: null };
@@ -377,7 +381,12 @@ async function publishedIdentity(name) {
 async function showMyKey() {
   const name = $('#me').value.trim();
   if (!name || sealingProblem) return;
-  try { $('#myKey').textContent = `我的金鑰指紋：${await displayFp((await myIdentity(name)).publicRaw)}`; }
+  try {
+    const fp = await displayFp((await myIdentity(name)).publicRaw);
+    $('#myKey').textContent = `我的金鑰指紋：${fp}` + (freshKeys.has(name)
+      ? '（這台裝置剛產生的新金鑰：之前通訊過的對象要先核對這個指紋並放行，否則你的訊息會被擋下）' : '');
+    if (freshKeys.has(name)) $('#myKey').style.whiteSpace = 'normal';
+  }
   catch (error) { $('#myKey').textContent = `金鑰無法使用：${error.message}`; }
 }
 
@@ -727,6 +736,19 @@ async function waitForAnswer(name, worker, replyId, timeout = ASK_TIMEOUT) {
   pendingAnswers.delete(replyId);
   return message;
 }
+// What the platform's delivery record says about a question still waiting for its answer.
+function askStage(record, worker) {
+  if (record.state === 'queued') return `${worker} 還沒來領題目（它可能不在線上）`;
+  if (record.state === 'delivered') {
+    return record.attempts > 1
+      ? `${worker} 領了 ${record.attempts} 次都沒收下：多半是它不認得這台裝置的金鑰，要請營運者核對上面的「我的金鑰指紋」後放行`
+      : `${worker} 已領取題目，處理中`;
+  }
+  if (record.state === 'acked') return `${worker} 已處理完，回答傳回中`;
+  if (record.state === 'failed') return `平台交了 ${record.attempts} 次，${worker} 都沒收下，已放棄`;
+  if (record.state === 'expired') return '題目放太久，已過期';
+  return record.state;
+}
 async function askCompute() {
   const me = myName();
   const worker = $('#askTo').value;
@@ -747,8 +769,15 @@ async function askCompute() {
   $('#askPrompt').value = '';
   const started = Date.now();
   const waiting = status.firstChild;
-  const ticker = setInterval(() => {
-    waiting.textContent = `等待回答… ${Math.floor((Date.now() - started) / 1000)} 秒`;
+  let stage = '已送到平台';
+  let checking = false;
+  const ticker = setInterval(async () => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    waiting.textContent = `等待回答… ${seconds} 秒｜${stage}`;
+    if (checking || seconds % 4) return;
+    checking = true;
+    try { stage = askStage(await api('GET', `/v1/messages/${id}?wait=0`), worker); } catch (_) { /* keep the last stage */ }
+    checking = false;
   }, 1000);
   let answer;
   try { answer = await waitForAnswer(me, worker, await replyId(id, worker, me)); } catch (error) {

@@ -551,6 +551,27 @@ def _claim_spool(spool, db):
     owner.write_text(mine + '\n', encoding='utf-8')
 
 
+def cmd_console(args):
+    from .console_server import ConsoleServer, PlatformUrlError, platform_origin
+
+    try:
+        platform_origin(args.platform)
+    except PlatformUrlError as error:
+        raise SettingsError(str(error)) from error
+    try:
+        server = ConsoleServer(args.platform, port=args.port)
+    except OSError as error:
+        raise SettingsError(f'cannot listen on 127.0.0.1:{args.port}: {error}') from error
+    print(f'主控台：{server.url}（頁面來自這台電腦安裝的程式，只連 {args.platform}）', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+    return 0
+
+
 def cmd_serve(args):
     if args.role == 'base' and not args.base_config:
         raise SettingsError('--role base needs --base-config')
@@ -562,6 +583,14 @@ def cmd_serve(args):
     else:
         policy = DeliveryPolicy(args.ack_timeout if args.ack_timeout is not None else DeliveryPolicy.ack_timeout,
                                 args.max_attempts or DeliveryPolicy.max_attempts, args.ttl)
+    from .console_server import PlatformUrlError, platform_origin
+
+    for origin in args.console_origin:
+        try:
+            if platform_origin(origin) != origin:
+                raise PlatformUrlError(f'{origin!r} is not an origin: write scheme://host[:port], nothing after it')
+        except PlatformUrlError as error:
+            raise SettingsError(f'--console-origin: {error}') from error
     retention = args.retention_days * 86400
     if retention and retention < policy.ttl:
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '
@@ -582,7 +611,8 @@ def cmd_serve(args):
     transfers = Transfers(relay, spool, limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
                   if args.access_log else None)
-    link = HttpLink(relay, args.host, args.port, registry=registry, transfers=transfers, access_log=access_log)
+    link = HttpLink(relay, args.host, args.port, registry=registry, transfers=transfers, access_log=access_log,
+                    console_origins=args.console_origin)
     stop = threading.Event()
     worker = None
     tidy = threading.Thread(target=_keep_tidy, args=(relay, transfers, retention, stop), daemon=True)
@@ -655,6 +685,9 @@ def build_parser():
                          help="run the research-mode instance: only research clients, fully open among themselves "
                               '(#104). It needs a database and spool of its own; the normal instance refuses '
                               'research clients and this one refuses everyone else')
+    serving.add_argument('--console-origin', action='append', default=[], metavar='ORIGIN',
+                         help='another origin (scheme://host[:port]) whose console page may call this platform '
+                              'across sites; the console served on this computer (127.0.0.1, localhost) always may')
     serving.add_argument('--host', default='127.0.0.1')
     serving.add_argument('--port', type=int, default=8790)
     serving.add_argument('--role', choices=('cloud', 'base'), default='cloud',
@@ -679,6 +712,11 @@ def build_parser():
                          help='rotate the access log to <file>.1 past this size (default: 10)')
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,
                          help='bytes of spool shared by unfinished file transfers')
+
+    console = commands.add_parser('console', help='serve the web console from this computer, so the platform '
+                                                  'cannot change its code (#107)')
+    console.add_argument('--platform', required=True, help='URL of the platform the console talks to')
+    console.add_argument('--port', type=int, default=8791, help='port on 127.0.0.1 (default 8791)')
 
     asking = commands.add_parser('ask', help='ask a compute worker (MRC by default) and print its answer')
     _client_options(asking)
@@ -841,7 +879,7 @@ def build_parser():
     return parser
 
 
-COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'send': cmd_send, 'send-file': cmd_send_file,
+COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'console': cmd_console, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
             'ask': cmd_ask, 'admin': cmd_admin, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts}
 

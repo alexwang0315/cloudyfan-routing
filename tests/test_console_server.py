@@ -1,0 +1,106 @@
+"""The console served from the user's own computer (#107): the platform answers its requests but
+cannot change its code."""
+import subprocess
+import sys
+import threading
+from urllib import error, request
+
+import pytest
+from support import Accounts, clean_env, free_port
+
+from cloudyfami_portal import Relay
+from cloudyfami_portal.console_server import ConsoleServer, PlatformUrlError, page, platform_origin
+from cloudyfami_portal.http_link import CONSOLE, HttpLink
+
+
+@pytest.fixture
+def platform(tmp_path):
+    relay, accounts = Relay(tmp_path / 'portal.sqlite3'), Accounts(tmp_path / 'portal.sqlite3')
+    link = HttpLink(relay, registry=accounts.registry, console_origins=['https://console.example']).start()
+    accounts.url = link.url
+    yield accounts
+    link.stop()
+    relay.close()
+    accounts.close()
+
+
+@pytest.fixture
+def console(platform):
+    server = ConsoleServer(platform.url + '/', port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+
+
+def fetch(url, method='GET', headers=None):
+    try:
+        with request.urlopen(request.Request(url, method=method, headers=headers or {})) as response:
+            return response.status, response.headers, response.read()
+    except error.HTTPError as refused:
+        return refused.code, refused.headers, refused.read()
+
+
+def test_the_page_is_the_installed_one_told_which_platform_to_use(platform, console):
+    for path in ('', 'console'):
+        status, headers, body = fetch(console.url + path)
+        assert status == 200
+        meta = f'<meta name="cloudyfami-platform" content="{platform.url}">'.encode()
+        assert body == CONSOLE.read_bytes().replace(b'<head>', b'<head>\n' + meta, 1)
+        policy = headers['Content-Security-Policy']
+        assert f'connect-src {platform.url};' in policy and "default-src 'none'" in policy
+    assert fetch(console.url + 'v1/clients')[0] == 404
+
+
+def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere():
+    text = CONSOLE.read_text(encoding='utf-8')
+    assert ' src=' not in text and '<link' not in text and 'import(' not in text
+
+
+@pytest.mark.parametrize('url', ['javascript:alert(1)', 'file:///etc/passwd', 'https://', 'https://p.example/?x=1',
+                                 'https://user:pw@p.example', 'https://p.example/#x'])
+def test_only_a_plain_http_or_https_platform_url_is_taken(url):
+    with pytest.raises(PlatformUrlError):
+        platform_origin(url)
+
+
+def test_the_platform_url_is_escaped_into_the_page():
+    assert b'content="https://p.example/a&quot;&gt;&lt;script"' in page('https://p.example/a"><script')
+
+
+@pytest.mark.parametrize('origin, allowed', [
+    ('http://127.0.0.1:8791', True), ('http://localhost:9000', True), ('http://[::1]:8791', True),
+    ('https://console.example', True), ('https://evil.example', False), ('http://127.0.0.1.evil.example', False),
+    ('null', False)])
+def test_the_platform_lets_only_the_local_console_and_named_origins_call_across_sites(platform, origin, allowed):
+    status, headers, _ = fetch(platform.url + '/v1/clients', 'OPTIONS', {
+        'Origin': origin, 'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'authorization'})
+    assert status == 204
+    assert headers['Access-Control-Allow-Origin'] == (origin if allowed else None)
+    assert (headers['Access-Control-Allow-Headers'] == 'Authorization, Content-Type') is allowed
+    assert (headers['Access-Control-Allow-Methods'] == 'GET, POST, PUT, DELETE') is allowed
+    token = platform.token('營運')
+    status, headers, _ = fetch(platform.url + '/v1/clients', headers={'Origin': origin,
+                                                                      'Authorization': f'Bearer {token}'})
+    assert status == 200 and headers['Access-Control-Allow-Origin'] == (origin if allowed else None)
+    assert 'Origin' in headers['Vary']
+
+
+def test_a_call_across_sites_still_needs_a_token_and_the_platforms_own_page_is_not_shared(platform):
+    status, headers, _ = fetch(platform.url + '/v1/clients', headers={'Origin': 'http://127.0.0.1:8791'})
+    assert status == 401
+    status, headers, _ = fetch(platform.url + '/console', headers={'Origin': 'http://127.0.0.1:8791'})
+    assert status == 200 and headers['Access-Control-Allow-Origin'] is None
+
+
+def test_the_console_command_refuses_a_bad_platform_url_and_serve_a_bad_origin(tmp_path):
+    def run(*args):
+        return subprocess.run([sys.executable, '-B', '-m', 'cloudyfami_portal', *args], check=False,
+                              capture_output=True, text=True, timeout=30, env=clean_env())
+
+    refused = run('console', '--platform', 'javascript:alert(1)', '--port', str(free_port()))
+    assert refused.returncode != 0 and 'platform URL' in refused.stderr and 'Traceback' not in refused.stderr
+    refused = run('serve', '--db', str(tmp_path / 'p.sqlite3'), '--port', str(free_port()),
+                  '--console-origin', 'https://console.example/')
+    assert refused.returncode != 0 and '--console-origin' in refused.stderr and 'Traceback' not in refused.stderr

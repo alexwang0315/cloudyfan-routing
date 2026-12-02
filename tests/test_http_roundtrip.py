@@ -130,4 +130,4 @@ def test_the_web_console_is_served_at_the_root(portal):
         with request.urlopen(portal.url + path) as response:
             assert response.headers['Content-Type'] == 'text/html; charset=utf-8'
             page = response.read().decode('utf-8')
-        assert '<title>Cloudyfami 平台主控台</title>' in page and "fetch(url, options)" in page
+        assert '<title>Cloudyfami 平台主控台</title>' in page and "fetch(PLATFORM + url, options)" in page

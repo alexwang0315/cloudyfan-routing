@@ -563,6 +563,10 @@ function myName() {
 }
 const path = (name) => encodeURIComponent(name);
 
+// The platform this page talks to: itself when the platform served it, or the one named by the
+// console served from this computer (`cloudyfami-portal console --platform URL`, #107).
+const PLATFORM = document.querySelector('meta[name="cloudyfami-platform"]')?.content || '';
+const PLATFORM_HOST = new URL(PLATFORM || location.href).host;
 function myToken() { return $('#token').value.trim(); }
 const REFUSED = {
   401: '平台不認得這個憑證：沒填、填錯、已換新或已停用',
@@ -574,7 +578,7 @@ async function api(method, url, body) {
   if (body instanceof Uint8Array) { options.body = body; options.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
   let response;
-  try { response = await fetch(url, options); }
+  try { response = await fetch(PLATFORM + url, options); }
   catch (error) { setConnection(false); throw new Error('連不上平台'); }
   setConnection(true);
   if (!response.ok) {
@@ -597,7 +601,7 @@ async function api(method, url, body) {
 }
 function setConnection(ok) {
   const conn = $('#conn');
-  conn.textContent = ok ? `已連上平台 ${location.host}` : '連不上平台';
+  conn.textContent = ok ? `已連上平台 ${PLATFORM_HOST}` : '連不上平台';
   conn.className = `chip ${ok ? 'ok' : 'bad'}`;
 }
 

@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -40,6 +41,12 @@ MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, SEALED_CHUNK_MAX)
 
 
 CONSOLE = Path(__file__).with_name('console.html')
+# Pages from these may call the platform across sites (#107): the console served from the user's own
+# computer (`cloudyfami-portal console`), at any port. Only a bearer token authorises a request, never a
+# cookie, so letting a page call does not let it act as anyone.
+_LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?')
+CORS_METHODS = 'GET, POST, PUT, DELETE'
+CORS_HEADERS = 'Authorization, Content-Type'
 OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',))}
 
 
@@ -140,12 +147,33 @@ class AccessLog:
             self._file.close()
 
 
-def _handler(relay, transfers, registry, access_log, rate):
+def _handler(relay, transfers, registry, access_log, rate, console_origins):
+    def allowed_origin(origin):
+        return origin is not None and (_LOOPBACK_ORIGIN.fullmatch(origin) is not None or origin in console_origins)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
         def log_message(self, *args):
             pass
+
+        def _cors(self):
+            origin = self.headers.get('Origin')
+            self.send_header('Vary', 'Origin')
+            if allowed_origin(origin):
+                self.send_header('Access-Control-Allow-Origin', origin)
+
+        def do_OPTIONS(self):
+            """A browser's preflight before a cross-site call from the console."""
+            self._read_body()
+            self.send_response(204)
+            self._cors()
+            if allowed_origin(self.headers.get('Origin')):
+                self.send_header('Access-Control-Allow-Methods', CORS_METHODS)
+                self.send_header('Access-Control-Allow-Headers', CORS_HEADERS)
+                self.send_header('Access-Control-Max-Age', '600')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
 
         def do_GET(self):
             self._dispatch('GET')
@@ -212,6 +240,8 @@ def _handler(relay, transfers, registry, access_log, rate):
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
+            if not isinstance(payload, _Page):
+                self._cors()
             self.end_headers()
             self.wfile.write(body)
 
@@ -354,12 +384,14 @@ def _handler(relay, transfers, registry, access_log, rate):
 class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
-    def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None, rate=None):
+    def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None, rate=None,
+                 console_origins=()):
         """Callers are identified by their tokens in `registry`, a `Registry`. Each request is recorded
         in `access_log`, an `AccessLog`, when one is given. `rate` counts each sender's messages per
-        minute (#105); by default a fresh `RateLimiter`."""
+        minute (#105); by default a fresh `RateLimiter`. Pages from loopback origins, and from
+        `console_origins`, may call it across sites (#107)."""
         self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log,
-                                                                  rate or RateLimiter()))
+                                                                  rate or RateLimiter(), frozenset(console_origins)))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 

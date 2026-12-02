@@ -807,7 +807,12 @@ function renderMrc(reply) {
     const box = el('input', { type: 'checkbox', 'data-address': model.address });
     box.checked = !!model.enabled;
     const price = model.kind === 'cloud' ? `US$${model.input_per_mtok}／US$${model.output_per_mtok}` : '免費';
-    return el('tr', {}, el('td', {}, box), el('td', { class: 'mono' }, model.address),
+    const quality = model.quality || {};
+    const health = quality.state === 'blocked'
+      ? el('span', { class: 'chip bad', style: 'white-space:normal' },
+        `品質檢查未過，已暫停派工${quality.since ? `（${new Date(quality.since).toLocaleString('zh-TW', { hour12: false })} 起）` : ''}：${quality.reason || '原因不明'}`)
+      : quality.state === 'ok' ? chip('品質正常', 'ok') : '';
+    return el('tr', {}, el('td', {}, box), el('td', {}, el('div', { class: 'mono' }, model.address), health),
       el('td', {}, model.kind === 'local' ? '家裡' : `雲端${model.tier ? `（${model.tier}）` : ''}`), el('td', {}, price));
   }));
   const editable = !!reply.can_edit;

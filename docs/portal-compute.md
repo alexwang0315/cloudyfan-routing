@@ -166,7 +166,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 
 與 `scores/health.py` 的 `HealthStore` 無關：那個是研究用、只看 OpenRouter 供應商外部觀測、不做付費探測、要人明確核可才恢復。
 
-## 已測（`tests/test_portal_compute.py`，21 項，全部離線）
+## 已測（`tests/test_portal_compute.py`，39 項，全部離線）
 
 平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是
 `MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端

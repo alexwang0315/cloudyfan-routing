@@ -1148,10 +1148,14 @@ $('#me').addEventListener('change', () => {
   refreshContacts();
   if (listening) { generation++; listenLoop(); }
 });
-// sessionStorage, not localStorage: a credential should not outlive this browser session.
-try { $('#token').value = sessionStorage.getItem(`cloudyfami-token${STORE}`) || ''; } catch (_) {}
+// localStorage so the phone keeps the credential across reloads (user 2026-12-02, test phase);
+// the phone's own screen lock is what guards it. Clearing the field forgets it.
+try { $('#token').value = localStorage.getItem(`cloudyfami-token${STORE}`) || ''; } catch (_) {}
 $('#token').addEventListener('change', () => {
-  try { sessionStorage.setItem(`cloudyfami-token${STORE}`, myToken()); } catch (_) {}
+  try {
+    if (myToken()) localStorage.setItem(`cloudyfami-token${STORE}`, myToken());
+    else localStorage.removeItem(`cloudyfami-token${STORE}`);
+  } catch (_) {}
   if (listening) { generation++; listenLoop(); }
   refreshContacts();
   refreshClients();

@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloudyfami 營運主控台</title>
+<style>
+:root { --bg: #f6f7f9; --card: #fff; --ink: #1d2430; --muted: #5f6b7a; --line: #dde2e8; --accent: #2f6fdb;
+  --accent-ink: #fff; --ok: #1f8a4c; --warn: #9a5c00; --bad: #c23934; --chip: #eef2f7; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #12161c; --card: #1b2028; --ink: #e6e9ee; --muted: #9aa5b3; --line: #2c333d; --accent: #6b9cf0;
+    --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f07070; --chip: #252c36; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", sans-serif; }
+header { padding: 14px 20px; background: var(--card); border-bottom: 1px solid var(--line); }
+header h1 { margin: 0; font-size: 19px; }
+header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px 20px; display: grid; gap: 16px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; }
+h2 { margin: 0 0 10px; font-size: 16px; }
+label { display: block; font-size: 13px; color: var(--muted); margin: 0 0 3px; }
+input, select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg);
+  color: var(--ink); font: inherit; min-width: 180px; }
+button { font: inherit; padding: 7px 14px; border-radius: 7px; border: 1px solid var(--accent); background: var(--accent);
+  color: var(--accent-ink); cursor: pointer; }
+button.ghost { background: transparent; color: var(--accent); }
+button.danger { background: transparent; color: var(--bad); border-color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+.row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.note { min-height: 1.4em; margin-top: 8px; font-size: 14px; }
+.note.bad { color: var(--bad); } .note.ok { color: var(--ok); }
+.muted { color: var(--muted); font-size: 13px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: normal; }
+td .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+td button { padding: 3px 10px; font-size: 13px; }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--chip); font-size: 12px; color: var(--muted); }
+.chip.bad { color: var(--bad); } .chip.warn { color: var(--warn); } .chip.ok { color: var(--ok); }
+.mono { font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+#issued { border: 2px solid var(--warn); }
+#issued .token { font-family: ui-monospace, Menlo, monospace; font-size: 15px; word-break: break-all; padding: 10px;
+  background: var(--bg); border-radius: 7px; margin: 8px 0; user-select: all; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cloudyfami 營運主控台</h1>
+  <p>只在這台電腦上開，直接改平台的登記資料；公開網址上沒有這一頁。</p>
+</header>
+<main>
+  <section id="issued" hidden>
+    <h2 id="issuedTitle"></h2>
+    <div class="token" id="issuedToken"></div>
+    <div class="row">
+      <button id="copy">複製</button>
+      <button id="done" class="ghost">我已經交給對方了，收起來</button>
+    </div>
+    <p class="muted">這串登入碼只顯示這一次，平台只存它的雜湊值。請只在對方要用的那一台裝置、那一個瀏覽器上貼。
+      同一個名稱在兩台裝置上用，後登入的那台會蓋掉前一台的確認碼，前一台就收不到訊息（#117 做好之前都是這樣）。
+      要讓同一個人在第二台裝置上用，請另外登記一個名稱，例如「家人-電腦」。</p>
+  </section>
+
+  <section>
+    <h2>登記新的人並發登入碼</h2>
+    <div class="row">
+      <div><label for="name">名稱</label><input id="name" autocomplete="off" placeholder="例如：阿嬤、家人-電腦"></div>
+      <div><label for="household">屬於哪一戶</label><input id="household" list="households" autocomplete="off" placeholder="例如：研究者家"></div>
+      <div><label for="role">身分</label><select id="role"><option value="client">住戶</option><option value="operator">營運者</option></select></div>
+      <button id="add">登記並發登入碼</button>
+    </div>
+    <datalist id="households"></datalist>
+    <div id="addNote" class="note"></div>
+  </section>
+
+  <section>
+    <h2>所有登記的人 <button id="refresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>名稱</th><th>身分</th><th>戶</th><th>狀態</th><th>確認碼（最後換的時間）</th><th></th></tr></thead>
+      <tbody id="people"></tbody>
+    </table></div>
+    <div id="listNote" class="note"></div>
+  </section>
+</main>
+
+<script>
+'use strict';
+const $ = (selector) => document.querySelector(selector);
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) if (child != null) node.append(child);
+  return node;
+}
+function note(target, text, tone = '') { const line = $(target); line.textContent = text; line.className = `note ${tone}`; }
+// The secret the operator command printed after '#': it never leaves this page except in this header.
+const SECRET = location.hash.slice(1);
+async function call(method, url, body) {
+  if (!SECRET) throw new Error('請用 operator 指令印出的完整網址打開（含 # 後面那段）');
+  const options = { method, headers: { 'X-Cloudyfami-Operator': SECRET } };
+  if (method !== 'GET') {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body || {});
+  }
+  let response;
+  try { response = await fetch(url, options); } catch (_) { throw new Error('連不上營運主控台的程式，它可能已經關了'); }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `失敗（${response.status}）`);
+  return data;
+}
+const ROLES = { client: '住戶', operator: '營運者', base: '基地' };
+const DAY = 24 * 3600;
+function when(seconds) {
+  return new Date(seconds * 1000).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+function showToken(title, token) {
+  $('#issuedTitle').textContent = title;
+  $('#issuedToken').textContent = token;
+  $('#issued').hidden = false;
+  $('#issued').scrollIntoView({ behavior: 'smooth' });
+}
+async function load() {
+  let data;
+  try { data = await call('GET', '/api/people'); } catch (error) { note('#listNote', error.message, 'bad'); return; }
+  note('#listNote', '');
+  const households = [...new Set(data.people.map((person) => person.household).filter(Boolean))].sort();
+  $('#households').replaceChildren(...households.map((name) => el('option', { value: name })));
+  const now = Date.now() / 1000;
+  $('#people').replaceChildren(...data.people.map((person) => {
+    const state = person.disabled ? el('span', { class: 'chip bad' }, '已停用') : el('span', { class: 'chip ok' }, '可用');
+    const key = person.key
+      ? [el('div', { class: 'mono' }, person.key), el('div', { class: 'muted' }, when(person.key_updated_at),
+        now - person.key_updated_at < DAY ? el('span', { class: 'chip warn', style: 'margin-left:6px' }, '一天內換過') : null)]
+      : [el('span', { class: 'muted' }, person.role === 'client' ? '還沒登入過' : '—')];
+    const actions = el('div', { class: 'actions' });
+    if (!person.home) {
+      actions.append(el('button', { class: 'ghost', onclick: () => rotate(person.name) }, '換登入碼'));
+    }
+    actions.append(person.disabled
+      ? el('button', { class: 'ghost', onclick: () => change(person.name, 'enable', `啟用 ${person.name}？`) }, '啟用')
+      : el('button', { class: 'danger', onclick: () => change(person.name, 'disable',
+        `停用 ${person.name}？停用後它的所有請求都會被拒，直到再啟用。`) }, '停用'));
+    if (person.role === 'client' && !person.service) {
+      actions.append(el('button', { class: 'ghost', onclick: () => moveHousehold(person) }, '改戶'));
+    }
+    const household = person.role !== 'client' || person.service ? '—'
+      : person.household || el('span', { class: 'chip warn' }, '還沒分戶');
+    return el('tr', {}, el('td', {}, person.name), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
+      el('td', {}, household),
+      el('td', {}, state), el('td', {}, ...key), el('td', {}, actions));
+  }));
+}
+async function add() {
+  const name = $('#name').value.trim();
+  const household = $('#household').value.trim();
+  const role = $('#role').value;
+  if (!name) { note('#addNote', '請填名稱。', 'bad'); return; }
+  if (role === 'client' && !household && !confirm('沒有填戶名。還沒分戶的人只能和雙方都同意的對象互傳。確定不分戶？')) return;
+  try {
+    const data = await call('POST', '/api/people', { name, household: household || null, role });
+    note('#addNote', `已登記 ${name}。`, 'ok');
+    $('#name').value = '';
+    showToken(`${name} 的登入碼`, data.token);
+    await load();
+  } catch (error) { note('#addNote', error.message, 'bad'); }
+}
+async function rotate(name) {
+  if (!confirm(`替 ${name} 換一組新的登入碼？舊的立刻失效，${name} 所有裝置都要用新的重新登入。`)) return;
+  try {
+    const data = await call('POST', `/api/people/${encodeURIComponent(name)}/token`);
+    showToken(`${name} 的新登入碼`, data.token);
+    await load();
+  } catch (error) { note('#listNote', error.message, 'bad'); }
+}
+async function change(name, action, question) {
+  if (!confirm(question)) return;
+  try { await call('POST', `/api/people/${encodeURIComponent(name)}/${action}`); await load(); }
+  catch (error) { note('#listNote', error.message, 'bad'); }
+}
+async function moveHousehold(person) {
+  const household = prompt(`${person.name} 要屬於哪一戶？`, person.household || '');
+  if (household === null || !household.trim()) return;
+  try {
+    await call('POST', `/api/people/${encodeURIComponent(person.name)}/household`, { household: household.trim() });
+    note('#listNote', `${person.name} 已改到「${household.trim()}」。`, 'ok');
+    await load();
+  } catch (error) { note('#listNote', error.message, 'bad'); }
+}
+$('#add').addEventListener('click', add);
+$('#refresh').addEventListener('click', load);
+$('#copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('#issuedToken').textContent); $('#copy').textContent = '已複製'; }
+  catch (_) { $('#copy').textContent = '請手動選取複製'; }
+  setTimeout(() => { $('#copy').textContent = '複製'; }, 2000);
+});
+$('#done').addEventListener('click', () => { $('#issuedToken').textContent = ''; $('#issued').hidden = true; });
+load();
+</script>
+</body>
+</html>

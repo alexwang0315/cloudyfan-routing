@@ -551,6 +551,25 @@ def _claim_spool(spool, db):
     owner.write_text(mine + '\n', encoding='utf-8')
 
 
+def cmd_operator(args):
+    from .operator_console import OperatorConsole
+
+    if not Path(args.db).expanduser().exists():
+        raise SettingsError(f'{args.db} does not exist: give the database the platform serves (serve --db)')
+    try:
+        server = OperatorConsole(Path(args.db).expanduser(), port=args.port)
+    except OSError as error:
+        raise SettingsError(f'cannot listen on 127.0.0.1:{args.port}: {error}') from error
+    print(f'營運主控台：{server.private_url}\n（只在這台電腦用瀏覽器開這整串網址；直接改 {args.db} 的登記資料）', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+    return 0
+
+
 def cmd_console(args):
     from .console_server import ConsoleServer, PlatformUrlError, platform_origin
 
@@ -719,6 +738,11 @@ def build_parser():
     console.add_argument('--platform', required=True, help='URL of the platform the console talks to')
     console.add_argument('--port', type=int, default=8791, help='port on 127.0.0.1 (default 8791)')
 
+    operator = commands.add_parser('operator', help='the operator console on 127.0.0.1: register people, issue and '
+                                                    'replace tokens, households (acts on the database, #113)')
+    operator.add_argument('--db', required=True, help='the database the platform serves')
+    operator.add_argument('--port', type=int, default=8792, help='port on 127.0.0.1 (default 8792)')
+
     asking = commands.add_parser('ask', help='ask a compute worker (MRC by default) and print its answer')
     _client_options(asking)
     asking.add_argument('prompt', nargs='?', help='the question; read from stdin when omitted')
@@ -882,7 +906,7 @@ def build_parser():
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'console': cmd_console, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask, 'admin': cmd_admin, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts}
+            'ask': cmd_ask, 'admin': cmd_admin, 'operator': cmd_operator, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts}
 
 
 def main(argv=None):

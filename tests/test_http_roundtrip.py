@@ -131,3 +131,26 @@ def test_the_web_console_is_served_at_the_root(portal):
             assert response.headers['Content-Type'] == 'text/html; charset=utf-8'
             page = response.read().decode('utf-8')
         assert '<title>Cloudyfami 平台主控台</title>' in page and "fetch(PLATFORM + url, options)" in page
+    with request.urlopen(portal.url + '/home') as response:
+        page = response.read().decode('utf-8')
+    assert '<title>Cloudyfami</title>' in page and "fetch(PLATFORM + url, options)" in page
+
+
+def test_the_household_page_asks_for_nothing_an_operator_alone_may_read():
+    """A household member's token is refused there (403), and the page would ask every few seconds."""
+    from cloudyfami_portal.http_link import HOME
+    page = HOME.read_text(encoding='utf-8')
+    for operator_only in ('/v1/clients', '/v1/transmissions', '/v1/directory', "'/v1/keys'"):
+        assert operator_only not in page
+
+
+def test_the_household_page_speaks_without_the_platform_s_words():
+    import re
+    from cloudyfami_portal.http_link import HOME
+    page = HOME.read_text(encoding='utf-8')
+    visible = re.sub(r'<script>.*</script>|<style>.*</style>', '', page, flags=re.S)
+    script = re.search(r'<script>(.*)</script>', page, re.S).group(1)
+    strings = re.findall(r"'([^'\n]*[\u4e00-\u9fff][^'\n]*)'|`([^`\n]*[\u4e00-\u9fff][^`\n]*)`", script)
+    words = visible + ''.join(a + b for a, b in strings)
+    for jargon in ('憑證', '金鑰', '指紋', '回條', '客戶端', 'MRC', 'Scout', '密文', '雜湊'):
+        assert jargon not in words, jargon

@@ -1,0 +1,603 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Cloudyfami</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --ink: #1d2430; --muted: #5f6b7a; --line: #dde2e8;
+  --accent: #2f6fdb; --accent-ink: #ffffff; --ok: #1f8a4c; --warn: #9a5c00; --bad: #c23934; --mine: #e7efff;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #12161c; --card: #1b2028; --ink: #e6e9ee; --muted: #9aa5b3; --line: #2c333d;
+    --accent: #6b9cf0; --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f07070; --mine: #213252; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  padding-bottom: calc(68px + env(safe-area-inset-bottom)); }
+header { position: sticky; top: 0; z-index: 2; background: var(--card); border-bottom: 1px solid var(--line);
+  padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+header h1 { margin: 0; font-size: 18px; }
+#who { color: var(--muted); font-size: 14px; }
+#banner { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 10px 16px; font-size: 15px; }
+#banner.bad { background: var(--bad); color: #fff; } #banner.warn { background: var(--warn); color: #fff; }
+#banner.ok { background: var(--ok); color: #fff; }
+main { max-width: 640px; margin: 0 auto; padding: 12px 16px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
+h2 { margin: 0 0 8px; font-size: 17px; }
+label { display: block; font-size: 15px; color: var(--muted); margin: 10px 0 4px; }
+input[type=text], input[type=password], textarea, select { width: 100%; min-height: 44px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); font: inherit; font-size: 16px; }
+textarea { min-height: 88px; resize: vertical; }
+button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 10px; border: 1px solid var(--accent);
+  background: var(--accent); color: var(--accent-ink); cursor: pointer; }
+button.ghost { background: transparent; color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+input[type=checkbox] { width: 22px; height: 22px; }
+.check { display: flex; gap: 10px; align-items: center; color: var(--ink); min-height: 44px; margin: 6px 0 0; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.note { min-height: 1.4em; font-size: 15px; margin-top: 8px; }
+.note.bad { color: var(--bad); } .note.ok { color: var(--ok); }
+.muted { color: var(--muted); font-size: 14px; }
+.list { display: flex; flex-direction: column; gap: 10px; }
+.msg { border-radius: 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); }
+.msg.mine { background: var(--mine); }
+.msg .meta { font-size: 13px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
+.msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
+.msg .state { font-size: 13px; }
+.state.ok { color: var(--ok); } .state.warn { color: var(--warn); } .state.bad { color: var(--bad); }
+.msg img { display: block; max-width: 100%; border-radius: 8px; margin-top: 6px; }
+.msg a.save { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 8px 16px;
+  border: 1px solid var(--accent); border-radius: 10px; color: var(--accent); text-decoration: none; }
+.code { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: 1px; word-spacing: 6px; }
+nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 3; display: flex; background: var(--card);
+  border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+nav button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--muted); min-height: 60px; font-size: 15px; }
+nav button.on { color: var(--accent); font-weight: 600; }
+nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--bad); color: #fff; font-size: 12px; margin-left: 4px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><h1>Cloudyfami</h1><span id="who"></span></header>
+<p id="banner" hidden></p>
+
+<main>
+  <div id="setup" hidden>
+    <section>
+      <h2>第一次使用</h2>
+      <p class="muted" style="margin:0">請填 Cloudyfami 給你的名稱與登入碼。填一次就好，這支手機會記住。</p>
+      <label for="setupName">你的名稱</label>
+      <input type="text" id="setupName" autocomplete="off" placeholder="例如：家人">
+      <label for="setupToken">登入碼</label>
+      <input type="password" id="setupToken" autocomplete="off" placeholder="cfp_ 開頭的一串字">
+      <div class="row"><button id="setupGo">開始使用</button></div>
+      <div id="setupNote" class="note"></div>
+    </section>
+    <p id="unsupported" class="note bad" hidden></p>
+  </div>
+
+  <div id="app" hidden>
+    <div data-tab="messages">
+      <section>
+        <label for="to" style="margin-top:0">傳給</label>
+        <select id="to"></select>
+        <label for="text">訊息</label>
+        <textarea id="text" placeholder="想說什麼？"></textarea>
+        <div class="row">
+          <button id="send">傳送</button>
+          <button id="attach" class="ghost">傳照片或檔案</button>
+          <input type="file" id="file" hidden>
+        </div>
+        <div id="sendNote" class="note"></div>
+      </section>
+      <div id="messages" class="list"></div>
+      <p id="empty" class="muted">還沒有訊息。收到的與傳出的訊息都會出現在這裡。</p>
+    </div>
+
+    <div data-tab="ask" hidden>
+      <section>
+        <h2>問問題</h2>
+        <p class="muted" style="margin:0">Cloudyfami 會找合適的 AI 回答你。</p>
+        <label for="question">問題</label>
+        <textarea id="question" placeholder="例如：今天適合出門散步嗎？"></textarea>
+        <label class="check"><input type="checkbox" id="care"> 跟健康或照護有關（只在家裡處理，不送到外面）</label>
+        <div class="row"><button id="askGo">問</button></div>
+        <div id="askNote" class="note"></div>
+      </section>
+      <div id="answers" class="list"></div>
+    </div>
+
+    <div data-tab="family" hidden>
+      <section>
+        <h2>我的家人</h2>
+        <p id="household" class="muted" style="margin:0"></p>
+        <div id="people" class="list" style="margin-top:10px"></div>
+      </section>
+      <section>
+        <h2>加別戶的人</h2>
+        <p class="muted" style="margin:0">同一戶的家人不用加。別戶的人要雙方都加對方，才能互傳。</p>
+        <label for="addName">對方的名稱</label>
+        <input type="text" id="addName" autocomplete="off">
+        <div class="row"><button id="addGo">加入</button></div>
+        <div id="familyNote" class="note"></div>
+      </section>
+    </div>
+
+    <div data-tab="device" hidden>
+      <section>
+        <h2>這支手機</h2>
+        <p id="deviceState" style="margin:0"></p>
+        <label>這支手機的確認碼</label>
+        <p id="myCode" class="code" style="margin:0"></p>
+        <p class="muted">換手機或家人換手機時，請用電話或當面互相唸這組確認碼。</p>
+      </section>
+      <section>
+        <h2>家人換了手機</h2>
+        <p class="muted" style="margin:0">傳訊息時畫面說「某人換了手機」，請對方唸他手機上的確認碼，填在這裡。</p>
+        <label for="trustWho">誰換了手機</label>
+        <select id="trustWho"></select>
+        <label for="trustCode">對方唸給你的確認碼</label>
+        <input type="text" id="trustCode" autocomplete="off" inputmode="latin">
+        <div class="row"><button id="trustGo">確認</button></div>
+        <div id="trustNote" class="note"></div>
+      </section>
+      <section>
+        <h2>登出</h2>
+        <p class="muted" style="margin:0">登出後這支手機不再收訊息，要再填一次登入碼才能用。這支手機的確認碼不變。</p>
+        <div class="row"><button id="logout" class="ghost">登出這支手機</button></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<nav id="nav" hidden>
+  <button data-go="messages" class="on">訊息<span id="unread" class="dot" hidden></span></button>
+  <button data-go="ask">問問題</button>
+  <button data-go="family">家人</button>
+  <button data-go="device">我的手機</button>
+</nav>
+
+<script>
+'use strict';
+const $ = (selector) => document.querySelector(selector);
+/*{{CLIENT}}*/
+
+// ---- who this page is: the name and token kept on this device, the same slots console.html uses ----
+const SLOTS = { me: `cloudyfami-me${STORE}`, token: `cloudyfami-token${STORE}`, moved: `cloudyfami-moved${STORE}` };
+const kept = (slot) => { try { return localStorage.getItem(slot) || ''; } catch (_) { return ''; } };
+function keep(slot, value) { try { value ? localStorage.setItem(slot, value) : localStorage.removeItem(slot); } catch (_) {} }
+let me = '';
+let token = '';
+function myToken() { return token; }
+let online = true;
+function setConnection(ok) {
+  if (ok === online) return;
+  online = ok;
+  if (!ok) banner('連不上 Cloudyfami，會自動再試。你打的字還在。', 'bad');
+  else banner('已重新連上。', 'ok', 3000);
+}
+
+// ---- telling the person what happened, where they are looking ----
+let bannerTimer = null;
+function banner(text, tone, ms = 0) {
+  const line = $('#banner');
+  clearTimeout(bannerTimer);
+  line.textContent = text;
+  line.className = tone;
+  line.hidden = !text;
+  if (ms) bannerTimer = setTimeout(() => { line.hidden = true; }, ms);
+}
+function note(target, text, tone = '') { const line = $(target); line.textContent = text; line.className = `note ${tone}`; }
+// Plain words for what went wrong, and what to do about it.
+function plain(error, peer = '') {
+  if (error.unknownPeer) return `${peer || '對方'}還沒打開過 Cloudyfami。等對方打開一次之後才能傳。`;
+  if (error.keyChanged) return `${peer}換了手機（或清掉了瀏覽器資料）。請對方唸新的確認碼，到「我的手機」頁確認後再傳。`;
+  if (error.code === 'not_permitted') return `你和${peer || '對方'}還不能互傳。別戶的人要雙方都在「家人」頁加對方。`;
+  if (error.status === 401) return '這組登入碼不能用了（打錯、換新或停用）。請向 Cloudyfami 要一組新的。';
+  if (error.status === 403) return '這個名稱和登入碼對不起來，或沒有權限做這件事。';
+  if (error.status === 413 || error.status === 429 || error.status === 507) return '一次傳太多或太快了，請稍等一下再試。';
+  if (error.message === '連不上平台') return '連不上 Cloudyfami，請確認網路後再試一次。';
+  return '沒有成功，請再試一次。如果一直這樣，請告訴 Cloudyfami。';
+}
+
+// ---- time ----
+function when(seconds) {
+  const at = new Date(seconds * 1000);
+  const time = at.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return at.toDateString() === new Date().toDateString() ? time : `${at.getMonth() + 1}/${at.getDate()} ${time}`;
+}
+
+// ---- this device's key: is it new to the platform? (a moved device must be confirmed by others) ----
+async function startIdentity() {
+  const mine = await myIdentity(me);
+  if (freshKeys.has(me)) {
+    let before = null;
+    try { before = fromBase64((await api('GET', `/v1/keys/${path(me)}`)).public_key); } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+    if (before && hex(before) !== hex(mine.publicRaw)) keep(SLOTS.moved, '1');
+  }
+  await publishedIdentity(me);
+  $('#myCode').textContent = await displayFp(mine.publicRaw);
+  showDeviceState();
+}
+const moved = () => kept(SLOTS.moved) === '1';
+function showDeviceState() {
+  $('#deviceState').textContent = moved()
+    ? `這支手機是「${me}」的新手機。家人與 Cloudyfami 要先確認它，你傳的訊息才收得到：請打電話唸下面的確認碼給他們。`
+    : `「${me}」正在用這支手機。`;
+  $('#deviceState').className = moved() ? 'state warn' : '';
+}
+function confirmedByOthers() { if (moved()) { keep(SLOTS.moved, ''); showDeviceState(); } }
+
+// ---- people this person may write to ----
+let people = [];  // [{ name, reason }] from /v1/contacts, services left out
+let asking = '';  // the compute service ("mrc") when the platform lists it
+const shownName = (name) => name && name === asking ? 'Cloudyfami' : name;
+async function loadPeople() {
+  const listing = await api('GET', `/v1/contacts/${path(me)}`);
+  const services = listing.contacts.filter((item) => item.reason === 'service').map((item) => item.name);
+  asking = services.includes('mrc') ? 'mrc' : services[0] || '';
+  people = listing.contacts.filter((item) => item.reason !== 'service');
+  $('#household').textContent = listing.household ? `你屬於「${listing.household}」。同一戶的人可以直接互傳。` : '你還沒有加入任何一戶。';
+  const options = (select, list) => {
+    const was = select.value;
+    select.replaceChildren(...list.map((name) => el('option', { value: name }, name)));
+    if (list.includes(was)) select.value = was;
+  };
+  options($('#to'), people.map((item) => item.name));
+  options($('#trustWho'), people.map((item) => item.name).concat(asking ? [asking] : []));
+  for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
+  if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
+  const RELATION = { same_household: '同一戶', mutual: '已互相加入', research: '研究用' };
+  $('#people').replaceChildren(
+    ...listing.asked_me.map((name) => el('div', { class: 'msg' }, el('div', {}, `${name} 想和你互傳`),
+      el('div', { class: 'row' }, el('button', { onclick: () => consent(name, true) }, '同意')))),
+    ...people.map((item) => el('div', { class: 'msg' }, el('div', {}, item.name),
+      el('div', { class: 'meta' }, RELATION[item.reason] || ''),
+      item.reason === 'mutual' ? el('div', { class: 'row' },
+        el('button', { class: 'ghost', onclick: () => consent(item.name, false) }, '不再互傳')) : null)),
+    ...listing.i_asked.map((name) => el('div', { class: 'msg' }, el('div', {}, name),
+      el('div', { class: 'meta' }, '你已加入，等對方也加你'))));
+  if (!$('#people').children.length) $('#people').append(el('p', { class: 'muted' }, '目前沒有可以互傳的人。'));
+}
+async function consent(peer, add) {
+  if (!add && !confirm(`不再和 ${peer} 互傳？之後雙方都傳不了，除非再加一次。`)) return;
+  try {
+    await api(add ? 'PUT' : 'DELETE', `/v1/contacts/${path(me)}/${path(peer)}`);
+    note('#familyNote', add ? `已加入 ${peer}。` : `已不再和 ${peer} 互傳。`, 'ok');
+    await loadPeople();
+  } catch (error) { note('#familyNote', error.status === 400 ? `找不到「${peer}」，請確認名稱。` : plain(error, peer), 'bad'); }
+}
+
+// ---- messages: one list, newest first ----
+const cards = new Map();  // message id -> card
+function place(card) {
+  $('#messages').prepend(card);
+  $('#empty').hidden = true;
+}
+function sentCard(id, peer, body) {
+  const state = el('span', { class: 'state warn' }, '傳送中…');
+  const card = el('div', { class: 'msg mine' },
+    el('div', { class: 'meta' }, `傳給 ${peer}`, when(Date.now() / 1000)), body, state);
+  place(card);
+  cards.set(id, card);
+  follow(id, peer, state);
+}
+// What the platform's record means to the sender. "delivered" only says the peer's device took it:
+// one that refuses it (a changed key) never acknowledges, so a long wait there is worth a word.
+async function follow(id, peer, state) {
+  const started = Date.now();
+  const show = (text, tone) => { state.textContent = text; state.className = `state ${tone}`; };
+  show('已送出，等對方收到', 'warn');
+  for (let round = 0; round < 60; round++) {
+    let record;
+    try { record = await api('GET', `/v1/messages/${id}?until=acked&wait=10`); } catch (_) { await sleep(3000); continue; }
+    if (record.state === 'acked') { show(`${peer}已收到`, 'ok'); confirmedByOthers(); return; }
+    if (record.state === 'failed' || record.state === 'expired') {
+      show(`沒有送到${peer}。${moved() ? '多半是對方還沒確認你的新手機。' : ''}請打電話問問對方。`, 'bad');
+      return;
+    }
+    const waited = (Date.now() - started) / 1000;
+    if (record.state === 'delivered' && waited > 30) {
+      show(moved() ? `${peer}的手機還沒收下。你換了手機，請打電話唸確認碼給對方。`
+        : `${peer}的手機拿到了，但還沒收下，可能需要對方確認你。`, 'warn');
+    } else if (record.state === 'queued' && waited > 30) show(`${peer}現在不在線上，對方打開時就會收到`, 'warn');
+  }
+}
+async function send() {
+  const peer = $('#to').value;
+  const text = $('#text').value;
+  if (!peer) { note('#sendNote', '還沒有可以傳的對象，請到「家人」頁加人。', 'bad'); return; }
+  if (!text.trim()) { note('#sendNote', '訊息是空的。', 'bad'); $('#text').focus(); return; }
+  const id = randomId();
+  try {
+    await api('POST', '/v1/messages', await sealedEnvelope(id, me, peer, 'text', encoder.encode(text)));
+  } catch (error) { note('#sendNote', plain(error, peer), 'bad'); return; }
+  note('#sendNote', '');
+  $('#text').value = '';
+  sentCard(id, peer, el('div', { class: 'text' }, text));
+}
+async function sendFile(file) {
+  const peer = $('#to').value;
+  if (!peer) { note('#sendNote', '還沒有可以傳的對象，請到「家人」頁加人。', 'bad'); return; }
+  if (file.size < 1) { note('#sendNote', '這個檔案是空的。', 'bad'); return; }
+  if (file.size > MAX_FILE) { note('#sendNote', '檔案太大了，一次最多 200 MB。', 'bad'); return; }
+  let id;
+  try {
+    id = await sendFileBytes(me, peer, file.name, new Uint8Array(await file.arrayBuffer()),
+      (step, done, total) => note('#sendNote', `傳送 ${file.name}… ${Math.round(done / total * 100)}%`));
+  } catch (error) { note('#sendNote', plain(error, peer), 'bad'); return; }
+  note('#sendNote', '');
+  sentCard(id, peer, el('div', { class: 'text' }, `📎 ${file.name}（${sizeText(file.size)}）`));
+}
+const IMAGE = /\.(jpe?g|png|gif|webp|heic)$/i;
+function fileButton(incoming) {
+  const { manifest, file } = incoming;
+  const status = el('div', { class: 'muted' });
+  const button = el('button', { class: 'ghost', onclick: async () => {
+    button.disabled = true;
+    try {
+      // fetchTransfer reports progress as "…n/total"; say it as a percentage.
+      const progress = { set textContent(text) {
+        const [, done, total] = text.match(/(\d+)\/(\d+)$/) || [];
+        if (total) status.textContent = `下載中… ${Math.round(done / total * 100)}%`;
+      } };
+      const bytes = await fetchTransfer(manifest, file, progress);
+      const url = URL.createObjectURL(new Blob([bytes]));
+      const name = file.name || '檔案';
+      status.replaceChildren(IMAGE.test(name) ? el('img', { src: url, alt: name }) : '',
+        el('a', { href: url, download: name, class: 'save' }, `存到這支手機`));
+      await acknowledge(me, manifest.id).catch(() => {});
+      button.hidden = true;
+    } catch (error) { status.textContent = '打不開這個檔案，可能傳送中出了問題。請請對方再傳一次。'; button.disabled = false; }
+  } }, '打開');
+  return [el('div', { class: 'text' }, `📎 ${file.name || '檔案'}（${sizeText(file.size)}）`), el('div', { class: 'row' }, button), status];
+}
+let unread = 0;
+function bump() {
+  if (!$('[data-tab=messages]').hidden && document.visibilityState === 'visible') return;
+  unread++;
+  $('#unread').textContent = String(unread);
+  $('#unread').hidden = false;
+  document.title = `(${unread}) Cloudyfami`;
+}
+async function handle(message) {
+  if (message.kind === 'receipt') { await acknowledge(me, message.id); return; }
+  if (pendingAnswers.get(message.id)?.worker !== message.sender) {
+    if (ackedSet(me).has(message.id)) { await acknowledge(me, message.id); return; }  // its receipt was lost
+    if (cards.has(message.id)) return;  // handed out again before it was acknowledged
+  }
+  const incoming = await openIncoming(me, message);
+  if (incoming.waiting) return;
+  if (settleAnswer(incoming)) return;
+  if (incoming.refused) {
+    // Not acknowledged: the platform hands it out again, and it opens once the sender is confirmed.
+    if (!cards.has(message.id)) {
+      const from = shownName(message.sender);
+      // Two causes: the sender's key changed (it opens once confirmed), or it was sealed for this name's
+      // earlier key, an old phone, and this one never can.
+      const why = incoming.unopened
+        ? `這則是傳給你舊手機的，這支手機打不開。請${from}再傳一次。`
+        : `${from}好像換了手機，這則訊息先不打開。請對方唸新的確認碼，到「我的手機」頁確認後就會出現。`;
+      const card = el('div', { class: 'msg' }, el('div', { class: 'meta' }, `${from} 傳來`, when(message.created_at)),
+        el('div', { class: 'state warn' }, why));
+      card.dataset.refused = '1';
+      cards.set(message.id, card);
+      place(card);
+    }
+    return;
+  }
+  const old = cards.get(message.id);
+  if (old?.dataset.refused) old.remove();
+  if (old && !old.dataset.refused) return;
+  if (message.kind === 'text' && asking && message.sender === asking) {
+    // A compute service writes only to answer: one nobody here waits for any more (the page was reloaded
+    // while it worked) goes under the questions.
+    await acknowledge(me, message.id);
+    lateAnswer(incoming.plain);
+    return;
+  }
+  const body = message.kind === 'transfer' ? fileButton(incoming)
+    : [el('div', { class: 'text' }, message.kind === 'file' ? '（小檔案，請用電腦打開）' : new TextDecoder().decode(incoming.plain))];
+  const card = el('div', { class: 'msg' }, el('div', { class: 'meta' }, `${message.sender} 傳來`, when(message.created_at)), ...body,
+    el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => {
+      $('#to').value = message.sender; show('messages'); $('#text').focus();
+    } }, '回覆')));
+  cards.set(message.id, card);
+  place(card);
+  bump();
+  if (message.kind !== 'transfer') await acknowledge(me, message.id);
+}
+let receiving = 0;
+async function receive() {
+  const mine = ++receiving;
+  while (mine === receiving && token) {
+    try {
+      await publishedIdentity(me);
+      const data = await api('GET', `/v1/inbox/${path(me)}?wait=20&limit=10`);
+      for (const message of data.messages) await handle(message);
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) { signOut(plain(error)); return; }
+      await sleep(3000);
+    }
+  }
+}
+
+// ---- asking ----
+function plainRefusal(reply) {
+  const reason = reply.reason || '';
+  if (/本機|在家|照護/.test(reason)) return '這一題要在家裡處理，但家裡的 AI 現在沒有開。請晚一點再問，或拿掉「跟健康或照護有關」。';
+  if (/費用|額度|max_cost|上限/.test(reason)) return '這一題超過可以花的費用，沒有回答。請告訴 Cloudyfami。';
+  return reply.status === 'refused' ? '這一題現在沒辦法回答。' : '回答時出了問題，請再問一次。';
+}
+async function ask() {
+  const prompt = $('#question').value.trim();
+  if (!prompt) { note('#askNote', '請先寫問題。', 'bad'); $('#question').focus(); return; }
+  if (!asking) { note('#askNote', '現在沒有可以回答問題的服務，請告訴 Cloudyfami。', 'bad'); return; }
+  const request = { type: 'cloudyfami.compute.request', v: 1, prompt, system: '',
+    data_class: $('#care').checked ? 'care' : 'general', prefer: 'auto', max_cost_usd: 0.05, max_output_tokens: 1024 };
+  const id = randomId();
+  try { await api('POST', '/v1/messages', await sealedEnvelope(id, me, asking, 'text', encoder.encode(JSON.stringify(request)))); }
+  catch (error) { note('#askNote', plain(error, 'Cloudyfami'), 'bad'); return; }
+  note('#askNote', moved() ? '你換了手機，Cloudyfami 要先確認這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。' : '');
+  $('#question').value = '';
+  const state = el('div', { class: 'state warn' }, '想一下…');
+  const card = el('div', { class: 'msg mine' }, el('div', { class: 'meta' }, when(Date.now() / 1000)),
+    el('div', { class: 'text' }, prompt), state);
+  $('#answers').prepend(card);
+  const started = Date.now();
+  let stage = '';
+  const ticker = setInterval(async () => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    state.textContent = `想一下… ${seconds} 秒${stage}`;
+    if (seconds % 5) return;
+    try {
+      const record = await api('GET', `/v1/messages/${id}?wait=0`);
+      stage = record.state === 'queued' && seconds >= 15 ? '（回答的服務現在不在線上）'
+        : record.state === 'delivered' && record.attempts > 1 ? '（Cloudyfami 還沒確認你的手機，可能等不到回答）' : '';
+    } catch (_) { /* keep the last stage */ }
+  }, 1000);
+  let answer;
+  try { answer = await waitForAnswer(me, asking, await replyId(id, asking, me)); }
+  catch (error) { answer = { error }; }
+  finally { clearInterval(ticker); }
+  const fail = (text) => { state.textContent = text; state.className = 'state bad'; };
+  if (!answer) { fail('等了 3 分鐘還沒有回答。請晚一點再問一次。'); return; }
+  if (answer.error) { fail(plain(answer.error)); return; }
+  if (answer.refused) { fail('收到一個打不開的回答，請再問一次。'); return; }
+  await acknowledge(me, answer.message.id).catch(() => {});
+  confirmedByOthers();
+  let reply;
+  try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
+  if (reply.type !== 'cloudyfami.compute.reply' || reply.request !== id) { fail('收到的回答格式不對，請再問一次。'); return; }
+  if (reply.status !== 'ok') { fail(plainRefusal(reply)); return; }
+  state.remove();
+  card.append(el('div', { class: 'text', style: 'margin-top:8px;border-top:1px solid var(--line);padding-top:8px' }, reply.text || ''),
+    el('div', { class: 'meta' }, `${((Date.now() - started) / 1000).toFixed(0)} 秒`));
+}
+
+function lateAnswer(plainBytes) {
+  let reply;
+  try { reply = JSON.parse(new TextDecoder().decode(plainBytes)); } catch (_) { return; }
+  if (reply.type !== 'cloudyfami.compute.reply') return;
+  $('#answers').prepend(el('div', { class: 'msg' }, el('div', { class: 'meta' }, '稍早一個問題的回答'),
+    el('div', { class: 'text' }, reply.status === 'ok' ? reply.text || '' : plainRefusal(reply))));
+  if ($('[data-tab=ask]').hidden) banner('稍早問的問題有回答了，在「問問題」頁。', 'ok', 6000);
+}
+
+// ---- a peer who moved to a new device ----
+async function trust() {
+  const peer = $('#trustWho').value;
+  const code = compactFp($('#trustCode').value);
+  if (!peer) { note('#trustNote', '請選是誰換了手機。', 'bad'); return; }
+  if (!code) { note('#trustNote', '請填對方唸給你的確認碼。', 'bad'); $('#trustCode').focus(); return; }
+  let raw;
+  try { raw = await directoryKey(peer); } catch (error) { note('#trustNote', plain(error, peer), 'bad'); return; }
+  // Never show the platform's code here: it would be copied back instead of read out by the peer.
+  if (code !== compactFp(await displayFp(raw))) {
+    note('#trustNote', `和${peer}現在的確認碼對不起來，沒有確認。請再請對方唸一次。`, 'bad');
+    return;
+  }
+  savePins(me, { ...pins(me), [peer]: hex(raw) });
+  peerKeys.delete(`${me}\n${peer}`);
+  $('#trustCode').value = '';
+  note('#trustNote', `已確認${peer}的新手機。之後的訊息都會正常收發。`, 'ok');
+}
+
+// ---- screens ----
+function show(tab) {
+  for (const pane of document.querySelectorAll('[data-tab]')) pane.hidden = pane.dataset.tab !== tab;
+  for (const button of document.querySelectorAll('nav button')) button.classList.toggle('on', button.dataset.go === tab);
+  if (tab === 'messages') { unread = 0; $('#unread').hidden = true; document.title = 'Cloudyfami'; }
+  window.scrollTo(0, 0);
+}
+async function start() {
+  $('#setup').hidden = true;
+  $('#app').hidden = false;
+  $('#nav').hidden = false;
+  $('#who').textContent = me;
+  show('messages');
+  try {
+    await startIdentity();
+    await loadPeople();
+  } catch (error) {
+    if (error.status === 401 || error.status === 403) { signOut(plain(error)); return; }
+    banner(plain(error), 'bad');
+  }
+  receive();
+}
+function signOut(reason = '') {
+  receiving++;
+  token = '';
+  keep(SLOTS.token, '');
+  $('#app').hidden = true;
+  $('#nav').hidden = true;
+  $('#setup').hidden = false;
+  $('#setupName').value = me;
+  $('#who').textContent = '';
+  note('#setupNote', reason, reason ? 'bad' : '');
+}
+// The token is checked before a key is made, so a mistyped name leaves no key behind.
+async function setUp() {
+  const name = $('#setupName').value.trim();
+  const typed = $('#setupToken').value.trim();
+  if (!name) { note('#setupNote', '請填你的名稱。', 'bad'); $('#setupName').focus(); return; }
+  if (!typed) { note('#setupNote', '請填登入碼。', 'bad'); $('#setupToken').focus(); return; }
+  if (name.includes('/') || encoder.encode(name).length > 64) { note('#setupNote', '名稱不能有「/」，也不能太長。', 'bad'); return; }
+  token = typed;
+  try { await api('GET', `/v1/contacts/${path(name)}`); } catch (error) {
+    token = '';
+    note('#setupNote', error.status === 403 ? `這組登入碼不是「${name}」的，請確認名稱。` : plain(error), 'bad');
+    return;
+  }
+  me = name;
+  keep(SLOTS.me, me);
+  keep(SLOTS.token, token);
+  $('#setupToken').value = '';
+  note('#setupNote', '');
+  start();
+}
+
+$('#setupGo').addEventListener('click', setUp);
+$('#send').addEventListener('click', async () => { $('#send').disabled = true; await send(); $('#send').disabled = false; });
+$('#attach').addEventListener('click', () => $('#file').click());
+$('#file').addEventListener('change', async () => {
+  const file = $('#file').files[0];
+  $('#file').value = '';
+  if (file) { $('#attach').disabled = true; await sendFile(file); $('#attach').disabled = false; }
+});
+$('#askGo').addEventListener('click', () => ask());
+$('#addGo').addEventListener('click', async () => {
+  const peer = $('#addName').value.trim();
+  if (!peer) { note('#familyNote', '請填對方的名稱。', 'bad'); return; }
+  await consent(peer, true);
+  $('#addName').value = '';
+});
+$('#trustGo').addEventListener('click', trust);
+$('#logout').addEventListener('click', () => { if (confirm('登出這支手機？')) signOut(); });
+for (const button of document.querySelectorAll('nav button')) button.addEventListener('click', () => show(button.dataset.go));
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && token) loadPeople().catch(() => {});
+});
+
+checkSealing().then((problem) => {
+  if (problem) {
+    $('#setup').hidden = false;
+    $('#unsupported').textContent = problem.replace('不能收發', '這個瀏覽器不能用 Cloudyfami') + ' 請用 iPhone 的 Safari 或電腦的 Chrome 打開。';
+    $('#unsupported').hidden = false;
+    $('#setupGo').disabled = true;
+    return;
+  }
+  me = kept(SLOTS.me);
+  token = kept(SLOTS.token);
+  if (me && token) start(); else signOut();
+});
+setInterval(() => { if (token && !$('[data-tab=family]').hidden) loadPeople().catch(() => {}); }, 15000);
+</script>
+</body>
+</html>

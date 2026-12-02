@@ -41,13 +41,20 @@ MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, SEALED_CHUNK_MAX)
 
 
 CONSOLE = Path(__file__).with_name('console.html')
+HOME = Path(__file__).with_name('home.html')
+CLIENT = Path(__file__).with_name('client.js')
+
+
+def page_bytes(page):
+    """A page as it is served: one file, with the code both pages share put in where it asks for it."""
+    return page.read_bytes().replace(b'/*{{CLIENT}}*/', CLIENT.read_bytes(), 1)
 # Pages from these may call the platform across sites (#107): the console served from the user's own
 # computer (`cloudyfami-portal console`), at any port. Only a bearer token authorises a request, never a
 # cookie, so letting a page call does not let it act as anyone.
 _LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?')
 CORS_METHODS = 'GET, POST, PUT, DELETE'
 CORS_HEADERS = 'Authorization, Content-Type'
-OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',))}
+OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',))}
 
 
 class BadRequest(ValueError):
@@ -276,7 +283,9 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 case 'GET', ['health']:
                     return 200, {'ok': True}
                 case 'GET', [''] | ['console']:
-                    return 200, _Page(CONSOLE.read_bytes())
+                    return 200, _Page(page_bytes(CONSOLE))
+                case 'GET', ['home']:
+                    return 200, _Page(page_bytes(HOME))
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
                     if envelope.kind is Kind.TRANSFER:

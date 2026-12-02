@@ -15,7 +15,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import parse
 
-from .http_link import CONSOLE
+from .http_link import CONSOLE, HOME, page_bytes
 
 DEFAULT_PORT = 8791
 
@@ -49,12 +49,12 @@ def platform_origin(url):
     return f'{parts.scheme}://{host}' + (f':{int(port)}' if port else '')
 
 
-def page(platform):
-    """The installed console, told to talk to `platform`."""
+def page(platform, source=CONSOLE):
+    """An installed page (the console, or the household page), told to talk to `platform`."""
     parts = parse.urlsplit(platform)
     url = platform_origin(platform) + parts.path.rstrip('/')
     meta = f'<meta name="cloudyfami-platform" content="{html.escape(url, quote=True)}">'
-    return CONSOLE.read_bytes().replace(b'<head>', b'<head>\n' + meta.encode('utf-8'), 1)
+    return page_bytes(source).replace(b'<head>', b'<head>\n' + meta.encode('utf-8'), 1)
 
 
 def policy(platform):
@@ -65,14 +65,16 @@ def policy(platform):
 
 class ConsoleServer:
     def __init__(self, platform, host='127.0.0.1', port=DEFAULT_PORT):
-        body, csp = page(platform), policy(platform)
+        pages = {'/': page(platform), '/console': page(platform), '/home': page(platform, HOME)}
+        csp = policy(platform)
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
-                if parse.urlsplit(self.path).path not in ('/', '/console'):
+                body = pages.get(parse.urlsplit(self.path).path)
+                if body is None:
                     self.send_error(404)
                     return
                 self.send_response(200)

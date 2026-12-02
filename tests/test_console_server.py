@@ -10,7 +10,7 @@ from support import Accounts, clean_env, free_port
 
 from cloudyfami_portal import Relay
 from cloudyfami_portal.console_server import ConsoleServer, PlatformUrlError, page, platform_origin
-from cloudyfami_portal.http_link import CONSOLE, HttpLink
+from cloudyfami_portal.http_link import CLIENT, CONSOLE, HOME, HttpLink, page_bytes
 
 
 @pytest.fixture
@@ -46,15 +46,31 @@ def test_the_page_is_the_installed_one_told_which_platform_to_use(platform, cons
         status, headers, body = fetch(console.url + path)
         assert status == 200
         meta = f'<meta name="cloudyfami-platform" content="{platform.url}">'.encode()
-        assert body == CONSOLE.read_bytes().replace(b'<head>', b'<head>\n' + meta, 1)
+        assert body == page_bytes(CONSOLE).replace(b'<head>', b'<head>\n' + meta, 1)
         policy = headers['Content-Security-Policy']
         assert f'connect-src {platform.url};' in policy and "default-src 'none'" in policy
     assert fetch(console.url + 'v1/clients')[0] == 404
 
 
-def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere():
-    text = CONSOLE.read_text(encoding='utf-8')
-    assert ' src=' not in text and '<link' not in text and 'import(' not in text
+def test_the_household_page_is_installed_too(platform, console):
+    status, headers, body = fetch(console.url + 'home')
+    meta = f'<meta name="cloudyfami-platform" content="{platform.url}">'.encode()
+    assert status == 200 and body == page_bytes(HOME).replace(b'<head>', b'<head>\n' + meta, 1)
+    assert f'connect-src {platform.url};' in headers['Content-Security-Policy']
+
+
+@pytest.mark.parametrize('source', [CONSOLE, HOME])
+def test_each_page_is_one_file_with_the_shared_code_put_in(source):
+    served = page_bytes(source).decode('utf-8')
+    assert '/*{{CLIENT}}*/' not in served and CLIENT.read_text(encoding='utf-8') in served
+    assert served.count('async function sealBody(') == 1
+
+
+@pytest.mark.parametrize('source', [CONSOLE, HOME])
+def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere(source):
+    text = page_bytes(source).decode('utf-8')
+    for where in ('<script src', '<img src', '<iframe', '<link', 'import('):
+        assert where not in text
 
 
 @pytest.mark.parametrize('url', ['javascript:alert(1)', 'file:///etc/passwd', 'https://', 'https://p.example/?x=1',
@@ -78,7 +94,7 @@ def test_the_platform_origin_is_lower_case_and_keeps_its_port_and_path():
 
 def test_what_the_browser_keeps_is_kept_per_platform():
     """One local console site may talk to several platforms; none may get another's token or keys."""
-    text = CONSOLE.read_text(encoding='utf-8')
+    text = page_bytes(CONSOLE).decode('utf-8') + page_bytes(HOME).decode('utf-8')
     for key in ('cloudyfami-keys', 'cloudyfami-pins', 'cloudyfami-acked', 'cloudyfami-me', 'cloudyfami-token'):
         assert f"'{key}'" not in text and f'`{key}:' not in text and f'`{key}${{STORE}}' in text
     assert '${STORE}:' not in text  # a name may hold ':', never '/'

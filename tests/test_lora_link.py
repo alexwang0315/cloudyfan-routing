@@ -236,3 +236,38 @@ def test_a_message_the_receiver_does_not_keep_leaves_room_for_the_next_copy():
     a.link.send(real, channel.now)
     channel.run_until_idle()
     assert [envelope.body for envelope in kept] == [b'fake', b'real']
+
+
+def test_between_bases_only_a_message_a_known_base_signed_is_taken():
+    """#110: a copy signed by no base, or by a key no base knows, does not take the real message's id."""
+    from cloudyfami_portal import receipt as receipts
+
+    sender_key, stranger_key = receipts.new_key(), receipts.new_key()
+    trusted = [receipts.public_bytes(sender_key)]
+    a, b, mallory = Endpoint('基地-甲'), Endpoint('基地-乙'), Endpoint('mallory')
+    a.link.signing_key = sender_key
+    b.link.trusted_keys = trusted
+    channel = Channel([a.link, b.link, mallory.link], LossyAir(random.Random(1)))
+    real = Envelope.new('基地-甲', '乙', '真的')
+    for key in (None, stranger_key):
+        mallory.link.signing_key = key
+        mallory.link.send(Envelope(real.message_id, '基地-甲', '乙', real.created_at, Kind.TEXT, b'fake'), channel.now)
+        channel.run(60)
+    assert b.received == []
+    a.link.send(real, channel.now)
+    channel.run_until_idle()
+    assert b.received == [real] and a.delivered == [real]
+    receipt = Envelope.new('乙', '基地-甲', bytes(16), Kind.RECEIPT)
+    mallory.link.send(receipt, channel.now)
+    channel.run_until_idle()
+    assert b.received[-1] == receipt
+
+
+def test_the_signature_counts_against_the_lora_size_limit():
+    from cloudyfami_portal import receipt as receipts
+
+    link = LoRaLink('基地-甲', policy=LinkPolicy(max_message_bytes=200), signing_key=receipts.new_key())
+    overhead = 1 + len(Envelope.new('基地-甲', '乙', b'').to_compact(limit=None))
+    assert link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead - 64)))
+    assert not link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead - 63)))
+    assert link.accepts(Envelope.new('基地-甲', '乙', b'x' * (200 - overhead), Kind.RECEIPT))

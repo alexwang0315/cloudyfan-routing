@@ -775,15 +775,16 @@ def test_forged_receipts_and_refusals_are_dropped_and_change_nothing(tmp_path):
 
 
 def test_a_copy_overheard_and_resent_as_a_file_cannot_get_the_real_hca_signal_refused(tmp_path, nets):
-    """#109 review: an attacker hears an HCA signal's id and sends a file under it ahead of the real one.
-    carol's base rightly refuses that copy, but the refusal names the copy, so the signal is not failed,
-    and carol's base still takes the real signal when it comes."""
+    """#109 review: a base gone bad (it signs with a base's key, so LoRa takes it, #110) hears an HCA
+    signal's id and sends a file under it ahead of the real one. carol's base rightly refuses that copy,
+    but the refusal names the copy, so the signal is not failed, and carol's base still takes the real
+    signal when it comes."""
     net = nets(tmp_path, bases=['甲基地', '丙基地'], edges=[], homes={'hca': '甲基地', 'carol': '丙基地'},
                serve_bases=True)
     net.at_base['甲基地'].registry.set('hca', hca=True)
     net.bases['丙基地'].registry.replace_cloud_copy([Party('hca', HOUSEHOLD, hca=True)], set())
     signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
-    attacker = LoRaLink('mallory')
+    attacker = LoRaLink('mallory', signing_key=net.signing_keys['甲基地'])
     net.channel.links.append(attacker)
     net.channel.neighbors.update({'mallory': {'丙基地'}, '甲基地': {'丙基地'}, '丙基地': {'甲基地'}})
     attacker.send(Envelope(signal.message_id, 'hca', 'carol', signal.created_at, Kind.FILE, b'x'), 0, hops=3)
@@ -795,11 +796,11 @@ def test_a_copy_overheard_and_resent_as_a_file_cannot_get_the_real_hca_signal_re
     assert not any(entry['event'] == 'refused by recipient' for entry in net.history)
 
 
-@pytest.mark.parametrize('copy', ['a file in the hca\'s name', 'in the name of a client of 乙基地', 'with one hop left'])
+@pytest.mark.parametrize('copy', ['a file in the hca\'s name', 'in the name of a client of 乙基地', 'with one hop left',
+                                  'from someone carol\'s base does not know'])
 def test_a_copy_slipped_to_a_base_on_the_way_does_not_block_the_real_signal(tmp_path, nets, copy):
-    """#109 reviews: someone hears the signal's id and gets a copy of their own to 乙基地 first. Whether 乙基地
-    drops it or carries it until carol's base refuses it, the real signal still gets through. (A copy no
-    base refuses for certain can still hold the id until it gives up: see docs/base.md.)"""
+    """#109 reviews and #110: someone without a base's key hears the signal's id and gets a copy of their
+    own to 乙基地 first. 乙基地 does not take it, so the real signal gets through, whatever the copy says."""
     net = nets(tmp_path, bases=['甲基地', '乙基地', '丙基地'], edges=[('甲基地', '乙基地'), ('乙基地', '丙基地')],
                homes={'hca': '甲基地', 'eve': '乙基地', 'carol': '丙基地'}, serve_bases=True,
                policy=DeliveryPolicy(ack_timeout=10, max_attempts=3))
@@ -808,7 +809,8 @@ def test_a_copy_slipped_to_a_base_on_the_way_does_not_block_the_real_signal(tmp_
     signal = Envelope.new('hca', 'carol', b'\x01', Kind.SIGNAL)
     sender, kind, hops = {'a file in the hca\'s name': ('hca', Kind.FILE, 3),
                           'in the name of a client of 乙基地': ('eve', Kind.SIGNAL, 3),
-                          'with one hop left': ('hca', Kind.SIGNAL, 1)}[copy]
+                          'with one hop left': ('hca', Kind.SIGNAL, 1),
+                          'from someone carol\'s base does not know': ('zed', Kind.SIGNAL, 3)}[copy]
     attacker = LoRaLink('mallory')
     net.channel.links.append(attacker)
     net.channel.neighbors['mallory'] = {'乙基地'}

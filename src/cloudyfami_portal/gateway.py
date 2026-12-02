@@ -45,6 +45,10 @@ can mark a message delivered or refused. For a recipient its [homes] does not li
 key for may sign. Over LoRa, a research base and a normal one keep to
 networks of their own (see `lora_link`).
 
+Every message a base puts on LoRa is signed with the same key, and a base takes from the air only
+what a base in `base_keys` signed (#110, see `lora_link`): someone transmitting without a base's key
+cannot hold up a message by sending a copy of their own under its id.
+
 Everything here is tried in the LoRa simulation only; no radio is used.
 """
 import threading
@@ -213,6 +217,9 @@ class Base:
         if lora is not None:
             lora.on_message = self._from_lora
             lora.network = RESEARCH_NETWORK if self.research else GENERAL_NETWORK
+            # Messages over LoRa are signed by the base that transmits them, and taken only from bases (#110).
+            lora.signing_key = self._signing_key
+            lora.trusted_keys = (self.public_key, *config.base_keys.values())
         self._to_forget.extend(item for item in relay.settled()
                                if not self.is_local(item[1]) and not self.is_local(item[2]))
 

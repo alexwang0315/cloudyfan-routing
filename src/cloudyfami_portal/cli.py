@@ -555,14 +555,14 @@ def cmd_console(args):
     from .console_server import ConsoleServer, PlatformUrlError, platform_origin
 
     try:
-        platform_origin(args.platform)
+        origin = platform_origin(args.platform)
     except PlatformUrlError as error:
         raise SettingsError(str(error)) from error
     try:
         server = ConsoleServer(args.platform, port=args.port)
     except OSError as error:
         raise SettingsError(f'cannot listen on 127.0.0.1:{args.port}: {error}') from error
-    print(f'主控台：{server.url}（頁面來自這台電腦安裝的程式，只連 {args.platform}）', flush=True)
+    print(f'主控台：{server.url}（頁面來自這台電腦安裝的程式，只連 {origin}）', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

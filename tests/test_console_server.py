@@ -60,7 +60,9 @@ def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere():
 @pytest.mark.parametrize('url', ['javascript:alert(1)', 'file:///etc/passwd', 'https://', 'https://p.example/?x=1',
                                  'https://user:pw@p.example', 'https://p.example/#x', 'https://p.example/a"><script',
                                  'https://p.example script-src https://evil', 'https://p.example;script-src *',
-                                 'https://p.example:abc', 'https://p.example:99999', "https://p.example/a'b"])
+                                 'https://p.example:abc', 'https://p.example:99999', "https://p.example/a'b",
+                                 'https://[::1', 'https://h:²', 'https://h:٨٠', 'https://h:８０', 'http://[::1]:8790',
+                                 'https://bücher.de', 'https://h%2e:1'])
 def test_only_a_plain_http_or_https_platform_url_is_taken(url):
     """The origin goes into the page's Content-Security-Policy, and the URL into the page."""
     with pytest.raises(PlatformUrlError):
@@ -69,7 +71,8 @@ def test_only_a_plain_http_or_https_platform_url_is_taken(url):
 
 def test_the_platform_origin_is_lower_case_and_keeps_its_port_and_path():
     assert platform_origin('HTTPS://P.Example:8443/relay/') == 'https://p.example:8443'
-    assert platform_origin('http://[::1]:8790') == 'http://[::1]:8790'
+    assert platform_origin('https://p.example:443') == 'https://p.example'
+    assert platform_origin('http://p.example:080') == 'http://p.example'
     assert b'content="https://p.example:8443/relay"' in page('https://P.example:8443/relay/')
 
 
@@ -78,6 +81,7 @@ def test_what_the_browser_keeps_is_kept_per_platform():
     text = CONSOLE.read_text(encoding='utf-8')
     for key in ('cloudyfami-keys', 'cloudyfami-pins', 'cloudyfami-acked', 'cloudyfami-me', 'cloudyfami-token'):
         assert f"'{key}'" not in text and f'`{key}:' not in text and f'`{key}${{STORE}}' in text
+    assert '${STORE}:' not in text  # a name may hold ':', never '/'
 
 
 @pytest.mark.parametrize('origin, allowed', [

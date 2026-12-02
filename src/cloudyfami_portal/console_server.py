@@ -24,26 +24,29 @@ class PlatformUrlError(ValueError):
     pass
 
 
-_HOST = re.compile(r'[a-z0-9.-]+|\[[0-9a-f:.]+\]')
+_HOST = re.compile(r'[a-z0-9.-]+')
+_PORT = re.compile(r'[0-9]{1,5}')
 _PATH = re.compile(r"[A-Za-z0-9._~/%-]*")
 
 
 def platform_origin(url):
     """The platform's origin (scheme, host and port, lower case), from its URL; refuses anything but
-    plain http(s), since the origin goes into the page's Content-Security-Policy."""
-    refused = PlatformUrlError(f'the platform URL must be http:// or https://, a host, an optional port and '
-                               f'path, and nothing else: {url!r}')
-    parts = parse.urlsplit(url)
-    host = parts.netloc.rsplit('@', 1)[-1].lower()
-    if ':' in host and not host.endswith(']'):
-        host, _, port = host.rpartition(':')
-    else:
-        port = ''
-    if parts.scheme not in ('http', 'https') or parts.query or parts.fragment or '@' in parts.netloc \
-            or not _HOST.fullmatch(host) or not _PATH.fullmatch(parts.path) \
-            or (port and not (port.isdigit() and 0 < int(port) < 65536)):
+    plain http(s), since the origin goes into the page's Content-Security-Policy. A host is a name or an
+    IPv4 address: a Content-Security-Policy cannot name an IPv6 one. The port is left out when it is the
+    scheme's own, as browsers do."""
+    refused = PlatformUrlError(f'the platform URL must be http:// or https://, a host name or IPv4 address, an '
+                               f'optional port and path, and nothing else: {url!r}')
+    try:
+        parts = parse.urlsplit(url)
+    except ValueError as error:
+        raise refused from error
+    host, _, port = parts.netloc.lower().partition(':')
+    if parts.scheme not in ('http', 'https') or parts.query or parts.fragment or not _HOST.fullmatch(host) \
+            or not _PATH.fullmatch(parts.path) or (port and not (_PORT.fullmatch(port) and 0 < int(port) < 65536)):
         raise refused
-    return f'{parts.scheme}://{host}' + (f':{port}' if port else '')
+    if port and int(port) == {'http': 80, 'https': 443}[parts.scheme]:
+        port = ''
+    return f'{parts.scheme}://{host}' + (f':{int(port)}' if port else '')
 
 
 def page(platform):

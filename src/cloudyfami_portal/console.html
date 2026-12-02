@@ -384,8 +384,8 @@ async function showMyKey() {
 // Peer keys are pinned whole the first time they are used (trust on first use), per name on this device,
 // as hex like keys.py. Pins saved before that hold the 8-byte fingerprint; their own key upgrades them.
 const pinnedFp = (pinned) => pinned.length === 64 ? displayFp(unhex(pinned)) : showFp(pinned);
-function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins${STORE}:${me}`) || '{}'); } catch (_) { return {}; } }
-function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins${STORE}:${me}`, JSON.stringify(value)); } catch (_) {} }
+function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins${STORE}/${me}`) || '{}'); } catch (_) { return {}; } }
+function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins${STORE}/${me}`, JSON.stringify(value)); } catch (_) {} }
 const peerKeys = new Map();
 // peer -> { hca, at }. "Not an HCA" is looked up again after a minute, as in PortalClient.
 const peerIsHca = new Map();
@@ -859,11 +859,11 @@ let generation = 0;
 const shown = new Map();
 const refusedCards = new Map();
 function ackedSet(name) {
-  try { return new Set(JSON.parse(localStorage.getItem(`cloudyfami-acked${STORE}:${name}`) || '[]')); } catch (_) { return new Set(); }
+  try { return new Set(JSON.parse(localStorage.getItem(`cloudyfami-acked${STORE}/${name}`) || '[]')); } catch (_) { return new Set(); }
 }
 function remember(name, id) {
   const ids = [...ackedSet(name), id].slice(-500);
-  try { localStorage.setItem(`cloudyfami-acked${STORE}:${name}`, JSON.stringify(ids)); } catch (_) {}
+  try { localStorage.setItem(`cloudyfami-acked${STORE}/${name}`, JSON.stringify(ids)); } catch (_) {}
 }
 async function ack(name, message, card) {
   await api('POST', `/v1/inbox/${path(name)}/${message.id}/ack`, {});

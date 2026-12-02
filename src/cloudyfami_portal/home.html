@@ -243,7 +243,9 @@ async function loadPeople() {
   const listing = await api('GET', `/v1/contacts/${path(me)}`);
   const services = listing.contacts.filter((item) => item.reason === 'service').map((item) => item.name);
   asking = services.includes('mrc') ? 'mrc' : services[0] || '';
-  people = listing.contacts.filter((item) => item.reason !== 'service');
+  // Compute workers only answer questions (docs/compute.md names them `<base>-compute`); a plain message to one
+  // is acknowledged and dropped, so they are asked through 問問題 and never offered as someone to write to.
+  people = listing.contacts.filter((item) => item.reason !== 'service' && !item.name.endsWith('-compute'));
   $('#household').textContent = listing.household ? `你屬於「${listing.household}」。同一戶的人可以直接互傳。` : '你還沒有加入任何一戶。';
   const options = (select, list) => {
     const was = select.value;

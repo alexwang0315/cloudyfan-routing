@@ -154,3 +154,10 @@ def test_the_household_page_speaks_without_the_platform_s_words():
     words = visible + ''.join(a + b for a, b in strings)
     for jargon in ('憑證', '金鑰', '指紋', '回條', '客戶端', 'MRC', 'Scout', '密文', '雜湊'):
         assert jargon not in words, jargon
+
+
+def test_the_household_page_offers_no_compute_worker_to_write_to():
+    """A plain message to scout-compute was acknowledged and dropped without a word (2026-12-02)."""
+    from cloudyfami_portal.http_link import HOME
+    page = HOME.read_text(encoding='utf-8')
+    assert "item.reason !== 'service' && !item.name.endsWith('-compute')" in page

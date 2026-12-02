@@ -109,8 +109,8 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
           <option value="local">只用家裡的模型</option>
           <option value="cloud">偏好雲端模型</option>
         </select>
-        <label for="askCost">這一題最多花多少美元（0 = 只用免費模型）</label>
-        <input type="text" id="askCost" value="0" inputmode="decimal" autocomplete="off">
+        <label for="askCost">這一題最多花多少美元（預設 0.05，夠雲端模型回答；0 = 只用免費模型）</label>
+        <input type="text" id="askCost" value="0.05" inputmode="decimal" autocomplete="off">
         <label style="display:flex;gap:6px;align-items:center;color:var(--ink);margin-top:10px">
           <input type="checkbox" id="askCare"> 這是照護資料（只能在家裡算）</label>
       </div>

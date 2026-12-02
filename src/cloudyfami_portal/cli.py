@@ -585,12 +585,13 @@ def cmd_serve(args):
                                 args.max_attempts or DeliveryPolicy.max_attempts, args.ttl)
     from .console_server import PlatformUrlError, platform_origin
 
-    for origin in args.console_origin:
+    for at, origin in enumerate(args.console_origin):
         try:
-            if platform_origin(origin) != origin:
+            if platform_origin(origin) != origin.lower():
                 raise PlatformUrlError(f'{origin!r} is not an origin: write scheme://host[:port], nothing after it')
         except PlatformUrlError as error:
             raise SettingsError(f'--console-origin: {error}') from error
+        args.console_origin[at] = origin.lower()  # browsers send origins in lower case
     retention = args.retention_days * 86400
     if retention and retention < policy.ttl:
         raise SettingsError(f'--retention-days must be 0 (keep everything) or at least the time to live '

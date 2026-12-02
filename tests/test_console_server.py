@@ -58,14 +58,26 @@ def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere():
 
 
 @pytest.mark.parametrize('url', ['javascript:alert(1)', 'file:///etc/passwd', 'https://', 'https://p.example/?x=1',
-                                 'https://user:pw@p.example', 'https://p.example/#x'])
+                                 'https://user:pw@p.example', 'https://p.example/#x', 'https://p.example/a"><script',
+                                 'https://p.example script-src https://evil', 'https://p.example;script-src *',
+                                 'https://p.example:abc', 'https://p.example:99999', "https://p.example/a'b"])
 def test_only_a_plain_http_or_https_platform_url_is_taken(url):
+    """The origin goes into the page's Content-Security-Policy, and the URL into the page."""
     with pytest.raises(PlatformUrlError):
         platform_origin(url)
 
 
-def test_the_platform_url_is_escaped_into_the_page():
-    assert b'content="https://p.example/a&quot;&gt;&lt;script"' in page('https://p.example/a"><script')
+def test_the_platform_origin_is_lower_case_and_keeps_its_port_and_path():
+    assert platform_origin('HTTPS://P.Example:8443/relay/') == 'https://p.example:8443'
+    assert platform_origin('http://[::1]:8790') == 'http://[::1]:8790'
+    assert b'content="https://p.example:8443/relay"' in page('https://P.example:8443/relay/')
+
+
+def test_what_the_browser_keeps_is_kept_per_platform():
+    """One local console site may talk to several platforms; none may get another's token or keys."""
+    text = CONSOLE.read_text(encoding='utf-8')
+    for key in ('cloudyfami-keys', 'cloudyfami-pins', 'cloudyfami-acked', 'cloudyfami-me', 'cloudyfami-token'):
+        assert f"'{key}'" not in text and f'`{key}:' not in text and f'`{key}${{STORE}}' in text
 
 
 @pytest.mark.parametrize('origin, allowed', [
@@ -87,6 +99,19 @@ def test_the_platform_lets_only_the_local_console_and_named_origins_call_across_
     assert 'Origin' in headers['Vary']
 
 
+def test_a_malformed_preflight_is_answered_and_does_not_break_the_platform(platform):
+    import http.client
+
+    connection = http.client.HTTPConnection(platform.url.removeprefix('http://'))
+    connection.putrequest('OPTIONS', '/v1/clients')
+    connection.putheader('Origin', 'http://127.0.0.1:8791')
+    connection.putheader('Content-Length', 'abc')
+    connection.endheaders()
+    assert connection.getresponse().status == 400
+    connection.close()
+    assert fetch(platform.url + '/health')[0] == 200
+
+
 def test_a_call_across_sites_still_needs_a_token_and_the_platforms_own_page_is_not_shared(platform):
     status, headers, _ = fetch(platform.url + '/v1/clients', headers={'Origin': 'http://127.0.0.1:8791'})
     assert status == 401
@@ -102,5 +127,5 @@ def test_the_console_command_refuses_a_bad_platform_url_and_serve_a_bad_origin(t
     refused = run('console', '--platform', 'javascript:alert(1)', '--port', str(free_port()))
     assert refused.returncode != 0 and 'platform URL' in refused.stderr and 'Traceback' not in refused.stderr
     refused = run('serve', '--db', str(tmp_path / 'p.sqlite3'), '--port', str(free_port()),
-                  '--console-origin', 'https://console.example/')
+                  '--console-origin', 'https://console.example/x')
     assert refused.returncode != 0 and '--console-origin' in refused.stderr and 'Traceback' not in refused.stderr

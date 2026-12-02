@@ -11,6 +11,7 @@ serves it at http://127.0.0.1:8791/. The browser treats 127.0.0.1 as a secure or
 needs. The platform lets loopback origins call it across sites (CORS, see `http_link`).
 """
 import html
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import parse
 
@@ -23,19 +24,33 @@ class PlatformUrlError(ValueError):
     pass
 
 
+_HOST = re.compile(r'[a-z0-9.-]+|\[[0-9a-f:.]+\]')
+_PATH = re.compile(r"[A-Za-z0-9._~/%-]*")
+
+
 def platform_origin(url):
-    """The platform's origin (scheme, host and port), from its URL; refuses anything but http(s)."""
+    """The platform's origin (scheme, host and port, lower case), from its URL; refuses anything but
+    plain http(s), since the origin goes into the page's Content-Security-Policy."""
+    refused = PlatformUrlError(f'the platform URL must be http:// or https://, a host, an optional port and '
+                               f'path, and nothing else: {url!r}')
     parts = parse.urlsplit(url)
-    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.query or parts.fragment \
-            or parts.username or parts.password:
-        raise PlatformUrlError(f'the platform URL must be http:// or https:// with a host and nothing after '
-                               f'its path: {url!r}')
-    return f'{parts.scheme}://{parts.netloc}'
+    host = parts.netloc.rsplit('@', 1)[-1].lower()
+    if ':' in host and not host.endswith(']'):
+        host, _, port = host.rpartition(':')
+    else:
+        port = ''
+    if parts.scheme not in ('http', 'https') or parts.query or parts.fragment or '@' in parts.netloc \
+            or not _HOST.fullmatch(host) or not _PATH.fullmatch(parts.path) \
+            or (port and not (port.isdigit() and 0 < int(port) < 65536)):
+        raise refused
+    return f'{parts.scheme}://{host}' + (f':{port}' if port else '')
 
 
 def page(platform):
     """The installed console, told to talk to `platform`."""
-    meta = f'<meta name="cloudyfami-platform" content="{html.escape(platform.rstrip("/"), quote=True)}">'
+    parts = parse.urlsplit(platform)
+    url = platform_origin(platform) + parts.path.rstrip('/')
+    meta = f'<meta name="cloudyfami-platform" content="{html.escape(url, quote=True)}">'
     return CONSOLE.read_bytes().replace(b'<head>', b'<head>\n' + meta.encode('utf-8'), 1)
 
 

@@ -165,14 +165,20 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
 
         def do_OPTIONS(self):
             """A browser's preflight before a cross-site call from the console."""
-            self._read_body()
+            try:
+                self._read_body()
+            except BadRequest:
+                self.close_connection = True
+                self.send_response(400)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             self.send_response(204)
             self._cors()
             if allowed_origin(self.headers.get('Origin')):
                 self.send_header('Access-Control-Allow-Methods', CORS_METHODS)
                 self.send_header('Access-Control-Allow-Headers', CORS_HEADERS)
                 self.send_header('Access-Control-Max-Age', '600')
-            self.send_header('Content-Length', '0')
             self.end_headers()
 
         def do_GET(self):

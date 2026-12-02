@@ -874,6 +874,18 @@ def test_a_forged_receipt_does_not_take_the_id_of_the_real_one(tmp_path):
         relay.close()
 
 
+def test_a_genuine_receipt_has_one_id_only():
+    """#110 second review: its time is signed, so a new time with the id worked out again does not verify."""
+    key = receipts.new_key()
+    genuine = _receipt(key, Envelope.new('alice', 'carol', '給 carol'))
+    public = [receipts.public_bytes(key)]
+    assert receipts.read(genuine, public, research=False) is not None
+    for created_at in (genuine.created_at + 1, 0, 2**32 - 1):
+        moved = Envelope(receipts.receipt_id(created_at, genuine.body), genuine.sender, genuine.recipient, created_at,
+                         Kind.RECEIPT, genuine.body)
+        assert receipts.read(moved, public, research=False) is None
+
+
 @pytest.mark.parametrize('at', ['乙基地', '丙基地'])
 def test_a_genuine_receipt_sent_again_under_a_messages_id_does_not_take_it(tmp_path, nets, at):
     """#110 review: someone without any key overhears a genuine receipt, here for another household, and

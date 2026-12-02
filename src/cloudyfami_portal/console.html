@@ -350,22 +350,55 @@ function keyRequest(db, mode, work) {
     request.onerror = () => reject(request.error);
   });
 }
+// The key is kept as bytes in two places, IndexedDB and localStorage. iPhone browsers did not keep a
+// CryptoKey stored in IndexedDB across a reload (2026-12-02), which gave the phone a new key every time
+// and made every peer refuse it. In use the private key is imported non-extractable.
+const keySlot = (name) => `cloudyfami-key${STORE}/${name}`;
+function importPrivate(pkcs8) {
+  return crypto.subtle.importKey('pkcs8', pkcs8, { name: 'X25519' }, false, ['deriveBits']);
+}
+async function loadKey(name) {
+  let record = null;
+  try {
+    const found = await keyRequest(await keyDb(), 'readonly', (store) => store.get(name));
+    if (found && found.privateKey && found.publicKey) {  // a CryptoKey pair saved by an earlier version
+      return { privateKey: found.privateKey, publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', found.publicKey)) };
+    }
+    if (found && found.pkcs8 && found.publicRaw) record = { pkcs8: new Uint8Array(found.pkcs8), publicRaw: new Uint8Array(found.publicRaw) };
+  } catch (_) { /* fall through to localStorage */ }
+  if (!record) {
+    try {
+      const text = JSON.parse(localStorage.getItem(keySlot(name)) || 'null');
+      if (text) record = { pkcs8: fromBase64(text.pkcs8), publicRaw: fromBase64(text.publicRaw) };
+    } catch (_) { /* no usable copy */ }
+  }
+  if (!record) return null;
+  try { return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw }; } catch (_) { return null; }
+}
+async function saveKey(name, record) {
+  let kept = false;
+  try { await keyRequest(await keyDb(), 'readwrite', (store) => store.put(record, name)); kept = true; } catch (_) { /* try the other place */ }
+  try {
+    localStorage.setItem(keySlot(name), JSON.stringify({ pkcs8: toBase64(record.pkcs8), publicRaw: toBase64(record.publicRaw) }));
+    kept = true;
+  } catch (_) { /* IndexedDB may still have it */ }
+  if (!kept) throw new Error('這個瀏覽器不讓網頁保存金鑰');
+}
 const freshKeys = new Set();  // names whose key was generated in this page load
 const identities = new Map();  // name -> promise of { privateKey, publicRaw, publishedWith }
 function myIdentity(name) {
   if (!identities.has(name)) {
     identities.set(name, (async () => {
-      const db = await keyDb();
-      let pair = await keyRequest(db, 'readonly', (store) => store.get(name));
-      if (!pair) {
-        pair = await crypto.subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
-        await keyRequest(db, 'readwrite', (store) => store.put(pair, name));
-        freshKeys.add(name);
-        // Ask the browser not to evict this site's storage; losing the key means every peer must re-trust.
-        try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
-      }
-      return { privateKey: pair.privateKey, publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)),
-        publishedWith: null };
+      const saved = await loadKey(name);
+      if (saved) return { ...saved, publishedWith: null };
+      const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+      const record = { pkcs8: new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)),
+        publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)) };
+      await saveKey(name, record);
+      freshKeys.add(name);
+      // Ask the browser not to evict this site's storage; losing the key means every peer must re-trust.
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
+      return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, publishedWith: null };
     })());
   }
   return identities.get(name);

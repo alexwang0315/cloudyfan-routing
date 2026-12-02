@@ -81,7 +81,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
   </div>
 
   <div id="app" hidden>
-    <div data-tab="messages">
+    <div data-tab="messages" hidden>
       <section>
         <label for="to" style="margin-top:0">傳給</label>
         <select id="to"></select>
@@ -98,7 +98,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       <p id="empty" class="muted">還沒有訊息。收到的與傳出的訊息都會出現在這裡。</p>
     </div>
 
-    <div data-tab="ask" hidden>
+    <div data-tab="ask">
       <section>
         <h2>問問題</h2>
         <p class="muted" style="margin:0">Cloudyfami 會找合適的 AI 回答你。</p>
@@ -155,8 +155,8 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
 </main>
 
 <nav id="nav" hidden>
-  <button data-go="messages" class="on">訊息<span id="unread" class="dot" hidden></span></button>
-  <button data-go="ask">問問題</button>
+  <button data-go="ask" class="on">問問題</button>
+  <button data-go="messages">訊息<span id="unread" class="dot" hidden></span></button>
   <button data-go="family">家人</button>
   <button data-go="device">我的手機</button>
 </nav>
@@ -532,7 +532,7 @@ async function start() {
   $('#app').hidden = false;
   $('#nav').hidden = false;
   $('#who').textContent = me;
-  show('messages');
+  show('ask');  // the user's choice (2026-12-02): asking comes first, messages after
   // The key is settled (and a moved device noticed) before anything publishes it.
   for (;;) {
     try { await startIdentity(); break; } catch (error) {

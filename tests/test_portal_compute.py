@@ -822,3 +822,45 @@ def test_config_files_take_roles_or_the_old_tiers(tmp_path):
     assert [m.role for m in legacy.cloud] == ['open_first', 'low'] and legacy.route == 'open_first'
     assert [m.role for m in current.cloud] == ['open_first', 'advisor'] and current.route == 'advisor_first'
     assert current.cloud[0].stand_in and [m.address for m in current.catalog] == [FREE.address]
+
+
+# ---- 費用不明的呼叫以上限計，不停掉全部付費派工（#112） ----
+
+def test_an_unknown_cost_call_is_counted_at_its_worst_case_and_paid_work_goes_on(tmp_path):
+    calls = []
+
+    def flaky(request):
+        calls.append(json.loads(request.read())['model'])
+        if len(calls) == 1:
+            raise httpx.ReadError('connection dropped mid-response')
+        return httpx.Response(200, json={
+            'type': 'message', 'id': f'msg_{len(calls)}', 'model': 'claude-haiku-5-5', 'stop_reason': 'end_turn',
+            'content': [{'type': 'text', 'text': '雲端答'}], 'usage': {'input_tokens': 100, 'output_tokens': 50}})
+
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter',
+                            transports={'anthropic': httpx.MockTransport(flaky), 'openrouter': Cloud().transports()['openrouter']})
+    request = compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0)
+    first = service.handle(request, SimpleNamespace(id='0a' * 16))
+    assert first.status == 'error'
+    spent, unknown, pending = service._spent()
+    assert unknown == 1 and pending == HAIKU.ceiling(request) and spent == pending
+    second = service.handle(request, SimpleNamespace(id='0b' * 16))
+    assert second.status == 'ok' and len(calls) == 2, second.reason
+    reply = service.settings_reply({'v': 1, 'action': 'get'}, SimpleNamespace(id='0c' * 16, sender='家人'))
+    assert reply['unknown_calls'] == 1 and Decimal(reply['unknown_worst_usd']) == pending
+
+
+def test_an_unknown_cost_call_without_a_known_price_still_stops_paid_work(tmp_path):
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', transports=Cloud().transports())
+    calls = tmp_path / 'mrc' / 'calls' / 'mystery'
+    calls.mkdir(parents=True)
+    (calls / 'intent.json').write_text(json.dumps({'call_id': 'mystery', 'url': 'https://openrouter.ai/api/v1/chat/completions',
+                                                   'payload': {'model': 'openrouter:gone/model', 'max_tokens': 16,
+                                                               'messages': [{'role': 'user', 'content': 'x'}]}}))
+    (calls / 'response.json').write_text(json.dumps({'call_id': 'mystery', 'http_status': None, 'raw': None,
+                                                     'error': 'transport_failure'}))
+    reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0),
+                           SimpleNamespace(id='0d' * 16))
+    assert reply.status == 'refused' and '算不出上限' in reply.reason

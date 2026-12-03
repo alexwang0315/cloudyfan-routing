@@ -423,6 +423,7 @@ class ComputeService:
                 'reason': reason, 'can_edit': can_edit, 'settings': self.settings(),
                 'spent_usd': ledger['known_unique_cost_usd'] if ledger else '0',
                 'unknown_calls': ledger['unknown_calls'] if ledger else 0,
+                'unknown_worst_usd': self._unknown_worst() if ledger else '0',
                 'updated_at': self.updated_at, 'updated_by': self.updated_by}
 
     def _local(self):
@@ -604,17 +605,57 @@ class ComputeService:
                          'reason': '；'.join([f'{lead}，但沒有可派的池', *notes])}
 
     def _spend_blocked(self, ceiling):
-        """MRC 自己的付費總額度：已知花費＋最壞花費不得超過；有費用不明的呼叫就不再付費。"""
+        """MRC 自己的付費總額度：已花費＋這一題的最壞花費不得超過。
+
+        費用不明的呼叫（例如連線在回應途中斷掉，#112）以它的最壞花費（牌價 × 送出的訊息與輸出上限）計入已花費，
+        不再停掉全部付費派工；算不出上限的（模型不在清單、收據不完整）才停，等人核帳。"""
         if self.spend_cap_usd <= 0:
             return 'MRC 沒有付費額度（spend_cap_usd 為 0），不使用付費模型'
-        ledger = summarize(self.client)
-        if ledger['unknown_calls']:
-            return 'MRC 帳本有費用不明的呼叫，暫停付費派工直到核帳'
-        spent = Decimal(ledger['known_unique_cost_usd'])
+        spent, unknown, pending = self._spent()
+        if pending is None:
+            return 'MRC 帳本有費用不明、也算不出上限的呼叫，暫停付費派工直到核帳'
         if spent + ceiling > self.spend_cap_usd:
-            return (f'MRC 付費額度不夠：已花 US${spent}，這題最多 US${ceiling:.6f}，'
+            counted = f'（含 {unknown} 筆費用不明、以上限計 US${pending}）' if unknown else ''
+            return (f'MRC 付費額度不夠：已花 US${spent}{counted}，這題最多 US${ceiling:.6f}，'
                     f'總額度 US${self.spend_cap_usd}')
         return None
+
+    def _unknown_worst(self):
+        """設定回覆用：費用不明的呼叫以上限計的金額（字串）；算不出上限時回 None。"""
+        pending = self._spent()[2]
+        return None if pending is None else str(pending)
+
+    def _spent(self):
+        """回傳（已花費, 費用不明的筆數, 不明部分以上限計的金額）。已花費含不明部分的上限；
+        有一筆算不出上限時，第三項為 None。"""
+        ledger = summarize(self.client)
+        known = Decimal(ledger['known_unique_cost_usd'])
+        unknown = [row for row in ledger['rows'] if row['cost_unknown']]
+        if not unknown:
+            return known, 0, Decimal(0)
+        pending = Decimal(0)
+        for row in unknown:
+            try:
+                ceiling = self.intent_ceiling(json.loads(
+                    (Path(self.client.root) / 'calls' / row['call_id'] / 'intent.json').read_text()))
+            except (OSError, ValueError):
+                ceiling = None
+            if ceiling is None:
+                return known, len(unknown), None
+            pending += ceiling
+        return known + pending, len(unknown), pending
+
+    def intent_ceiling(self, intent):
+        """一筆已送出呼叫的最壞花費（牌價 × 送出的訊息與輸出上限）；模型不在清單或收據不完整時回 None。
+        也給 ``Client`` 判斷能不能放行費用不明的呼叫（``bounded_unknown``）。"""
+        try:
+            payload = intent['payload']
+            model = self._known()[payload['model']]
+            bounds = ListPriceBounds({model.address: model.price}, max_input_bytes=len(_encoded(payload['messages'])),
+                                     max_output_tokens=payload['max_tokens'])
+            return Decimal(bounds.ceiling(model.address))
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def _quality_skip(self, address):
         reason = self.quality.blocked(address)
@@ -668,7 +709,7 @@ class ComputeService:
         info = usage(record)
         cost = None if info['cost_usd'] is None else Decimal(info['cost_usd'])
         fields = {'model': model.address, 'cost_usd': float(ceiling if cost is None else cost)}
-        note = '' if cost is not None else f'實際費用未知，先以上限 US${ceiling:.6f} 計；核帳前 MRC 不再付費派工'
+        note = '' if cost is not None else f'實際費用未知，先以上限 US${ceiling:.6f} 計入已花費'
         if record.get('not_dispatched'):
             return 'error', {**fields, 'cost_usd': 0.0, 'reason': f'{model.address} 沒有送出：{record.get("error")}'}
         try:
@@ -919,8 +960,11 @@ def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrou
         openrouter = transports.get(OPENROUTER) or (httpx.HTTPTransport() if openrouter_key else _NoOpenRouter())
         http = httpx.Client(transport=VendorTransport(openrouter, vendors))
         client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
-    return ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
-                          route=route, quality_rules=quality_rules or QualityRules(), clock=clock)
+    service = ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
+                             route=route, quality_rules=quality_rules or QualityRules(), clock=clock)
+    if client is not None:
+        client.bounded_unknown = lambda intent: service.intent_ceiling(intent) is not None
+    return service
 
 
 def main(argv=None):

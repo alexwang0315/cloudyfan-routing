@@ -156,12 +156,16 @@ def rate_limit_rejection(record, requested_model, accepted_models, provider_name
 
 
 class Client(ReceiptStore):
-    def __init__(self, http, key, root: Path, *, rejection_fee_policy=None, chat_timeout_s=180):
+    def __init__(self, http, key, root: Path, *, rejection_fee_policy=None, chat_timeout_s=180,
+                 bounded_unknown=None):
         if not isinstance(key, str) or not key:
             raise ValueError("A nonempty credential must be supplied without logging it")
         super().__init__(root)
         self.http, self.key = http, key
         self.rejection_fee_policy = rejection_fee_policy
+        # 呼叫端（平台算力服務，#112）可放行費用不明、但已有回應且呼叫端能算出上限的呼叫：
+        # ``bounded_unknown(intent)`` 回傳 True 時不擋新的付費呼叫，金額由呼叫端以上限計入。預設 None＝照舊全擋。
+        self.bounded_unknown = bounded_unknown
         # 單次生成請求的等待上限；高推理強度的長答可調高（盲測用 600 秒），避免送出後才逾時留下未知費用。
         self.chat_timeout_s = chat_timeout_s
 
@@ -216,6 +220,9 @@ class Client(ReceiptStore):
             if not_dispatched(record):
                 continue
             gid = info["generation_id"]
+            if (info["cost_unknown"] or not gid) and self.bounded_unknown is not None \
+                    and self.bounded_unknown(_read(directory / "intent.json")):
+                continue
             if info["cost_unknown"] or not gid:
                 raise UnresolvedCallsError("Unknown cost or generation identity blocks a new paid request: " + directory.name)
             if gid in seen or record.get("duplicate_generation_id"):

@@ -138,10 +138,18 @@ pre { white-space: pre-wrap; word-break: break-all; font-family: var(--mono); fo
           <p id="mrcUpdated" class="muted" style="margin:6px 0 0"></p>
         </div>
       </div>
-      <label>模型</label>
-      <div class="table-wrap"><table>
-        <thead><tr><th>開啟</th><th>模型</th><th>類型</th><th>每百萬詞元價格（輸入／輸出）</th></tr></thead>
-        <tbody id="mrcModels"></tbody></table></div>
+      <div id="mrcRolesWrap" hidden>
+        <label for="mrcRoute">路徑（MRC 先問哪一格）</label>
+        <select id="mrcRoute" style="max-width:320px"></select>
+        <label>角色與模型（同一個模型可以擔任好幾格）</label>
+        <div id="mrcRoles" class="list" style="max-height:none"></div>
+      </div>
+      <div id="mrcModelsWrap">
+        <label>模型</label>
+        <div class="table-wrap"><table>
+          <thead><tr><th>開啟</th><th>模型</th><th>類型</th><th>每百萬詞元價格（輸入／輸出）</th></tr></thead>
+          <tbody id="mrcModels"></tbody></table></div>
+      </div>
       <div class="row"><button id="mrcSave">儲存</button></div>
     </div>
     <div id="mrcStatus" class="status-line"></div>
@@ -409,7 +417,8 @@ async function askCompute() {
     status.replaceChildren(chip('已回答', 'ok'));
     card.append(el('div', { class: 'text' }, reply.text || ''),
       el('div', { class: 'meta' }, chip(reply.model || '未註明模型'), el('span', {}, `花費 US$${Number(reply.cost_usd || 0).toFixed(4)}`),
-      el('span', {}, `${seconds} 秒`)));
+      el('span', {}, `${seconds} 秒`)),
+      reply.reason ? el('div', { class: 'muted' }, reply.reason) : null);
   } else {
     status.replaceChildren(chip(reply.status === 'refused' ? '不能回答' : '出錯', 'bad'));
     card.append(el('div', { class: 'text' }, reply.reason || '算力端沒有說明原因'));
@@ -448,22 +457,64 @@ function renderMrc(reply) {
   $('#mrcCloud').checked = !!settings.cloud_enabled;
   $('#mrcSpent').textContent = `US$${reply.spent_usd}` + (reply.unknown_calls ? `（另有 ${reply.unknown_calls} 次呼叫金額不明）` : '');
   $('#mrcUpdated').textContent = reply.updated_at ? `最後修改：${new Date(reply.updated_at).toLocaleString('zh-TW', { hour12: false })}，${reply.updated_by || '不明'}` : '';
+  // An MRC with roles (#119) sends five fixed slots; an older one only its model list.
+  const byRole = Array.isArray(settings.roles);
+  $('#mrcRolesWrap').hidden = !byRole;
+  $('#mrcModelsWrap').hidden = byRole;
+  if (byRole) renderRoles(settings);
   $('#mrcModels').replaceChildren(...settings.models.map((model) => {
     const box = el('input', { type: 'checkbox', 'data-address': model.address });
     box.checked = !!model.enabled;
     const price = model.kind === 'cloud' ? `US$${model.input_per_mtok}／US$${model.output_per_mtok}` : '免費';
-    const quality = model.quality || {};
-    const health = quality.state === 'blocked'
-      ? el('span', { class: 'chip bad', style: 'white-space:normal' },
-        `品質檢查未過，已暫停派工${quality.since ? `（${new Date(quality.since).toLocaleString('zh-TW', { hour12: false })} 起）` : ''}：${quality.reason || '原因不明'}`)
-      : quality.state === 'ok' ? chip('品質正常', 'ok') : '';
+    const health = healthChip(model.quality);
     return el('tr', {}, el('td', {}, box), el('td', {}, el('div', { class: 'mono' }, model.address), health),
       el('td', {}, model.kind === 'local' ? '家裡' : `雲端${model.tier ? `（${model.tier}）` : ''}`), el('td', {}, price));
   }));
   const editable = !!reply.can_edit;
-  for (const input of $('#mrcPanel').querySelectorAll('input')) input.disabled = !editable;
+  for (const input of $('#mrcPanel').querySelectorAll('input, select')) input.disabled = !editable;
   $('#mrcSave').hidden = !editable;
   return editable;
+}
+const EFFORT_NAMES = { low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };
+function healthChip(quality = {}) {
+  if (quality.state === 'blocked') {
+    return el('span', { class: 'chip bad', style: 'white-space:normal' },
+      `品質檢查未過，已暫停派工${quality.since ? `（${new Date(quality.since).toLocaleString('zh-TW', { hour12: false })} 起）` : ''}：${quality.reason || '原因不明'}`);
+  }
+  return quality.state === 'ok' ? chip('品質正常', 'ok') : '';
+}
+function renderRoles(settings) {
+  $('#mrcRoute').replaceChildren(...settings.routes.map((item) => el('option', { value: item.route }, item.label)));
+  $('#mrcRoute').value = settings.route;
+  const quality = new Map(settings.models.filter((model) => model.quality).map((model) => [model.address, model.quality]));
+  $('#mrcRoles').replaceChildren(...settings.roles.map((slot) => {
+    const box = el('input', { type: 'checkbox', 'data-role': slot.role });
+    box.checked = !!slot.enabled;
+    const pick = el('select', { 'data-role': slot.role, class: 'mono' },
+      ...(slot.address ? [] : [el('option', { value: '' }, '未指定')]),
+      ...settings.catalog.map((address) => el('option', { value: address }, address)));
+    pick.value = slot.address || '';
+    const detail = slot.address
+      ? `${EFFORT_NAMES[slot.effort] || slot.effort || '—'}強度｜US$${slot.input_per_mtok}／US$${slot.output_per_mtok}` : '';
+    pick.style.marginTop = '6px';
+    return el('div', { class: 'msg' },
+      el('label', { style: 'margin:0;display:flex;gap:8px;align-items:center;color:var(--ink);font-size:15px' }, box, slot.label,
+        slot.stand_in ? chip('暫代', 'warn') : '', healthChip(quality.get(slot.address))),
+      pick, detail ? el('div', { class: 'muted', style: 'margin-top:4px' }, `${detail}（每百萬詞元，輸入／輸出）`) : null);
+  }));
+}
+function roleChanges() {
+  const roles = {};
+  for (const slot of mrcLoaded.roles) {
+    const pick = $(`#mrcRoles select[data-role="${slot.role}"]`);
+    const box = $(`#mrcRoles input[data-role="${slot.role}"]`);
+    const change = {};
+    if (pick.value && pick.value !== slot.address) change.address = pick.value;
+    if (box.checked !== !!slot.enabled) change.enabled = box.checked;
+    if (box.checked && !pick.value) throw new Error(`「${slot.label}」還沒指定模型，不能開啟`);
+    if (Object.keys(change).length) roles[slot.role] = change;
+  }
+  return roles;
 }
 async function loadMrc() {
   mrcSay('讀取中…');
@@ -484,6 +535,12 @@ function mrcChanges() {
     if (timeout !== Number(mrcLoaded.local_timeout_s)) changes.local_timeout_s = timeout;
   }
   if ($('#mrcCloud').checked !== !!mrcLoaded.cloud_enabled) changes.cloud_enabled = $('#mrcCloud').checked;
+  if (Array.isArray(mrcLoaded.roles)) {
+    if ($('#mrcRoute').value !== mrcLoaded.route) changes.route = $('#mrcRoute').value;
+    const roles = roleChanges();
+    if (Object.keys(roles).length) changes.roles = roles;
+    return changes;
+  }
   const models = {};
   for (const box of $('#mrcModels').querySelectorAll('input[data-address]')) {
     const before = mrcLoaded.models.find((model) => model.address === box.dataset.address);

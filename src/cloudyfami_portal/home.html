@@ -53,6 +53,9 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .facts li { display: flex; gap: 8px; align-items: baseline; }
 .source { flex: none; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .source.guess { color: var(--warn); border-color: var(--warn); }
+.question { border: 2px solid var(--accent); }
+.question .options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.question .options button { flex: 1 1 40%; }
 .confirm { margin-top: 10px; padding: 10px 12px; border: 2px solid var(--warn); border-radius: 10px; }
 .msg img { display: block; max-width: 100%; border-radius: 8px; margin-top: 6px; }
 .msg a.save { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 8px 16px;
@@ -200,7 +203,11 @@ function banner(text, tone, ms = 0) {
   line.hidden = !text;
   if (ms) bannerTimer = setTimeout(() => { line.hidden = true; }, ms);
 }
-function note(target, text, tone = '') { const line = $(target); line.textContent = text; line.className = `note ${tone}`; }
+function note(target, text, tone = '') {
+  const line = typeof target === 'string' ? $(target) : target;
+  line.textContent = text;
+  line.className = `note ${tone}`;
+}
 // Plain words for what went wrong, and what to do about it.
 function plain(error, peer = '') {
   if (error.unknownPeer) return `${peer || '對方'}還沒打開過 Cloudyfami。等對方打開一次之後才能傳。`;
@@ -647,6 +654,53 @@ async function ask() {
     el('div', { class: 'meta' }, `${((Date.now() - started) / 1000).toFixed(0)} 秒`));
 }
 
+// The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
+// HCA sends no receipt for it, so the card marks itself answered. A question past its time cannot be answered.
+// Safari reads "+0800" as no date at all, so the offset gets its colon first.
+const deadline = (text) => new Date(String(text || '').replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
+function questionCard(ask, at) {
+  if (cards.has(`ask-${ask.question}`)) return;
+  const expires = deadline(ask.expires_at);
+  const open = () => !Number.isNaN(expires.getTime()) && expires > new Date();
+  const until = Number.isNaN(expires.getTime()) ? '' : `${expires.getMonth() + 1}/${expires.getDate()} `
+    + expires.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const options = el('div', { class: 'options' });
+  const extra = el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
+  const status = el('div', { class: 'note' });
+  const card = el('div', { class: 'msg question' },
+    el('div', { class: 'meta' }, '家中紀錄想問你', when(at)),
+    el('div', { class: 'text', style: 'font-size:17px' }, String(ask.layer1 || '')),
+    ...(Array.isArray(ask.reasons) ? ask.reasons : []).map((reason) => el('div', { class: 'muted' }, `根據：${reason}`)),
+    options, extra, status);
+  const close = (text, tone = '') => {
+    for (const button of options.querySelectorAll('button')) button.disabled = true;
+    extra.disabled = true;
+    note(status, text, tone);
+  };
+  for (const option of Array.isArray(ask.options) ? ask.options : []) {
+    options.append(el('button', { class: 'ghost', onclick: async (event) => {
+      if (!open()) { close('這一題已經過期了，不用回答。'); return; }
+      event.currentTarget.className = '';
+      close('送出中…');
+      const body = { type: 'cloudyfami.hca.answer', v: 1, question: String(ask.question), option, note: extra.value.trim() };
+      try {
+        await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, helpers.record, 'text', encoder.encode(JSON.stringify(body))));
+      } catch (error) {
+        for (const button of options.querySelectorAll('button')) { button.disabled = false; button.className = 'ghost'; }
+        extra.disabled = false;
+        note(status, plain(error, '家中紀錄'), 'bad');
+        return;
+      }
+      close(`你回答了：${option}`, 'ok');
+    } }, String(option)));
+  }
+  if (open()) note(status, until ? `請在 ${until} 前回答` : '');
+  else close('這一題已經過期了，不用回答。');
+  cards.set(`ask-${ask.question}`, card);
+  place(card);
+  bump();
+  banner('家中紀錄有一題想問你，在「訊息」頁。', 'ok', 8000);
+}
 function lateHca(sender, plainBytes, at) {
   const raw = new TextDecoder().decode(plainBytes);
   let reply = null;
@@ -659,6 +713,7 @@ function lateHca(sender, plainBytes, at) {
     return;
   }
   if (reply && reply.type === 'cloudyfami.hca.request') return;  // an errand the home record handed the assistant
+  if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { questionCard(reply, at); return; }
   const card = el('div', { class: 'msg' }, el('div', { class: 'meta' }, `${shownName(sender)} 傳來`, when(at)),
     reply && Array.isArray(reply.facts) ? factsBlock(reply) : el('div', { class: 'text' }, raw));
   cards.set(`late-${at}-${sender}`, card);

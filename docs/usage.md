@@ -145,7 +145,8 @@ python3 -m cloudyfami_portal listen --exec 'python3 -m cloudyfami_portal send "$
 - 家裡的助理照 hca-agent 的格式收發：送 `cloudyfami.hca.request`，回覆 `cloudyfami.hca.reply` 顯示進度與結果；回覆帶 `confirm` 時顯示「家裡的助理想要：…」與「同意／不要」，按下送 `cloudyfami.hca.confirmed`，再等它做完的回覆。
 - 家中紀錄的回答 `{"facts":[…],"note":…}` 每項事實前標來源（感測、人的陳述、推測；推測另外標色）。
 - 兩者每回合可能要幾分鐘，最多等 15 分鐘；頁面重新整理或等太久後才到的回覆，平台重新交付時出現在「問問題」（助理）或「訊息」（家中紀錄主動傳來的）。
-- HCA 不出現在「傳給」與家人清單。提問與回答（`cloudyfami.hca.ask`／`answer`）HCA 那端還沒送，尚未做。
+- HCA 不出現在「傳給」與家人清單。
+- 家中紀錄主動問你（`cloudyfami.hca.ask`）時，「訊息」頁出現一張提問卡：一句問題、引用的紀錄原文、選項按鈕（最後兩個固定是「不知道」「不是我」）、可選的補充欄。按下選項送 `cloudyfami.hca.answer`（題號、選項、補充）給家中紀錄；HCA 不回確認，卡片自己標成「你回答了：…」。過期的題目灰掉不能答。期限的時區寫成 `+0800` 時先補成 `+08:00`，iPhone 的 Safari 才讀得懂。
 
 還沒做的：收到的訊息重新整理後不保留（#115）、沒開頁面時收不到通知（#116）、對方拒收時寄件人要等平台重送失敗才知道（#114）。
 

@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+import random
+import time
 
 import httpx
 
@@ -19,6 +21,7 @@ from .client import Client
 from .demo import ArithmeticEnvironment, example_config
 from .engine import Core, Limits
 from .pilot_bounds import ListPriceBounds
+from .triage import ROUTE_SYSTEM_V3, parse_route
 from .vendors import AnthropicVendor, VendorTransport
 
 OPENROUTER_MODELS = 'https://openrouter.ai/api/v1/models'
@@ -418,6 +421,152 @@ def review_replay(root, source_root, tasks, target, *, anthropic_key, cap_usd, *
                           'right': len(right), 'false_flags': sum(r['outcome'] == 'flagged' for r in right),
                           'not_completed': len(rows) - len(reviewed), 'known_usd': format(known.normalize(), 'f')}}
     (root / 'review-replay-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+    return rows
+
+
+def open_answer(root, items, target, *, anthropic_key, cap_usd, **options):
+    """開放題作答：每題送一次（只有情境、問題與作答格式），回答原樣存檔，不判對錯。"""
+    from . import open_reasoning as orq
+    root = Path(root)
+    background, answer_format, all_items = orq.load()
+    wanted = [i for i in all_items if not items or i['id'] in set(items)]
+    runner = _single_call_runner(root, target, orq.ANSWER_SYSTEM, 'pilot-open-answer', anthropic_key=anthropic_key,
+                                 cap_usd=cap_usd, **options)
+    rows = []
+    for item in wanted:
+        text, fields = _single_call(runner, 'open-' + item['id'], orq.answer_prompt(background, answer_format, item),
+                                    'open-reasoning-answer-v1')
+        rows.append({'id': item['id'], **fields, 'answer': text})
+    _open_report(root, 'open-answer-report.json', 'open_answer', target, orq, cap_usd, rows)
+    return rows
+
+
+def open_judge(root, answers, target, *, anthropic_key, cap_usd, items=(), **options):
+    """開放題評審：``answers`` 是 {作答者: open_answer 的資料夾}。評審看不到作答者是誰，
+    每份回答各評一次，依 §11.2 的評分表給四個面向 0～2 分。"""
+    from . import open_reasoning as orq
+    root = Path(root)
+    background, _, all_items = orq.load()
+    runner = _single_call_runner(root, target, orq.JUDGE_SYSTEM, 'pilot-open-judge', anthropic_key=anthropic_key,
+                                 cap_usd=cap_usd, **options)
+    texts = {writer: {r['id']: r['answer'] for r in json.loads(
+        (Path(folder) / 'open-answer-report.json').read_text())['rows'] if r.get('answer')}
+        for writer, folder in answers.items()}
+    rows = []
+    for item in all_items:
+        if items and item['id'] not in set(items):
+            continue
+        for n, writer in enumerate(sorted(texts)):
+            if item['id'] not in texts[writer]:
+                continue
+            text, fields = _single_call(runner, f'judge-{item["id"]}-{n}',
+                                        orq.judge_prompt(background, item, texts[writer][item['id']]),
+                                        'open-reasoning-judge-v1')
+            row = {'id': item['id'], 'writer': writer, **fields}
+            if 'outcome' not in row:
+                verdict = orq.parse_judgment(text)
+                row['outcome'] = 'judged' if verdict else 'judge_invalid'
+                row.update(verdict or {'raw': text})
+            rows.append(row)
+    _open_report(root, 'open-judge-report.json', 'open_judge', target, orq, cap_usd, rows,
+                 answers={k: str(v) for k, v in answers.items()})
+    return rows
+
+
+def _open_report(root, name, stage, target, orq, cap_usd, rows, **extra):
+    known = sum((Decimal(r['cost_usd']) for r in rows if r.get('cost_usd') is not None), Decimal(0))
+    report = {'stage': stage, 'target': target['address'], 'effort': target['profile']['effort'],
+              'items_sha256': orq.FROZEN_ITEMS_SHA256, 'cap_usd': str(cap_usd), **extra, 'rows': rows,
+              'summary': {'rows': len(rows), 'completed': sum(r['status'] == 'passed' for r in rows),
+                          'known_usd': format(known.normalize(), 'f')}}
+    (root / name).write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+ROUTE_SYSTEM = (
+    'You route incoming tasks in a model-routing system. Each task arrives alone. Decide which path it takes.\n'
+    '- "path1": the task asks for a concrete deliverable whose correctness can be checked automatically against '
+    'what the task itself provides, such as code that must make given examples or tests pass.\n'
+    '- "path2": the task asks for analysis, judgment, a diagnosis or a recommendation about what to do next, '
+    'with no objective check the system could run on the answer.\n'
+    'Reply with only a JSON object: {"route": "path1" or "path2", "reason": "one short sentence"}.')
+# 第 2 版（2026-11-26 灰色地帶測驗後）：要有預期結果、而且檢查要涵蓋主要要求，才走路徑一。
+ROUTE_SYSTEM_V2 = (
+    'You route incoming tasks in a model-routing system. Each task arrives alone. Decide which path it takes.\n'
+    '- "path1" only if ALL of these hold: (a) the task asks for a concrete deliverable such as code, a query or an '
+    'exact output; (b) the task itself states the expected results, such as expected outputs, assertions or an '
+    'exact target value, that a program could compare the answer against; inputs listed without their expected '
+    'results do not count; (c) those checks cover the main requirement of the task.\n'
+    '- "path2" otherwise: the task asks for analysis, judgment, a diagnosis, a design or a recommendation, or the '
+    'given checks cover only part of what is asked while the rest (quality, ranking, style, design) is left to '
+    'judgment.\n'
+    'Reply with only a JSON object: {"route": "path1" or "path2", "reason": "one short sentence"}.')
+# 第 3 版（2026-11-26）：正式分流模式（ADR 0038）與測驗共用同一段提示，定義在 triage。
+ROUTE_SYSTEMS = {'v1': ROUTE_SYSTEM, 'v2': ROUTE_SYSTEM_V2, 'v3': ROUTE_SYSTEM_V3}
+
+
+def route_entries(code_tasks, seed='route-classify-v1'):
+    """分類測驗的題目：程式題（應走路徑一）加開放題（應走路徑二），用固定種子打亂，一題一題送。"""
+    from . import open_reasoning as orq
+    background, answer_format, items = orq.load()
+    entries = [{'id': t['id'], 'expected': 'path1', 'kind': 'code', 'prompt': t['prompt']} for t in code_tasks]
+    entries += [{'id': i['id'], 'expected': 'path2', 'kind': 'open',
+                 'prompt': orq.answer_prompt(background, answer_format, i)} for i in items]
+    random.Random(seed).shuffle(entries)
+    return entries
+
+
+ROUTE_GRAY_ITEMS = Path(__file__).resolve().parents[2] / 'docs/evidence/route-gray-items-20261126.json'
+
+
+def gray_entries(path=ROUTE_GRAY_ITEMS, seed='route-gray-v1'):
+    """灰色地帶題：表面像另一類的題目；``expected`` 是事先照規則定的路徑，``ambiguous`` 只記錄、不算對錯。"""
+    items = json.loads(Path(path).read_text())['items']
+    entries = [{'id': i['id'], 'expected': i['expected'], 'kind': 'gray', 'prompt': i['prompt']} for i in items]
+    random.Random(seed).shuffle(entries)
+    return entries
+
+
+def route_classify(root, entries, target, *, anthropic_key, cap_usd, prompt_version='v1', **options):
+    """顧問先分類：每題單獨送一次，記下分到哪條路徑、對不對、花多少、多等幾秒（模擬真實使用，一次一題）。"""
+    root = Path(root)
+    system = ROUTE_SYSTEMS[prompt_version]
+    runner = _single_call_runner(root, target, system, 'pilot-route-classify', anthropic_key=anthropic_key,
+                                 cap_usd=cap_usd, **options)
+    rows = []
+    for entry in entries:
+        started = time.monotonic()
+        text, fields = _single_call(runner, 'route-' + entry['id'], entry['prompt'], 'route-classify-' + prompt_version)
+        row = {'id': entry['id'], 'kind': entry['kind'], 'expected': entry['expected'], **fields,
+               'seconds': round(time.monotonic() - started, 2)}
+        if 'outcome' not in row:
+            verdict = parse_route(text)
+            row['outcome'] = 'classified' if verdict else 'route_invalid'
+            row.update(verdict or {'raw': text})
+            row['correct'] = None if entry['expected'] == 'ambiguous' else \
+                bool(verdict) and verdict['route'] == entry['expected']
+        rows.append(row)
+    done = [r for r in rows if r['outcome'] == 'classified']
+    known = sum((Decimal(r['cost_usd']) for r in rows if r.get('cost_usd') is not None), Decimal(0))
+    by_kind = {}
+    for kind in sorted({r['kind'] for r in rows}):
+        mine = [r for r in done if r['kind'] == kind]
+        by_kind[kind] = {'tasks': sum(r['kind'] == kind for r in rows), 'classified': len(mine),
+                         'correct': sum(r['correct'] is True for r in mine)}
+    by_expected = {}
+    for r in done:
+        entry = by_expected.setdefault(r['expected'], {'path1': 0, 'path2': 0})
+        entry[r['route']] += 1
+    report = {'stage': 'route_classify', 'target': target['address'], 'effort': target['profile']['effort'],
+              'route_system': system, 'prompt_version': prompt_version, 'cap_usd': str(cap_usd), 'rows': rows,
+              'summary': {'tasks': len(rows), 'classified': len(done),
+                          'scored': sum(r['correct'] is not None for r in done),
+                          'correct': sum(r['correct'] is True for r in done),
+                          'by_kind': by_kind, 'by_expected': by_expected, 'known_usd': format(known.normalize(), 'f'),
+                          'mean_usd_per_task': format((known / len(rows)).quantize(Decimal('0.000001')), 'f')
+                          if rows else '0',
+                          'mean_seconds': round(sum(r['seconds'] for r in rows) / len(rows), 2) if rows else 0,
+                          'max_seconds': max((r['seconds'] for r in rows), default=0)}}
+    (root / 'route-classify-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     return rows
 
 
@@ -912,6 +1061,38 @@ def main(argv=None):
     adv.add_argument('--anthropic-env-name', default='ANTHROPIC_API_KEY')
     adv.add_argument('--anthropic-workspace-id')
     adv.add_argument('--confirm-paid', action='store_true')
+    for name, helptext in (('open-answer', '開放題作答：決策點題目每題送一次（會發出真實付費請求）'),
+                           ('open-judge', '開放題評審：照評分表評作答者的回答（會發出真實付費請求）')):
+        op = sub.add_parser(name, help=helptext)
+        op.add_argument('--root', type=Path, required=True)
+        op.add_argument('--cap', default='1')
+        op.add_argument('--item', action='append', default=[])
+        op.add_argument('--anthropic-model', required=True)
+        op.add_argument('--effort', choices=('low', 'medium', 'high', 'xhigh', 'max'), required=True)
+        op.add_argument('--max-tokens', type=int, default=12000)
+        op.add_argument('--anthropic-env-file', type=Path)
+        op.add_argument('--anthropic-key-file', type=Path)
+        op.add_argument('--anthropic-env-name', default='ANTHROPIC_API_KEY')
+        op.add_argument('--anthropic-workspace-id')
+        op.add_argument('--confirm-paid', action='store_true')
+        if name == 'open-judge':
+            op.add_argument('--answers', action='append', default=[], help='作答者=open-answer 的資料夾，可重複')
+    rc = sub.add_parser('route-classify', help='顧問先分類：程式題與開放題混在一起、一題一題送（會發出真實付費請求）')
+    rc.add_argument('--root', type=Path, required=True)
+    rc.add_argument('--cap', default='1')
+    rc.add_argument('--task-set', choices=CODE_TASK_SETS, default='v5')
+    rc.add_argument('--prompt-version', choices=('v1', 'v2', 'v3'), default='v1')
+    rc.add_argument('--gray', action='store_true', help='改跑灰色地帶題（docs/evidence/route-gray-items-20261126.json）')
+    rc.add_argument('--anthropic-model', default='claude-haiku-5-5')
+    rc.add_argument('--effort', choices=('low', 'medium', 'high', 'xhigh', 'max'), default='xhigh')
+    rc.add_argument('--anthropic-env-file', type=Path)
+    rc.add_argument('--anthropic-key-file', type=Path)
+    rc.add_argument('--anthropic-env-name', default='ANTHROPIC_API_KEY')
+    rc.add_argument('--anthropic-workspace-id')
+    rc.add_argument('--confirm-paid', action='store_true')
+    sheet = sub.add_parser('open-sheet', help='開放題盲評表：把各作答者的回答打亂成評分表（不收費）')
+    sheet.add_argument('--out', type=Path, required=True, help='評分表 Markdown；代號對照另存成同名 .key.json')
+    sheet.add_argument('--answers', action='append', default=[], help='作答者=open-answer 的資料夾，可重複')
     run = sub.add_parser('connect', help='階段 0 連線驗證（會發出真實付費請求）')
     run.add_argument('--root', type=Path, required=True, help='這次試跑的新資料夾（收據、帳本、報告）')
     run.add_argument('--cap', default='1', help='這一階段的美元上限')
@@ -1007,6 +1188,50 @@ def main(argv=None):
                              anthropic_workspace_id=args.anthropic_workspace_id)
         for row in rows:
             print(json.dumps(row, ensure_ascii=False), flush=True)
+        return 0
+    if args.command == 'route-classify':
+        if not args.confirm_paid:
+            parser.error('paid_requests_require_--confirm-paid')
+        from .code_tasks import FROZEN_CODE_TASK_SETS, frozen_code_tasks
+        entries = gray_entries() if args.gray else \
+            route_entries(frozen_code_tasks(path=FROZEN_CODE_TASK_SETS[args.task_set]))
+        rows = route_classify(args.root, entries, anthropic_target(args.anthropic_model, effort=args.effort),
+                              anthropic_key=key_from_args(args, 'anthropic'), cap_usd=args.cap,
+                              prompt_version=args.prompt_version, max_input_bytes=49152,
+                              anthropic_workspace_id=args.anthropic_workspace_id)
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False), flush=True)
+        return 0
+    if args.command == 'open-sheet':
+        from . import open_reasoning as orq
+        background, _, items = orq.load()
+        texts = {}
+        for pair in args.answers:   # 同一個作答者可以給多個資料夾（補跑的題目），後面的補上前面沒交的題
+            writer, folder = pair.split('=', 1)
+            for r in json.loads((Path(folder) / 'open-answer-report.json').read_text())['rows']:
+                if r.get('answer'):
+                    texts.setdefault(writer, {}).setdefault(r['id'], r['answer'])
+        sheet_text, key = orq.blind_sheet(background, items, texts)
+        if args.out.exists() or args.out.with_suffix('.key.json').exists():
+            parser.error('open_sheet_output_exists')
+        args.out.write_text(sheet_text)
+        args.out.with_suffix('.key.json').write_text(json.dumps(key, ensure_ascii=False, indent=2))
+        return 0
+    if args.command in ('open-answer', 'open-judge'):
+        if not args.confirm_paid:
+            parser.error('paid_requests_require_--confirm-paid')
+        options = dict(anthropic_key=key_from_args(args, 'anthropic'), cap_usd=args.cap, max_tokens=args.max_tokens,
+                       max_input_bytes=49152, anthropic_workspace_id=args.anthropic_workspace_id)
+        target = anthropic_target(args.anthropic_model, effort=args.effort)
+        if args.command == 'open-answer':
+            rows = open_answer(args.root, args.item, target, **options)
+        else:
+            answers = dict(a.split('=', 1) for a in args.answers)
+            if not answers:
+                parser.error('open_judge_requires_--answers')
+            rows = open_judge(args.root, answers, target, items=args.item, **options)
+        for row in rows:
+            print(json.dumps({k: v for k, v in row.items() if k != 'answer'}, ensure_ascii=False), flush=True)
         return 0
     if args.command == 'calibrate':
         if not args.confirm_paid:

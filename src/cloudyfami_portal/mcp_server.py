@@ -213,7 +213,7 @@ def platform_open(client):
     """Whether `client`'s portal says it is phase one open (#129); False if it cannot be asked."""
     try:
         return client.contacts().get('phase_one_open') is True
-    except PortalError as error:
+    except (PortalError, ValueError, AttributeError) as error:
         log.warning('cannot ask the portal whether it is phase one open: %s', error)
         return False
 

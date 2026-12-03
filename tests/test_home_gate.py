@@ -386,3 +386,17 @@ def test_an_owner_question_may_be_asked_again_once_handled(homes):
     gate.answered(question['id'])
     assert gate.owner_questions(open_only=True) == []
     assert inbound.ask_owner('k', 'openclaw', '一個月後又問')
+
+
+def test_phase_one_open_allows_without_a_grant_and_still_audits(gate):
+    """ADR 0043: phase one's research environment needs no sharing grant; the audit says why."""
+    hca = gate.for_hca(client=None, phase_one_open=True)
+    decision = hca.decide(summary())
+    assert decision.allowed and decision.grant_id is None
+    [entry] = decisions(gate)
+    assert (entry['event'], entry['recipient'], entry['category']) == ('allowed', 'hca-李家', 'event_summary')
+    assert '第一階段全開' in entry['detail'] and '算涉及全戶' in entry['detail']
+
+
+def test_without_phase_one_open_the_gate_still_needs_a_grant(gate):
+    assert not gate.for_hca(client=None).decide(summary()).allowed

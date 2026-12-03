@@ -75,6 +75,14 @@ hca.send_recalls()
 
 放行時，權限閘用意圖的類別與來源、送出當下的時間與 `version` 組成標示（#99），和內容一起加密送出。
 
+## 第一階段全開（ADR 0043）
+
+第一階段是技術驗證，研究環境裡不需要分享授權。HCA 程式開權限閘時加 `phase_one_open=True`（`HcaGate.open(..., phase_one_open=True)` 或 `HomeGate.for_hca(client, phase_one_open=True)`），每個意圖都放行，稽核照記一筆 `allowed`，細節寫「第一階段全開，不需要分享授權（ADR 0043）」。撤銷與刪除要求照舊運作。
+
+- 預設是關的；關著時規則照下文。
+- 這個設定在家中、由 HCA 程式啟動時決定，不看平台的第一階段全開（#129）：權限閘斷網時也要能判斷。
+- 平台的憑證與加密照舊，見 ADR 0043。
+
 ## 撤銷
 
 - `revoke(grant_id)` 之後立刻不再放行，授權的 `recall` 變成 `pending`。

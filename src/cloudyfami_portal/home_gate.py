@@ -312,9 +312,9 @@ class HomeGate:
         with self._store.lock:
             self._store.db.close()
 
-    def for_hca(self, client):
+    def for_hca(self, client, *, phase_one_open=False):
         """What the HCA program holds: send through the gate, send recalls, take in messages."""
-        return HcaGate(self._store, client)
+        return HcaGate(self._store, client, phase_one_open=phase_one_open)
 
     def set_member(self, name, *, may_consent=True):
         """Record a household member, or change whether they may consent."""
@@ -407,14 +407,17 @@ class HomeGate:
 class HcaGate:
     """What the HCA program holds. See the module docstring."""
 
-    def __init__(self, store, client):
+    def __init__(self, store, client, *, phase_one_open=False):
+        """`phase_one_open`: phase one's research environment needs no sharing grant (ADR 0043). Every
+        intent is allowed and still audited, as `allowed` with the reason; recalls work as before."""
         self._store, self._client = store, client
+        self._phase_one_open = phase_one_open
         self._reported = set()
 
     @classmethod
-    def open(cls, path, client, *, version, clock=time.time):
+    def open(cls, path, client, *, version, clock=time.time, phase_one_open=False):
         """The HCA side alone, for the HCA program, which never holds a `HomeGate`."""
-        return cls(_Store(path, version, clock), client)
+        return cls(_Store(path, version, clock), client, phase_one_open=phase_one_open)
 
     def close(self):
         with self._store.lock:
@@ -427,12 +430,18 @@ class HcaGate:
     def decide(self, intent):
         store = self._store
         members, now = store.members(), store.clock()
-        decision = decide(intent, store.grants(), members, now)
+        if self._phase_one_open:
+            decision = Decision(True, None, None)
+        else:
+            decision = decide(intent, store.grants(), members, now)
         about = frozenset(members) if intent.about is None else intent.about
+        details = ['第一階段全開，不需要分享授權（ADR 0043）'] if self._phase_one_open else []
+        if intent.about is None:
+            details.append('無法歸屬到人，算涉及全戶')
         store.record('allowed' if decision.allowed else 'refused', recipient=intent.recipient,
                      category=intent.category, purpose=intent.purpose, about=about,
                      reason=decision.reason and decision.reason.value, grant_id=decision.grant_id,
-                     detail='無法歸屬到人，算涉及全戶' if intent.about is None else None)
+                     detail='；'.join(details) or None)
         return decision
 
     def send(self, intent, *, reply_to=None):

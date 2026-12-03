@@ -443,7 +443,8 @@ function renderMrc(reply) {
   mrcLoaded = settings;
   $('#mrcPanel').hidden = false;
   $('#mrcCap').value = String(settings.spend_cap_usd);
-  $('#mrcTimeout').value = String(settings.local_timeout_s);
+  // MRC sends null when it has no home model and so no wait set; an empty field means the same.
+  $('#mrcTimeout').value = settings.local_timeout_s == null ? '' : String(settings.local_timeout_s);
   $('#mrcCloud').checked = !!settings.cloud_enabled;
   $('#mrcSpent').textContent = `US$${reply.spent_usd}` + (reply.unknown_calls ? `（另有 ${reply.unknown_calls} 次呼叫金額不明）` : '');
   $('#mrcUpdated').textContent = reply.updated_at ? `最後修改：${new Date(reply.updated_at).toLocaleString('zh-TW', { hour12: false })}，${reply.updated_by || '不明'}` : '';
@@ -476,9 +477,12 @@ function mrcChanges() {
   const cap = Number($('#mrcCap').value.trim());
   if (!Number.isFinite(cap) || cap < 0) throw new Error('付費總額度要是 0 或正數');
   if (cap !== Number(mrcLoaded.spend_cap_usd)) changes.spend_cap_usd = cap;
-  const timeout = Number($('#mrcTimeout').value.trim());
-  if (!Number.isInteger(timeout) || timeout < 5 || timeout > 900) throw new Error('等待秒數要是 5～900 的整數');
-  if (timeout !== Number(mrcLoaded.local_timeout_s)) changes.local_timeout_s = timeout;
+  const typed = $('#mrcTimeout').value.trim();
+  if (typed || mrcLoaded.local_timeout_s != null) {
+    const timeout = Number(typed);
+    if (!typed || !Number.isInteger(timeout) || timeout < 5 || timeout > 900) throw new Error('等待秒數要是 5～900 的整數');
+    if (timeout !== Number(mrcLoaded.local_timeout_s)) changes.local_timeout_s = timeout;
+  }
   if ($('#mrcCloud').checked !== !!mrcLoaded.cloud_enabled) changes.cloud_enabled = $('#mrcCloud').checked;
   const models = {};
   for (const box of $('#mrcModels').querySelectorAll('input[data-address]')) {

@@ -40,7 +40,7 @@ from cloudyfami_portal.envelope import Envelope  # noqa: E402
 
 from cloudyfan_jev import portal_compute  # noqa: E402
 from cloudyfan_jev.portal_compute import (  # noqa: E402
-    CloudModel, LocalModel, PortalWorkerVendor, build_service)
+    CloudModel, LocalModel, PortalWorkerVendor, build_service, load_config)
 from cloudyfan_jev.vendors import VendorTransport  # noqa: E402
 
 HAIKU = CloudModel('anthropic:claude-haiku-5-5', 'low', {'input_per_mtok': '0.10', 'output_per_mtok': '0.50'})
@@ -119,8 +119,8 @@ def run(link):
 class Cloud:
     """假的雲端廠商，記下每次被呼叫的模型。"""
 
-    def __init__(self, *, anthropic_status=200):
-        self.calls, self.anthropic_status = [], anthropic_status
+    def __init__(self, *, anthropic_status=200, texts=None):
+        self.calls, self.anthropic_status, self.texts = [], anthropic_status, dict(texts or {})
 
     def anthropic(self, request):
         body = json.loads(request.read())
@@ -129,7 +129,8 @@ class Cloud:
             return httpx.Response(self.anthropic_status, json={'type': 'error', 'error': {'type': 'overloaded_error'}})
         return httpx.Response(200, json={
             'type': 'message', 'id': f'msg_{len(self.calls)}', 'model': body['model'], 'stop_reason': 'end_turn',
-            'content': [{'type': 'text', 'text': '雲端答'}], 'usage': {'input_tokens': 100, 'output_tokens': 50}})
+            'content': [{'type': 'text', 'text': self.texts.get(body['model'], '雲端答')}],
+            'usage': {'input_tokens': 100, 'output_tokens': 50}})
 
     def openrouter(self, request):
         body = json.loads(request.read())
@@ -414,3 +415,134 @@ def test_a_home_worker_without_a_published_key_is_reported_not_retried(link, run
     reply = ask(link, data_class='care', max_cost_usd=1.0)
     assert reply.status == 'refused' and '金鑰還沒準備好' in reply.reason
     assert cloud.calls == []
+
+
+# ---- 以角色為單位的設定（#119）：開源先答、顧問先答、低／中／高池 ----
+
+HAIKU_PRICE = {'input_per_mtok': '0.10', 'output_per_mtok': '0.50'}
+FABLE = CloudModel('anthropic:claude-fable-5-2', 'high', {'input_per_mtok': '8', 'output_per_mtok': '40'})
+ROLES = (CloudModel('anthropic:claude-haiku-5-5', 'open_first', HAIKU_PRICE, effort='low'),
+         CloudModel('anthropic:claude-haiku-5-5', 'advisor', HAIKU_PRICE, effort='high'),
+         HAIKU, SONNET, FABLE)
+ADVICE = json.dumps({'mode': 'delegate', 'recommendations': [
+    {'setting': 'mid', 'tier': 'mid', 'reason': '需要推理'}, {'setting': 'high', 'tier': 'high', 'reason': '備援'}]})
+
+
+def roles_service(tmp_path, cloud, *, route='open_first', catalog=(FREE,), spend_cap='5'):
+    service = build_service(None, (), ROLES, tmp_path / 'mrc', spend_cap_usd=spend_cap, anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', transports=cloud.transports(), catalog=catalog,
+                            route=route)
+    service.settings_path = tmp_path / 'mrc' / 'settings.json'
+    return service
+
+
+def handle(service, prompt='晚餐吃什麼比較清淡？', number=1, **fields):
+    request = compute.ComputeRequest(prompt, prefer='cloud', max_cost_usd=fields.pop('max_cost_usd', 1.0), **fields)
+    return service.handle(request, SimpleNamespace(id=f'{number:02d}' * 16))
+
+
+def test_settings_show_all_five_roles_and_mark_the_stand_in(tmp_path):
+    service = roles_service(tmp_path, Cloud())
+    roles = {r['role']: r for r in service.settings()['roles']}
+    assert list(roles) == ['open_first', 'advisor', 'low', 'mid', 'high']
+    assert roles['open_first']['address'] == 'anthropic:claude-haiku-5-5' and roles['open_first']['stand_in'] is True
+    assert roles['open_first']['label'] == '開源先答' and roles['high']['address'] == FABLE.address
+    assert not any(roles[r]['stand_in'] for r in ('advisor', 'low', 'mid', 'high'))
+    assert service.settings()['route'] == 'open_first'
+
+
+def test_path_one_answers_with_the_open_first_stand_in_and_says_so(tmp_path):
+    cloud = Cloud()
+    reply = handle(roles_service(tmp_path, cloud))
+    assert reply.status == 'ok' and reply.model == 'anthropic:claude-haiku-5-5'
+    assert '路徑一' in reply.reason and '開源先答（暫代：anthropic:claude-haiku-5-5）' in reply.reason
+    assert cloud.calls == ['anthropic:claude-haiku-5-5']
+
+
+def test_path_one_moves_to_the_low_pool_when_open_first_is_switched_off(tmp_path):
+    cloud = Cloud()
+    service = roles_service(tmp_path, cloud)
+    service.apply({'roles': {'open_first': {'enabled': False}}}, '家人')
+    reply = handle(service)
+    assert reply.status == 'ok' and '低池 anthropic:claude-haiku-5-5' in reply.reason
+
+
+def test_path_two_sends_the_task_to_the_pool_the_advisor_recommends(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': ADVICE})
+    reply = handle(roles_service(tmp_path, cloud, route='advisor_first'))
+    assert cloud.calls == ['anthropic:claude-haiku-5-5', 'anthropic:claude-sonnet-5-5']
+    assert reply.status == 'ok' and reply.model == SONNET.address and reply.text == '雲端答'
+    assert '路徑二' in reply.reason and '派中池' in reply.reason
+    advisor_cost = Decimal('0.10') * 100 / 10**6 + Decimal('0.50') * 50 / 10**6
+    sonnet_cost = Decimal('2') * 100 / 10**6 + Decimal('10') * 50 / 10**6
+    assert Decimal(str(reply.cost_usd)) == advisor_cost + sonnet_cost
+
+
+def test_path_two_falls_back_to_the_mid_pool_when_the_advice_is_unusable(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': '我覺得交給高池吧'})
+    reply = handle(roles_service(tmp_path, cloud, route='advisor_first'))
+    assert cloud.calls == ['anthropic:claude-haiku-5-5', 'anthropic:claude-sonnet-5-5']
+    assert reply.status == 'ok' and '回覆不能用（invalid_json）' in reply.reason and '派中池' in reply.reason
+
+
+def test_path_two_falls_back_to_path_one_when_advisor_plus_pool_exceeds_the_ceiling(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': ADVICE})
+    service = roles_service(tmp_path, cloud, route='advisor_first')
+    request = compute.ComputeRequest('晚餐吃什麼比較清淡？')
+    ceiling = float(ROLES[0].ceiling(request)) * 1.5  # 夠開源先答一次，不夠顧問＋任何一池
+    reply = handle(service, max_cost_usd=ceiling)
+    assert cloud.calls == ['anthropic:claude-haiku-5-5']
+    assert reply.status == 'ok' and '超過上限' in reply.reason and '改走路徑一' in reply.reason
+    assert '開源先答（暫代：anthropic:claude-haiku-5-5）作答' in reply.reason
+
+
+def test_one_model_in_two_roles_gets_separate_receipts(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': json.dumps({'mode': 'delegate', 'recommendations': [
+        {'setting': 'low', 'tier': 'low', 'reason': '簡單'}, {'setting': 'mid', 'tier': 'mid', 'reason': '備援'}]})})
+    reply = handle(roles_service(tmp_path, cloud, route='advisor_first'))
+    assert cloud.calls == ['anthropic:claude-haiku-5-5', 'anthropic:claude-haiku-5-5']
+    assert reply.status == 'ok' and '派低池' in reply.reason
+
+
+def test_console_switches_route_and_swaps_a_role_and_it_survives_a_restart(tmp_path):
+    first = roles_service(tmp_path, Cloud())
+    first.apply({'route': 'advisor_first', 'roles': {'open_first': {'address': FREE.address}}}, '營運')
+    second = roles_service(tmp_path, Cloud())
+    second.load()
+    roles = {r['role']: r for r in second.settings()['roles']}
+    assert second.route == 'advisor_first' and roles['open_first']['address'] == FREE.address
+    assert roles['open_first']['stand_in'] is False
+
+
+def test_role_changes_are_checked_before_anything_changes(tmp_path):
+    service = roles_service(tmp_path, Cloud())
+    bad = ({'roles': {'boss': {'enabled': True}}}, {'roles': {'high': {'address': 'openrouter:nope/nope'}}},
+           {'roles': {'high': {'enabled': 'yes'}}}, {'route': 'shortcut'},
+           {'spend_cap_usd': 9, 'roles': {'mid': {'colour': 'red'}}})
+    for changes in bad:
+        with pytest.raises(portal_compute.SettingsError):
+            service.apply(changes, '營運')
+    assert service.spend_cap_usd == Decimal('5') and service.route == 'open_first'
+
+
+def test_old_settings_that_switched_off_a_model_switch_off_its_roles(tmp_path):
+    service = roles_service(tmp_path, Cloud())
+    (tmp_path / 'mrc' / 'settings.json').write_text(json.dumps(
+        {'v': 1, 'spend_cap_usd': '5', 'disabled': ['anthropic:claude-haiku-5-5']}))
+    service.load()
+    assert service.disabled == {'open_first', 'advisor', 'low'}
+
+
+def test_config_files_take_roles_or_the_old_tiers(tmp_path):
+    old = tmp_path / 'old.json'
+    old.write_text(json.dumps({'cloud': [{'address': FREE.address, 'tier': 'open_source', 'price': FREE.price},
+                                         {'address': HAIKU.address, 'tier': 'low', 'price': HAIKU.price}]}))
+    new = tmp_path / 'new.json'
+    new.write_text(json.dumps({'route': 'advisor_first',
+                               'cloud': [{'address': HAIKU.address, 'role': 'open_first', 'price': HAIKU.price},
+                                         {'address': HAIKU.address, 'role': 'advisor', 'price': HAIKU.price}],
+                               'catalog': [{'address': FREE.address, 'price': FREE.price}]}))
+    legacy, current = load_config(old), load_config(new)
+    assert [m.role for m in legacy.cloud] == ['open_first', 'low'] and legacy.route == 'open_first'
+    assert [m.role for m in current.cloud] == ['open_first', 'advisor'] and current.route == 'advisor_first'
+    assert current.cloud[0].stand_in and [m.address for m in current.catalog] == [FREE.address]

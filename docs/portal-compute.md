@@ -94,7 +94,7 @@ PYTHONPATH=<平台>/src .venv/bin/python -m cloudyfan_jev.proxy_compute --portal
   --openrouter-env-file <金鑰檔> --openrouter-env-name OPENROUTER_API_KEY
 ```
 
-MRC 設定檔的 `local` 加一筆 `{"address": "proxy:openai/gpt-oss-120b", "worker": "proxy-compute", "timeout": 120}`。
+MRC 設定檔的 `local` 加一筆 `{"address": "proxy:anthropic/claude-haiku-5-5", "worker": "proxy-compute", "timeout": 120, "care_only": true}`。`care_only` 讓它只接照護題與指定只用本機的題；沒有這個選項時，一般題在 `prefer=auto` 也會先問本機算力端，花的是代測算力端的額度。2026-12-03 使用者決定代測算力端背後先用 Anthropic Haiku 5.5（總額度 US$10、每題 US$0.05）。
 
 ## 派工規則
 

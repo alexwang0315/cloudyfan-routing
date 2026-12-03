@@ -1096,3 +1096,14 @@ def test_controls_reads_mrc_settings_through_the_platform(link, mrc_serving, tmp
                            to='mrc', wait=20.0)
     reply = controls.read_mrc_settings(args)
     assert reply['status'] == 'ok' and [r['role'] for r in reply['settings']['roles']][:3] == ['open_first', 'advisor', 'low']
+
+
+def test_a_care_only_worker_is_skipped_for_general_requests(link, run, tmp_path):
+    cloud = Cloud()
+    run('scout-compute', scout_answer)
+    care_only = LocalModel('scout:qwen3:4b', 'scout-compute', timeout=10, care_only=True)
+    mrc(link, run, tmp_path, cloud, local=(care_only,), models=(HAIKU,))
+    general = ask(link, max_cost_usd=1.0)
+    assert general.status == 'ok' and general.model == HAIKU.address and cloud.calls == [HAIKU.address]
+    care = ask(link, data_class='care')
+    assert care.status == 'ok' and care.model == 'scout:qwen3:4b'

@@ -118,10 +118,12 @@ class LocalUnavailable(RuntimeError):
 
 @dataclass(frozen=True)
 class LocalModel:
-    """在家裡跑的模型，透過平台上的算力端 ``worker`` 使用。``address`` 如 ``scout:qwen3:4b``。"""
+    """在家裡跑的模型，透過平台上的算力端 ``worker`` 使用。``address`` 如 ``scout:qwen3:4b``。
+    ``care_only`` 為 True 時只接照護題與指定只用本機的題（例如代測算力端），一般題不會先問它。"""
     address: str
     worker: str
     timeout: float = 120.0
+    care_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -534,6 +536,8 @@ class ComputeService:
             return reply(status, reason=f'{why}（{code}）', **_with_code(compute, code))
         notes, local = [], []
         for model in self._local():
+            if model.care_only and not home_only:
+                continue
             blocked = self._quality_skip(model.address)
             (notes.append(blocked) if blocked else local.append(model))
         if home_only and not local:
@@ -588,6 +592,8 @@ class ComputeService:
             return reply(status, reason=f'{why}（{code}）', code=code)
         notes, local = [], []
         for model in self._local():
+            if model.care_only and not home_only:
+                continue
             blocked = self._quality_skip(model.address)
             (notes.append(blocked) if blocked else local.append(model))
         if home_only and not local:
@@ -1218,8 +1224,8 @@ def load_config(path):
     """讀設定檔。格式見 docs/portal-compute.md：``cloud`` 每一筆有 ``role``（舊檔用 ``tier``，``open_source``
     即開源先答）；``catalog`` 是沒有角色、可從主控台換上去的模型；``route`` 是預設路徑。"""
     data = json.loads(Path(path).read_text())
-    local = tuple(LocalModel(item['address'], item['worker'], float(item.get('timeout', 120)))
-                  for item in data.get('local', []))
+    local = tuple(LocalModel(item['address'], item['worker'], float(item.get('timeout', 120)),
+                             bool(item.get('care_only', False))) for item in data.get('local', []))
     cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
     catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
     return Config(local, cloud, catalog, data.get('route', 'open_first'))

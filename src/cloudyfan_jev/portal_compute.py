@@ -174,6 +174,84 @@ class CloudModel:
             payload['reasoning'] = {'effort': self.effort}
         return payload
 
+    def chat_payload(self, messages, tools, max_tokens):
+        """帶工具的對話（``cloudyfami.compute.chat``）：訊息與工具已轉成 chat-completions 形狀。"""
+        payload = {**self.payload(SimpleNamespace(system='', prompt='-', max_output_tokens=max_tokens)),
+                   'messages': messages}
+        if tools:
+            payload['tools'] = tools
+        return payload
+
+    def chat_ceiling(self, messages, tools, max_tokens):
+        bounds = ListPriceBounds({self.address: self.price},
+                                 max_input_bytes=len(_encoded({'messages': messages, 'tools': tools})),
+                                 max_output_tokens=max_tokens)
+        return Decimal(bounds.ceiling(self.address))
+
+
+def chat_to_openai(chat):
+    """平台的對話請求 → chat-completions 的訊息與工具（工具參數轉成 JSON 字串）。"""
+    messages = []
+    for message in chat.messages:
+        role = message['role']
+        if role == 'assistant':
+            turn = {'role': 'assistant', 'content': message.get('content') or None}
+            if message.get('tool_calls'):
+                turn['tool_calls'] = [{'id': call['id'], 'type': 'function',
+                                       'function': {'name': call['name'],
+                                                    'arguments': json.dumps(call['arguments'], ensure_ascii=False)}}
+                                      for call in message['tool_calls']]
+        elif role == 'tool':
+            turn = {'role': 'tool', 'tool_call_id': message['tool_call_id'], 'content': message.get('content', '')}
+        else:
+            turn = {'role': role, 'content': message.get('content', '')}
+        messages.append(turn)
+    tools = [{'type': 'function', 'function': {
+        'name': tool['name'], **({'description': tool['description']} if tool.get('description') else {}),
+        'parameters': tool.get('parameters') or {'type': 'object', 'properties': {}}}} for tool in chat.tools]
+    return messages, tools
+
+
+def openai_to_turn(message):
+    """chat-completions 的回答 → 平台的助理回合；工具參數不是 JSON 物件時丟 ValueError。"""
+    calls = []
+    for call in message.get('tool_calls') or []:
+        function = call.get('function') or {}
+        arguments = json.loads(function.get('arguments') or '{}')
+        if not isinstance(arguments, dict) or not call.get('id') or not function.get('name'):
+            raise ValueError('tool call without id, name or object arguments')
+        calls.append({'id': call['id'], 'name': function['name'], 'arguments': arguments})
+    turn = {'role': 'assistant', 'content': message.get('content') or ''}
+    if calls:
+        turn['tool_calls'] = calls
+    return turn
+
+
+def ask_worker_chat(portal_client, worker, chat, timeout):
+    """把對話請求轉給本機算力端；只有 ``ok`` 才回傳，其他情形丟 ``LocalUnavailable``（同 ``ask_worker``）。"""
+    compute = portal()
+    forwarded = compute.ChatRequest(chat.messages, tools=chat.tools, data_class=chat.data_class, prefer='local',
+                                    max_cost_usd=0.0, max_output_tokens=chat.max_output_tokens)
+    try:
+        reply = compute.ask_chat(portal_client, worker, forwarded, timeout=timeout, poll=min(20.0, timeout))
+    except TimeoutError:
+        raise LocalUnavailable(f'本機算力端 {worker} 在 {timeout:g} 秒內沒有回覆') from None
+    except Exception as error:
+        _raise_key_problem(error, worker)
+        raise
+    if reply.status != 'ok':
+        raise LocalUnavailable(f'本機算力端 {worker} 回覆 {reply.status}：{reply.reason or "沒有說明"}')
+    return reply
+
+
+def _raise_key_problem(error, worker):
+    keys = _keys_module()
+    if keys is None or not isinstance(error, keys.KeyStoreError):
+        return
+    if isinstance(error, keys.KeyChanged):
+        raise LocalUnavailable(f'本機算力端 {worker} 換了金鑰，要先核對指紋（keys trust）才送得出去') from None
+    raise LocalUnavailable(f'本機算力端 {worker} 的金鑰還沒準備好（{type(error).__name__}），題目送不出去') from None
+
 
 def ask_worker(portal_client, worker, request, timeout):
     """把題目轉給本機算力端並等回覆；只有 ``ok`` 才回傳，其他情形丟 ``LocalUnavailable``。
@@ -189,12 +267,8 @@ def ask_worker(portal_client, worker, request, timeout):
     except TimeoutError:
         raise LocalUnavailable(f'本機算力端 {worker} 在 {timeout:g} 秒內沒有回覆') from None
     except Exception as error:
-        keys = _keys_module()
-        if keys is None or not isinstance(error, keys.KeyStoreError):
-            raise
-        if isinstance(error, keys.KeyChanged):
-            raise LocalUnavailable(f'本機算力端 {worker} 換了金鑰，要先核對指紋（keys trust）才送得出去') from None
-        raise LocalUnavailable(f'本機算力端 {worker} 的金鑰還沒準備好（{type(error).__name__}），題目送不出去') from None
+        _raise_key_problem(error, worker)
+        raise
     if reply.status != 'ok':
         raise LocalUnavailable(f'本機算力端 {worker} 回覆 {reply.status}：{reply.reason or "沒有說明"}')
     return reply
@@ -477,9 +551,8 @@ class ComputeService:
                     except LocalUnavailable as error:
                         notes.append(str(error))
                         continue
-                    if answer.cost_usd:
-                        log.warning('local worker %s reported cost %s; recorded as 0', model.worker, answer.cost_usd)
-                    return reply('ok', text=answer.text, model=answer.model or model.address, cost_usd=0.0)
+                    return reply('ok', text=answer.text, model=answer.model or model.address, cost_usd=0.0,
+                                 reason=_worker_cost_note(model, answer))
                 continue
             result, tried = self._answer_in_cloud(request, envelope.id, notes, overrides)
             if result is not None:
@@ -492,6 +565,128 @@ class ComputeService:
         if attempted:
             return reply('error', reason='；'.join(notes))
         return reply('refused', reason='沒有符合規則的模型：' + '；'.join(notes))
+
+    # ---- 帶工具的對話請求（cloudyfami.compute.chat，#130／#122） ----
+
+    def handle_chat(self, chat, envelope):
+        """對話請求：規則與單題相同（照護題只派本機算力端、費用上限、付費只送一次），雲端只走路徑一
+        （或覆寫指定的那一格），不經顧問。回覆是模型的下一個回合，工具呼叫原樣交回提問端。"""
+        compute = portal()
+
+        def reply(status, **fields):
+            code = fields.pop('code', '')
+            return compute.ChatReply(envelope.id, status, **fields, **({'code': code} if code else {}))
+
+        home_only = chat.data_class == 'care' or chat.prefer == 'local'
+        why_home = ('照護資料只交給 MRC 登記的本機算力端（ADR 0003、0042）' if chat.data_class == 'care'
+                    else '提問者指定只用本機模型')
+        overrides, problem = self._read_overrides(chat.overrides, home_only, why_home)
+        if problem is None and overrides.get('route') == 'path2':
+            problem = ('error', 'override_not_allowed', '對話請求只走路徑一（顧問先答不支援工具）')
+        if problem is not None:
+            status, code, why = problem
+            return reply(status, reason=f'{why}（{code}）', code=code)
+        notes, local = [], []
+        for model in self._local():
+            blocked = self._quality_skip(model.address)
+            (notes.append(blocked) if blocked else local.append(model))
+        if home_only and not local:
+            return reply('refused', reason='；'.join([why_home + '，但目前沒有可用的本機算力端', *notes]),
+                         code='no_home_worker')
+        steps = ('local',) if home_only else ('cloud', 'local') if chat.prefer == 'cloud' else ('local', 'cloud')
+        attempted = False
+        for step in steps:
+            if step == 'local':
+                if not local:
+                    notes.append('沒有可用的本機算力端')
+                for model in local:
+                    attempted = True
+                    started = self.clock()
+                    try:
+                        answer = ask_worker_chat(self.portal_client, model.worker, chat, model.timeout)
+                    except LocalUnavailable as error:
+                        self.quality.record(model.address, False, self.clock() - started, str(error))
+                        notes.append(str(error))
+                        continue
+                    self.quality.record(model.address, True, self.clock() - started)
+                    return reply('ok', message=answer.message, model=answer.model or model.address, cost_usd=0.0,
+                                 reason=_worker_cost_note(model, answer))
+                continue
+            result, tried = self._chat_in_cloud(chat, envelope.id, notes, overrides)
+            if result is not None:
+                status, fields = result
+                log.info('%s chat %s: %s', envelope.id, status, fields.get('reason', ''))
+                return reply(status, **fields)
+            attempted = attempted or tried
+        if home_only:
+            return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(notes))
+        if attempted:
+            return reply('error', reason='；'.join(notes))
+        return reply('refused', reason='沒有符合規則的模型：' + '；'.join(notes))
+
+    def _chat_in_cloud(self, chat, request_id, notes, overrides):
+        if not self.cloud_enabled:
+            notes.append('雲端模型已在設定中關閉')
+            return None, False
+        slots = {role: model for role, model in self._slots().items() if not self._quality_skip(model.address)}
+        roles = [overrides['setting']] if 'setting' in overrides else list(_PATH1_ORDER)
+        lead = f'指定模型：{ROLE_LABELS[roles[0]]}' if 'setting' in overrides else ROUTE_LABELS['open_first']
+        limit = Decimal(str(chat.max_cost_usd))
+        if 'max_usd' in overrides:
+            limit = min(limit, overrides['max_usd'])
+        messages, tools = chat_to_openai(chat)
+        attempted = False
+        for role in roles:
+            model = slots.get(role)
+            if model is None:
+                continue
+            ceiling = model.chat_ceiling(messages, tools, chat.max_output_tokens)
+            if ceiling > limit:
+                notes.append(self._over(model, ceiling, limit))
+                continue
+            blocked = self._spend_blocked(ceiling) if ceiling > 0 else None
+            if blocked:
+                notes.append(blocked)
+                continue
+            started = self.clock()
+            try:
+                record = self.client.call(_call_id(request_id, model), CHAT,
+                                          model.chat_payload(messages, tools, chat.max_output_tokens))
+            except UnresolvedCallsError:
+                notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
+                continue
+            attempted = True
+            status, fields = self._judge_chat(model, ceiling, record)
+            if not record.get('not_dispatched'):
+                self.quality.record(model.address, status == 'ok', self.clock() - started,
+                                    '' if status == 'ok' else fields['reason'])
+            if status == 'ok' or ceiling > 0:
+                return (status, _noted(fields, f'{lead}，{model.describe()}作答')), True
+            notes.append(fields['reason'])
+        if not slots:
+            notes.append('沒有啟用的雲端模型')
+        return None, attempted
+
+    @staticmethod
+    def _judge_chat(model, ceiling, record):
+        info = usage(record)
+        cost = None if info['cost_usd'] is None else Decimal(info['cost_usd'])
+        fields = {'model': model.address, 'cost_usd': float(ceiling if cost is None else cost)}
+        note = '' if cost is not None else f'實際費用未知，先以上限 US${ceiling:.6f} 計入已花費'
+        if record.get('not_dispatched'):
+            return 'error', {**fields, 'cost_usd': 0.0, 'reason': f'{model.address} 沒有送出：{record.get("error")}'}
+        try:
+            data = json.loads(record['raw']) if record.get('http_status') == 200 else None
+            turn = openai_to_turn(data['choices'][0]['message']) if data else None
+        except (TypeError, ValueError, KeyError, IndexError):
+            turn = None
+        if turn is None:
+            return 'error', {**fields, 'reason': '；'.join(filter(None, [
+                f'{model.address} 沒有給出可用的回合（HTTP {record.get("http_status")}）', note]))}
+        if info['model'] not in {model.address, *model.accepted_models}:
+            return 'error', {**fields, 'reason': '；'.join(filter(None, [
+                f'回答的模型是 {info["model"]}，不是派工的 {model.address}，不採用', note]))}
+        return 'ok', {**fields, 'message': turn, 'reason': note}
 
     def _read_overrides(self, raw, home_only, why_home):
         """逐項檢查這一題的覆寫（#130，ADR 0038）。回傳（整理好的覆寫, 問題）；問題是（狀態, 錯誤碼, 原因）。"""
@@ -844,6 +1039,16 @@ def _plain_head(text):
     return '「' + (text[:40] + '…' if len(text) > 40 else text) + '」'
 
 
+def _worker_cost_note(model, answer):
+    """本機算力端回報的花費由它自己記帳（例如代測算力端），提問者這邊記 0；照實寫進派工紀錄。"""
+    reason = getattr(answer, 'reason', '') or ''
+    if not answer.cost_usd:
+        return reason
+    log.info('local worker %s reported cost %s; it keeps its own ledger, recorded here as 0', model.worker,
+             answer.cost_usd)
+    return '；'.join(filter(None, [f'本機算力端 {model.worker} 自己記帳的花費 US${answer.cost_usd:.6f}', reason]))
+
+
 def _with_code(compute, code):
     """平台的回覆有 ``code`` 欄位（#130 之後）才帶上；舊版平台只看得到 reason 裡的錯誤碼。"""
     return {'code': code} if 'code' in getattr(compute.ComputeReply, '__dataclass_fields__', {}) else {}
@@ -899,6 +1104,15 @@ def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0):
     compute = portal()
 
     def on_message(envelope):
+        if getattr(compute, 'is_chat', None) is not None and compute.is_chat(envelope):
+            try:
+                chat = compute.ChatRequest.from_body(envelope.body)
+            except compute.ComputeError as error:
+                reply = compute.ChatReply(envelope.id, 'error', reason=str(error))
+            else:
+                reply = service.handle_chat(chat, envelope)
+            client.reply(envelope, envelope.sender, reply.to_body())
+            return
         if compute.is_request(envelope):
             try:
                 request = compute.ComputeRequest.from_body(envelope.body)

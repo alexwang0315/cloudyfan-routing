@@ -38,7 +38,7 @@ from cloudyfami_portal.keys import KeyStore  # noqa: E402
 from cloudyfan_jev.client import CHAT, Client, usage  # noqa: E402
 from cloudyfami_portal.envelope import Envelope  # noqa: E402
 
-from cloudyfan_jev import portal_compute  # noqa: E402
+from cloudyfan_jev import portal_compute, proxy_compute  # noqa: E402
 from cloudyfan_jev.portal_compute import (  # noqa: E402
     CloudModel, LocalModel, PortalWorkerVendor, build_service, load_config)
 from cloudyfan_jev.vendors import VendorTransport  # noqa: E402
@@ -954,3 +954,134 @@ def test_overrides_and_codes_travel_through_the_platform(link, mrc_serving):
     bad = compute.ask(asker, 'mrc', compute.ComputeRequest('一加一', max_cost_usd=1.0, overrides={'route': 'path9'}),
                       timeout=20, poll=1)
     assert bad.status == 'error' and bad.code == 'invalid_override_value'
+
+
+# ---- 帶工具的對話請求與代測算力端（#130 第 4 步、#122） ----
+
+OSS = CloudModel('openrouter:openai/gpt-oss-120b', 'open_first', {'input_per_mtok': '0.05', 'output_per_mtok': '0.25'},
+                 accepted_models=('openai/gpt-oss-120b',), provider='crusoe/bf16')
+TOOLS = [{'name': 'sensing_presence', 'description': '某處現在有沒有人',
+          'parameters': {'type': 'object', 'properties': {'place': {'type': 'string'}}}}]
+ASK_PRESENCE = [{'role': 'system', 'content': '你是家中紀錄助理'}, {'role': 'user', 'content': '玄關有人嗎？'}]
+
+
+def needs_chat():
+    if not hasattr(compute, 'ChatRequest'):
+        pytest.skip('這版平台程式還沒有 cloudyfami.compute.chat（#130）')
+
+
+class ToolCloud:
+    """假的雲端廠商：最後一則是使用者就要求跑工具，最後一則是工具結果就作答。記下每次呼叫的模型與工具。"""
+
+    def __init__(self):
+        self.calls, self.tools = [], []
+
+    def anthropic(self, request):
+        body = json.loads(request.read())
+        self.calls.append('anthropic:' + body['model'])
+        self.tools.append([tool['name'] for tool in body.get('tools', [])])
+        last = body['messages'][-1]['content']
+        if isinstance(last, list) and last[0].get('type') == 'tool_result':
+            content = [{'type': 'text', 'text': f'結果：{last[0]["content"]}'}]
+        else:
+            content = [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'sensing_presence', 'input': {'place': '玄關'}}]
+        return httpx.Response(200, json={'type': 'message', 'id': f'msg_{len(self.calls)}', 'model': body['model'],
+                                         'stop_reason': 'tool_use', 'content': content,
+                                         'usage': {'input_tokens': 100, 'output_tokens': 20}})
+
+    def openrouter(self, request):
+        body = json.loads(request.read())
+        self.calls.append('openrouter:' + body['model'])
+        self.tools.append([tool['function']['name'] for tool in body.get('tools', [])])
+        last = body['messages'][-1]
+        if last['role'] == 'tool':
+            message = {'role': 'assistant', 'content': f'結果：{last["content"]}'}
+        else:
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [{
+                'id': 'call_1', 'type': 'function',
+                'function': {'name': 'sensing_presence', 'arguments': '{"place": "玄關"}'}}]}
+        return httpx.Response(200, json={'id': f'gen-oss{len(self.calls)}', 'model': 'openai/gpt-oss-120b',
+                                         'provider': 'Crusoe', 'choices': [{'message': message, 'finish_reason': 'stop'}],
+                                         'usage': {'prompt_tokens': 50, 'completion_tokens': 10, 'cost': 0.00001}})
+
+    def transports(self):
+        return {'anthropic': httpx.MockTransport(self.anthropic), 'openrouter': httpx.MockTransport(self.openrouter)}
+
+
+def serve_in_background(link, name, service, stops):
+    stop = threading.Event()
+    thread = threading.Thread(target=portal_compute.serve, args=(link.client(name), service),
+                              kwargs={'stop': stop, 'wait': 0.3}, daemon=True)
+    thread.start()
+    stops.append((stop, thread))
+
+
+@pytest.fixture
+def stops():
+    running = []
+    yield running
+    for stop, thread in running:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_a_general_chat_gets_tool_calls_back_and_then_the_answer(link, tmp_path, stops):
+    needs_chat()
+    cloud = ToolCloud()
+    mrc_service = build_service(link.client('mrc'), (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1',
+                                anthropic_key='test-anthropic', openrouter_key='test-openrouter',
+                                transports=cloud.transports())
+    serve_in_background(link, 'mrc', mrc_service, stops)
+    asker = link.client('hca')
+    first = compute.ask_chat(asker, 'mrc', compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, max_cost_usd=1.0),
+                             timeout=20, poll=1)
+    assert first.status == 'ok' and first.model == HAIKU.address and '低池' in first.reason
+    assert first.message['tool_calls'] == [{'id': 'toolu_1', 'name': 'sensing_presence', 'arguments': {'place': '玄關'}}]
+    done = compute.ask_chat(asker, 'mrc', compute.ChatRequest(
+        [*ASK_PRESENCE, first.message, {'role': 'tool', 'tool_call_id': 'toolu_1', 'content': '有一人'}],
+        tools=TOOLS, max_cost_usd=1.0), timeout=20, poll=1)
+    assert done.message == {'role': 'assistant', 'content': '結果：有一人'}
+    assert cloud.tools == [['sensing_presence'], ['sensing_presence']]
+
+
+def test_a_care_chat_goes_to_the_proxy_worker_never_to_mrcs_cloud(link, tmp_path, stops):
+    needs_chat()
+    cloud = ToolCloud()
+    proxy = proxy_compute.build_proxy(link.client('proxy-compute'), (OSS,), tmp_path / 'proxy', spend_cap_usd='1',
+                                      openrouter_key='test-openrouter', anthropic_key=None,
+                                      transports=cloud.transports())
+    serve_in_background(link, 'proxy-compute', proxy, stops)
+    worker = LocalModel('proxy:openai/gpt-oss-120b', 'proxy-compute', timeout=20)
+    mrc_service = build_service(link.client('mrc'), (worker,), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1',
+                                anthropic_key='test-anthropic', openrouter_key='test-openrouter',
+                                transports=cloud.transports())
+    serve_in_background(link, 'mrc', mrc_service, stops)
+    reply = compute.ask_chat(link.client('hca'), 'mrc', compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, data_class='care'),
+                             timeout=30, poll=1)
+    assert reply.status == 'ok' and reply.model == OSS.address and reply.cost_usd == 0.0
+    assert reply.message['tool_calls'][0]['arguments'] == {'place': '玄關'}
+    assert 'proxy-compute 自己記帳的花費' in reply.reason
+    assert cloud.calls == ['openrouter:openai/gpt-oss-120b']  # MRC 自己的 Haiku 一次都沒被叫
+    assert proxy._spent()[0] == Decimal('0.00001')
+
+
+def test_the_proxy_pays_once_when_the_same_chat_is_handled_twice(tmp_path):
+    needs_chat()
+    cloud = ToolCloud()
+    proxy = proxy_compute.build_proxy(None, (OSS,), tmp_path / 'proxy', spend_cap_usd='1',
+                                      openrouter_key='test-openrouter', transports=cloud.transports())
+    chat = compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, data_class='care', prefer='local')
+    envelope = SimpleNamespace(id='5a' * 16)
+    first, second = proxy.handle_chat(chat, envelope), proxy.handle_chat(chat, envelope)
+    assert first == second and first.status == 'ok' and len(cloud.calls) == 1
+
+
+def test_chat_rules_care_without_a_home_worker_and_no_advisor_route(tmp_path):
+    needs_chat()
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', transports=ToolCloud().transports())
+    care = service.handle_chat(compute.ChatRequest(ASK_PRESENCE, data_class='care'), SimpleNamespace(id='5b' * 16))
+    assert care.status == 'refused' and code_of(care) == 'no_home_worker'
+    path2 = service.handle_chat(compute.ChatRequest(ASK_PRESENCE, max_cost_usd=1.0, overrides={'route': 'path2'}),
+                                SimpleNamespace(id='5c' * 16))
+    assert path2.status == 'error' and code_of(path2) == 'override_not_allowed'

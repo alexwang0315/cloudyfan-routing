@@ -64,6 +64,38 @@ anthropic:claude-sonnet-5-5 作答」；`mrc` 的記錄檔也有同一行。
 
 派工紀錄（`reason`）會寫「指定模型：中池」或「（高風險，高池優先）」。
 
+## 帶工具的對話請求（`cloudyfami.compute.chat`，#130、#122）
+
+格式見平台 `docs/compute.md`。HCA 的 Hermes 這類 agent 送整段對話加工具清單，MRC 回模型的下一個回合；工具呼叫原樣交回，
+由提問端執行，MRC 不記狀態。規則與單題相同：
+
+- 照護題（或 `prefer` 為 `local`）只派本機算力端；沒有就回 `refused`、`code` 為 `no_home_worker`。
+- 雲端只走路徑一（開源先答→低→中→高，或覆寫指定的那一格）；`route: path2` 回 `override_not_allowed`，因為顧問先答
+  要把回答包在 JSON 裡，不支援工具。
+- 費用上限、付費總額度、付費只送一次、品質檢查都照單題的規則；重送同一題讀回收據，不重付。
+- 本機算力端要支援對話（平台 `serve(..., chat=...)`）；不支援的回 `chat_not_supported`，MRC 當成本機算力端不能用。
+
+程式：`ComputeService.handle_chat`；轉換在 `chat_to_openai`／`openai_to_turn`。
+
+## 代測算力端（`proxy_compute.py`，ADR 0042、#130）
+
+機房強主機到位前的替身：在平台上是另一個客戶端（預設 `proxy-compute`），登記進 MRC 設定的 `local`，所以照護題照正式路徑
+派給它；它把題目交給 OpenRouter 的開源模型。強主機到位後只換它背後的模型。
+
+- 它就是只有開源先答一格的 `ComputeService`（`ProxyService`），收到的題目一律改成自己的雲端題：MRC 轉來的是
+  `prefer=local`、`max_cost_usd=0`，它改用自己的每題上限（`--per-request-max`，預設 US$0.05）。
+- 自己的收據、帳本、付費總額度（`--spend-cap`）與品質檢查，在自己的 `--root`，不和 MRC 共用。
+- 花費照實寫在回覆；MRC 那邊對提問者記 0，派工紀錄註明「本機算力端 proxy-compute 自己記帳的花費 US$…」。
+- 研究模式專用（ADR 0042 決定四）：題目會送到 OpenRouter。啟動要加 `--confirm-paid`。
+
+```bash
+PYTHONPATH=<平台>/src .venv/bin/python -m cloudyfan_jev.proxy_compute --portal <平台網址> --token-file <憑證> \
+  --config <設定檔，cloud 要有 open_first> --root <自己的資料夾> --spend-cap 10 --confirm-paid \
+  --openrouter-env-file <金鑰檔> --openrouter-env-name OPENROUTER_API_KEY
+```
+
+MRC 設定檔的 `local` 加一筆 `{"address": "proxy:openai/gpt-oss-120b", "worker": "proxy-compute", "timeout": 120}`。
+
 ## 派工規則
 
 | 情況 | MRC 怎麼做 |

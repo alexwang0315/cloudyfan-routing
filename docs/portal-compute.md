@@ -8,12 +8,35 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 - **本機算力端**：在家裡跑的模型，例如 Scout 上 Ollama 介面的 `qwen3:4b`。它在平台上是另一個客戶端
   （例如 `scout-compute`），MRC 把題目轉過去，不收費。照護資料只能交給它。
 - **雲端模型**：照 ADR 0037 的「廠商:模型」寫法（`anthropic:claude-haiku-5-5`、`openrouter:作者/模型`），
-  經既有的收據與記帳送出。
+  經既有的收據與記帳送出。以**角色**為單位設定（#119），見下一節。
 
 兩段都走平台，所以 Mac、Scout、MRC 在不同網路也能用。訊息格式由平台定義：
 `cloudyfami-portal/docs/compute.md`（`cloudyfami.compute.request`／`.reply` v1）。
 
 程式：`src/cloudyfan_jev/portal_compute.py`。
+
+## 雲端模型的角色與路徑（#119，2026-12-03）
+
+白話：雲端模型分五格，每一格放一個模型；MRC 依「路徑」決定先問哪一格。
+
+| 角色 | `role` | 用途 |
+|---|---|---|
+| 開源先答 | `open_first` | 路徑一第一個作答。原本該放開源模型；暫時放別家模型（例如 Anthropic）時自動標「暫代」 |
+| 顧問先答 | `advisor` | 路徑二先看題目與各池的模型、牌價，排出派哪一池（只分派、不作答，ADR 0034 只分派模式） |
+| 低池／中池／高池 | `low`／`mid`／`high` | 作答的模型 |
+
+| 路徑 | `route` | 怎麼選 |
+|---|---|---|
+| 路徑一：開源先答 | `open_first`（預設） | 依開源先答→低池→中池→高池，派第一個符合下表規則的模型 |
+| 路徑二：顧問先答 | `advisor_first` | 先問顧問，再派它建議的第一個符合規則的池；顧問回覆不能用（不是 JSON、建議不在池內、呼叫失敗）時依 ADR 0038 改派中池，中池關了再找高池、低池。顧問沒設定、沒有池可派，或「顧問＋最便宜的池」的最壞花費超過這題上限時，不呼叫顧問、改走路徑一 |
+
+路徑二一題最多兩次付費呼叫（顧問一次、作答一次），回覆的 `cost_usd` 是兩者合計；兩者的最壞花費合計不得超過
+提問者的 `max_cost_usd`。回覆的 `reason` 開頭是派工紀錄，例如「路徑一：開源先答，開源先答（暫代：
+anthropic:claude-haiku-5-5）作答」或「路徑二：顧問先答，顧問 anthropic:claude-haiku-5-5 建議派中池，中池
+anthropic:claude-sonnet-5-5 作答」；`mrc` 的記錄檔也有同一行。
+
+同一個模型可以擔任好幾個角色（例如 Haiku 同時是開源先答的暫代與低池）；收據的呼叫代號含角色，不會撞號。
+本機算力端（Scout）不屬於任何角色，照下表規則在雲端之前或之後問。
 
 ## 派工規則
 
@@ -21,16 +44,16 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 |---|---|
 | `data_class` 為 `care` | 只派本機算力端（ADR 0003）。沒有本機算力端、或它逾時／出錯，回 `refused` 並說明，**絕不改送雲端** |
 | `prefer` 為 `local` | 同上，只用本機 |
-| `prefer` 為 `auto` | 先問本機算力端；沒回應再依序試雲端 |
+| `prefer` 為 `auto` | 先問本機算力端；沒回應再照路徑問雲端 |
 | `prefer` 為 `cloud` | 先試雲端；都不行再問本機 |
 | `max_cost_usd` 為 0（預設） | 只用不花錢的模型（本機，或牌價為 0 的雲端模型） |
 | 付費模型 | 這一題的最壞花費（牌價 × token 上限，`pilot_bounds` 的算法）不得超過提問者的 `max_cost_usd` |
 | MRC 付費總額度 `--spend-cap` | 帳本已知花費＋這一題最壞花費不得超過；預設 0＝完全不用付費模型；帳本有費用不明的呼叫時停止付費派工 |
 | 付費呼叫失敗 | 不自動換另一個付費模型重試，直接回 `error`，附上實際花費 |
 
-雲端模型的先後：開源 → 低 → 中 → 高（`tier`），同層依最壞花費由低到高。這是「開源先答」慣例的單次版本；
-沒有驗證器可判斷開放題的答案對錯，所以不做逐層升級。依題目難易分流（ADR 0038 顧問先分流，在
-`core/claude/mrc-user-controls` 分支、尚未合併）還沒接上。
+沒有驗證器可判斷開放題的答案對錯，所以兩條路徑都只作答一次、不做逐層升級。ADR 0038 的顧問先分流
+（判斷題目該走路徑一或路徑二，在 `core/claude/mrc-user-controls` 分支、尚未合併）還沒接上；目前由設定的
+`route` 決定整台 MRC 走哪條路徑。
 
 回覆的 `model` 是實際作答的「廠商:模型」；`cost_usd` 是實際花費（本機一律 0；雲端費用未知時先以上限計並在
 `reason` 註明）。平台重交同一題時，雲端呼叫用同一個呼叫代號，直接讀回收據，不會再付一次。
@@ -39,7 +62,8 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 
 白話：付費額度、雲端開關、等 Scout 幾秒、個別模型開關，都可以從主控台改，不用改指令或找人重開。
 改了立即生效，存在 `--root` 資料夾的 `settings.json`，重開後沿用（啟動參數 `--spend-cap` 只在第一次、
-還沒有這個檔案時當初始值）。金鑰與模型清單（設定檔）不經主控台。
+還沒有這個檔案時當初始值）。金鑰與模型清單（設定檔）不經主控台：主控台只能從設定檔已有的模型
+（各角色的模型加上 `catalog`）挑一個換上某個角色。
 
 訊息（kind `text`，UTF-8 JSON，送給 `mrc`；回覆用 `client.reply`，代號是
 `Envelope.reply_to(請求代號, 'mrc', 提問者)`，主控台可用 `only=` 只領這則）：
@@ -47,12 +71,14 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 ```json
 {"type": "cloudyfami.mrc.settings.request", "v": 1, "action": "get"}
 {"type": "cloudyfami.mrc.settings.request", "v": 1, "action": "set",
- "changes": {"spend_cap_usd": 50, "cloud_enabled": true, "local_timeout_s": 60,
-             "models": {"anthropic:claude-sonnet-5-5": false}}}
+ "changes": {"spend_cap_usd": 50, "cloud_enabled": true, "local_timeout_s": 60, "route": "advisor_first",
+             "roles": {"open_first": {"address": "openrouter:openai/gpt-oss-120b"}, "high": {"enabled": false}}}}
 ```
 
 `changes` 只放要改的欄位：`spend_cap_usd`（0 以上）、`cloud_enabled`（true／false）、`local_timeout_s`（5～900 秒）、
-`models`（設定檔裡已有的模型開關，不能新增）。任何一項不合規則就整筆不改、回 `error`。
+`route`（`open_first`／`advisor_first`）、`roles`（`{角色: {"address": 位址, "enabled": true/false}}`，位址要在
+`catalog` 清單裡；還沒指定模型的角色不能開啟）。舊版主控台的 `models`（`{模型位址: 開關}`）仍可用：本機模型照
+位址開關，雲端模型開關它擔任的所有角色。任何一項不合規則就整筆不改、回 `error`。
 
 回覆：
 
@@ -60,11 +86,23 @@ Mac、Scout、HCA 等平台客戶端要用模型時，把問題用平台訊息�
 {"type": "cloudyfami.mrc.settings", "v": 1, "request": "<請求代號>", "status": "ok", "reason": "",
  "can_edit": true,
  "settings": {"spend_cap_usd": 50.0, "cloud_enabled": true, "local_timeout_s": 60,
+              "route": "open_first", "route_label": "路徑一：開源先答",
+              "routes": [{"route": "open_first", "label": "路徑一：開源先答"},
+                         {"route": "advisor_first", "label": "路徑二：顧問先答"}],
+              "roles": [{"role": "open_first", "label": "開源先答", "address": "anthropic:claude-haiku-5-5",
+                         "enabled": true, "stand_in": true, "effort": "low",
+                         "input_per_mtok": "0.10", "output_per_mtok": "0.50"},
+                        {"role": "high", "label": "高池", "address": null, "enabled": false, "stand_in": false}],
+              "catalog": ["anthropic:claude-haiku-5-5", "openrouter:openai/gpt-oss-120b"],
               "models": [{"address": "scout:qwen2.5:3b", "kind": "local", "enabled": true},
-                         {"address": "anthropic:claude-haiku-5-5", "kind": "cloud", "tier": "low", "enabled": true,
+                         {"address": "anthropic:claude-haiku-5-5", "kind": "cloud", "tier": "open_first",
+                          "role": "open_first", "enabled": true, "stand_in": true,
                           "input_per_mtok": "0.10", "output_per_mtok": "0.50"}]},
  "spent_usd": "0.0000775", "unknown_calls": 0, "updated_at": "2026-12-01T05:30:00+00:00", "updated_by": "家人"}
 ```
+
+`roles` 固定列出五個角色（依開源先答、顧問先答、低、中、高的順序），沒指定模型的 `address` 是 null。
+`models` 是給舊版主控台的清單，新畫面請用 `roles`。
 
 誰都可以讀；只有管理者名單（預設 `營運`、`家人`，啟動參數 `--admin` 可改）能改，其他人回 `refused`。
 
@@ -131,8 +169,10 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 - `--root` 放收據、帳本與已回條的訊息代號，不要進版本控制。
 
 設定檔格式見 `examples/portal-compute.json`：`local` 列本機模型位址與平台上的算力端名稱、逾時秒數；
-`cloud` 列位址、層級（`open_source`／`low`／`mid`／`high`）、每百萬 token 牌價，可加 `effort`、OpenRouter 的
-`provider`（固定供應商）與 `accepted_models`（OpenRouter 回報不含前綴的名稱，要列進來）。
+`cloud` 每一筆是一個角色的模型：位址、`role`（`open_first`／`advisor`／`low`／`mid`／`high`，一個角色只能一筆）、
+每百萬 token 牌價，可加 `effort`、OpenRouter 的 `provider`（固定供應商）與 `accepted_models`（OpenRouter 回報
+不含前綴的名稱，要列進來）；`catalog` 格式相同但不寫角色，是備著讓主控台換上去的模型；`route` 是預設路徑
+（主控台改過就以 `settings.json` 為準）。舊設定檔用 `tier` 也可以，`open_source` 當成開源先答。
 
 ## 模型品質檢查（#111，2026-12-02）
 
@@ -150,7 +190,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 | 探測的花費 | 走既有的付費總額度（`spend_cap_usd`）與收據帳本，呼叫代號 `probe-<時間>-<摘要>`；另有每日探測上限（預設 US$0.20，以最壞花費累計，隔天歸零），超過就不探測付費模型。探測題輸出上限預設 512 token，推理模型才答得完 |
 | 不算品質結果 | 付費呼叫結果不明（帳務問題，已有別的防線）、呼叫根本沒送出（`not_dispatched`）；管理者在主控台關掉的模型也不探測 |
 | 被擋時 | `refused` 理由寫「<模型> 品質檢查未過，暫停派工：<最後失敗原因>」；與管理者的模型開關是兩回事 |
-| 看得到 | 設定回覆每個模型多一個 `quality`：`state`（`ok`／`blocked`）、`reason`、`since` |
+| 看得到 | 設定回覆每個模型（`models`）與每個角色（`roles`）多一個 `quality`：`state`（`ok`／`blocked`）、`reason`、`since`；同一個模型擔任好幾個角色時共用同一份紀錄 |
 | 存檔 | `--root` 下的 `quality.json`，重開沿用；設定檔已移除的模型略過 |
 
 探測在 `serve` 的同一個執行緒做：每 30 秒收訊一輪，輪與輪之間跑到期的探測，沒有背景執行緒。所以探測進行時
@@ -166,7 +206,7 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 
 與 `scores/health.py` 的 `HealthStore` 無關：那個是研究用、只看 OpenRouter 供應商外部觀測、不做付費探測、要人明確核可才恢復。
 
-## 已測（`tests/test_portal_compute.py`，39 項，全部離線）
+## 已測（`tests/test_portal_compute.py`，50 項，全部離線）
 
 平台用 `Relay`＋`HttpLink` 在本機起（只放行 127.0.0.1 連線，每個客戶端先在身分登記拿憑證），本機算力端是假的 worker，雲端廠商是
 `MockTransport`。測到：照護資料即使提問者偏好雲端也只到本機；沒有本機算力端時拒絕；本機算力端逾時時拒絕且雲端
@@ -175,6 +215,10 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 重試；同一題處理兩次只付一次；本機算力端廠商經 `VendorTransport` 回答、形狀不符回 400、逾時回 504 且不收費。
 設定：經平台讀寫、非管理者被拒、不合規則整筆不改、關雲端後偏好雲端的題也不出去、關單一模型改派下一個、
 等候秒數照設定、存檔重開沿用。本機算力端沒登記金鑰時照護題回 `refused`、不重試。
+角色（#119）：五個角色都列出、暫代有標示；路徑一由開源先答（暫代）作答並寫進派工紀錄，開源先答關掉改由低池；
+路徑二照顧問建議派池、費用是顧問加作答，顧問回覆不能用改派中池，顧問＋池超過上限改走路徑一；同一個模型擔任
+兩個角色時收據分開；主控台換路徑與角色模型、重開沿用；不合規則整筆不改；舊存檔的模型開關換成角色；新舊設定檔
+都讀得懂。
 
 測試從 `CLOUDYFAMI_PORTAL_SRC`，或往上層資料夾找 `cloudyfami-portal/src` 取得平台程式；找不到就整個略過
 （例如 CI 沒有簽出平台時）。
@@ -182,7 +226,8 @@ PYTHONPATH=/Volumes/MacData/CloudyFan/cloudyfami-portal/src .venv/bin/python -m 
 ## 未做／未知
 
 - **沒有接過真的平台、真的 Scout 或真的付費模型**；全部是本機假平台與假廠商。
-- 依難易挑模型（ADR 0038）尚未接上；目前是固定順序。
+- 依題目分流（ADR 0038 顧問先分流，判斷走路徑一或路徑二）尚未接上；目前整台 MRC 走設定的那一條路徑。
+- 品質檢查狀態（#111）還沒放進設定回覆。
 - MRC 一次處理一題；本機模型慢的時候，後面的題目要排隊。
 - 平台的算力請求沒有「指定模型」欄位，所以一個算力端只服務一個模型；要用 Scout 上好幾個模型，就要起好幾個
   算力端（名稱不同），各自寫進 `local`。

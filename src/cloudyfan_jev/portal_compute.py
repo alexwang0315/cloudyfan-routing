@@ -18,8 +18,15 @@
    超過就不派；帳本有費用不明的呼叫時也不派（``Client`` 本身也會擋）。
 4. 付費呼叫一題最多一次：送出後不管成敗都不再換下一個付費模型（不自動付費重試）。
 
-挑選順序：``auto`` 先本機、再雲端；``cloud`` 先雲端、再本機。雲端依層級（開源→低→中→高）、同層依最壞花費
-由低到高。這是「開源先答」慣例的單次版本；依題目難易分流（ADR 0038 顧問先分流）尚未接上。
+挑選順序：``auto`` 先本機、再雲端；``cloud`` 先雲端、再本機。
+
+雲端模型以**角色**為單位設定（#119）：開源先答、顧問先答、低池、中池、高池，每一格一個模型（「廠商:模型」）。
+開源先答這一格可以暫時由非開源模型代替（例如 Anthropic），會標成「暫代」。雲端怎麼選由設定的路徑決定：
+
+- **路徑一（開源先答）**：依開源先答→低池→中池→高池的順序，派第一個符合規則的模型。
+- **路徑二（顧問先答）**：先把題目與低／中／高池的模型、牌價交給顧問，顧問只排派送順序、不作答
+  （ADR 0034 只分派模式），再派它建議的第一個符合規則的池；顧問回覆不能用時依 ADR 0038 改派中池。
+  一題最多兩次付費呼叫：顧問一次、作答一次；兩者的最壞花費合計不得超過提問者的上限。
 
 ``cloudyfami_portal`` 不是 MRC 的套件相依；用到時才匯入，請把 ``cloudyfami-portal/src`` 放進 ``PYTHONPATH``。
 """
@@ -35,6 +42,7 @@ import os
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 
@@ -45,12 +53,22 @@ from .pilot_bounds import ListPriceBounds
 from .receipt_store import _encoded
 from .vendors import ANTHROPIC, OPENROUTER, AnthropicVendor, VendorTransport, split_address
 
-TIERS = ('open_source', 'low', 'mid', 'high')
+ROLES = ('open_first', 'advisor', 'low', 'mid', 'high')
+ROLE_LABELS = {'open_first': '開源先答', 'advisor': '顧問先答', 'low': '低池', 'mid': '中池', 'high': '高池'}
+POOLS = ('low', 'mid', 'high')
+ROUTES = ('open_first', 'advisor_first')
+ROUTE_LABELS = {'open_first': '路徑一：開源先答', 'advisor_first': '路徑二：顧問先答'}
+# 舊設定檔的層級名稱（tier）對到角色；open_source 就是開源先答。
+_LEGACY_TIERS = {'open_source': 'open_first'}
+_ROLE_ORDER = {role: index for index, role in enumerate(ROLES)}
+_PATH1_ORDER = ('open_first', 'low', 'mid', 'high')
+# ADR 0038（2026-11-26 使用者定案）：顧問回覆不能用時改派中池（Sonnet），中池沒開再依序找。
+_FALLBACK_POOLS = ('mid', 'high', 'low')
+ADVISOR_MAX_OUTPUT_TOKENS = 1024
 SETTINGS_REQUEST = 'cloudyfami.mrc.settings.request'
 SETTINGS_REPLY = 'cloudyfami.mrc.settings'
 SETTINGS_VERSION = 1
 DEFAULT_ADMINS = ('營運', '家人')
-_TIER_ORDER = {tier: index for index, tier in enumerate(TIERS)}
 HOME_COST_BASIS = 'home_compute_no_charge'
 log = logging.getLogger(__name__)
 
@@ -98,21 +116,34 @@ class LocalModel:
 
 @dataclass(frozen=True)
 class CloudModel:
-    """雲端模型。``price`` 是每百萬 token 牌價（``input_per_mtok``／``output_per_mtok``，可含長上下文價），
-    全為 0 表示不花錢。``accepted_models`` 是廠商回報時可接受的名稱（OpenRouter 回報不含前綴的名稱）。
-    ``provider`` 是 OpenRouter 供應商代號，給了就固定不換，牌價才成立。"""
+    """擔任某個角色（``role``，見 ``ROLES``）的雲端模型。``price`` 是每百萬 token 牌價
+    （``input_per_mtok``／``output_per_mtok``，可含長上下文價），全為 0 表示不花錢。``accepted_models`` 是廠商回報時
+    可接受的名稱（OpenRouter 回報不含前綴的名稱）。``provider`` 是 OpenRouter 供應商代號，給了就固定不換，牌價才成立。
+    舊的層級名稱（``open_source``）會換成對應的角色。"""
     address: str
-    tier: str
+    role: str
     price: dict
     accepted_models: tuple = ()
     provider: str | None = None
     effort: str | None = None
 
     def __post_init__(self):
-        if self.tier not in TIERS:
-            raise ValueError('tier must be one of ' + ', '.join(TIERS))
+        object.__setattr__(self, 'role', _LEGACY_TIERS.get(self.role, self.role))
+        if self.role not in ROLES:
+            raise ValueError('role must be one of ' + ', '.join(ROLES))
         object.__setattr__(self, 'price', dict(self.price))
         object.__setattr__(self, 'accepted_models', tuple(self.accepted_models))
+
+    @property
+    def stand_in(self):
+        """開源先答這一格由非開源廠商（不是 OpenRouter）的模型暫時擔任。"""
+        return self.role == 'open_first' and self.address.split(':', 1)[0] != OPENROUTER
+
+    def describe(self):
+        """派工紀錄用的白話，例如「開源先答（暫代：anthropic:claude-haiku-5-5）」。"""
+        if self.stand_in:
+            return f'{ROLE_LABELS[self.role]}（暫代：{self.address}）'
+        return f'{ROLE_LABELS[self.role]} {self.address}'
 
     def messages(self, request):
         return ([{'role': 'system', 'content': request.system}] if request.system else []) + [
@@ -167,11 +198,12 @@ class SettingsError(ValueError):
 class ComputeService:
     """平台客戶端 ``mrc``：收算力請求（``handle``）與設定訊息（``settings_reply``），見 ``serve``。
 
+    ``cloud`` 是各角色目前的模型（一個角色一個）；``catalog`` 是另外備著、可從主控台換上某個角色的模型。
     ``client`` 是雲端用的 ``Client``（沒有雲端模型時可為 None）；收據放在它的根目錄，呼叫代號由
-    請求代號與模型算出，所以平台重交同一題時直接讀回收據，不會再付一次。
+    請求代號、角色與模型算出，所以平台重交同一題時直接讀回收據，不會再付一次。
 
-    可從主控台改的設定：付費總額度、雲端總開關、等本機算力端的秒數、個別模型開關。``settings_path``
-    給了就存檔，重開後沿用；只有 ``admins`` 名單裡的平台客戶端能改。"""
+    可從主控台改的設定：付費總額度、雲端總開關、等本機算力端的秒數、路徑、各角色的模型與開關。
+    ``settings_path`` 給了就存檔，重開後沿用；只有 ``admins`` 名單裡的平台客戶端能改。"""
     portal_client: object
     local: tuple = ()
     cloud: tuple = ()
@@ -184,43 +216,78 @@ class ComputeService:
     settings_path: Path | None = None
     updated_at: str | None = None
     updated_by: str | None = None
+    catalog: tuple = ()
+    route: str = 'open_first'
     quality: QualityRegistry | None = None
     quality_rules: QualityRules = QualityRules()
     clock: object = time.time
 
     def __post_init__(self):
-        self.local, self.cloud = tuple(self.local), tuple(self.cloud)
+        self.local, self.cloud, self.catalog = tuple(self.local), tuple(self.cloud), tuple(self.catalog)
+        roles = [m.role for m in self.cloud]
+        if len(roles) != len(set(roles)):
+            raise ValueError('each role takes one model: ' + ', '.join(sorted({r for r in roles if roles.count(r) > 1})))
+        self.cloud = tuple(sorted(self.cloud, key=lambda m: _ROLE_ORDER[m.role]))
+        if self.route not in ROUTES:
+            raise ValueError('route must be one of ' + ', '.join(ROUTES))
         self.spend_cap_usd = Decimal(str(self.spend_cap_usd))
         if self.spend_cap_usd < 0:
             raise ValueError('spend_cap_usd must be 0 or more')
-        if self.cloud and self.client is None:
+        if (self.cloud or self.catalog) and self.client is None:
             raise ValueError('cloud models need a Client')
         self.disabled, self.admins = frozenset(self.disabled), tuple(self.admins)
         if self.quality is None:
-            self.quality = QualityRegistry(self._addresses(), self.quality_rules, clock=self.clock)
+            addresses = {m.address for m in (*self.local, *self.cloud, *self.catalog)}
+            self.quality = QualityRegistry(sorted(addresses), self.quality_rules, clock=self.clock)
 
     # ---- 設定 ----
 
-    def _addresses(self):
-        return [m.address for m in (*self.local, *self.cloud)]
+    def _known(self):
+        """所有能擔任角色的模型（依位址）：備用清單加上目前各角色的模型。"""
+        known = {m.address: m for m in self.catalog}
+        known.update({m.address: m for m in self.cloud})
+        return known
+
+    def _slot(self, role):
+        return next((m for m in self.cloud if m.role == role), None)
+
+    def _assign(self, role, address):
+        """把 ``address`` 換上 ``role``，回傳新的各角色模型。"""
+        model = replace(self._known()[address], role=role)
+        rest = [m for m in self.cloud if m.role != role]
+        return tuple(sorted([*rest, model], key=lambda m: _ROLE_ORDER[m.role]))
 
     def settings(self):
+        roles = []
+        for role in ROLES:
+            model = self._slot(role)
+            entry = {'role': role, 'label': ROLE_LABELS[role], 'address': None, 'enabled': False, 'stand_in': False}
+            if model is not None:
+                entry.update(address=model.address, enabled=role not in self.disabled, stand_in=model.stand_in,
+                             effort=model.effort, input_per_mtok=str(model.price.get('input_per_mtok')),
+                             output_per_mtok=str(model.price.get('output_per_mtok')),
+                             quality=self.quality.view(model.address))
+            roles.append(entry)
+        # 舊版主控台看的清單：本機模型＋各角色的模型（tier 欄放角色）。
         models = [{'address': m.address, 'kind': 'local', 'enabled': m.address not in self.disabled,
                    'quality': self.quality.view(m.address)} for m in self.local]
-        models += [{'address': m.address, 'kind': 'cloud', 'tier': m.tier, 'enabled': m.address not in self.disabled,
+        models += [{'address': m.address, 'kind': 'cloud', 'tier': m.role, 'role': m.role,
+                    'enabled': m.role not in self.disabled, 'stand_in': m.stand_in,
                     'input_per_mtok': str(m.price.get('input_per_mtok')),
                     'output_per_mtok': str(m.price.get('output_per_mtok')),
                     'quality': self.quality.view(m.address)} for m in self.cloud]
         timeout = self.local_timeout_s if self.local_timeout_s is not None else (
             self.local[0].timeout if self.local else None)
         return {'spend_cap_usd': float(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
-                'local_timeout_s': timeout, 'models': models}
+                'local_timeout_s': timeout, 'route': self.route, 'route_label': ROUTE_LABELS[self.route],
+                'routes': [{'route': r, 'label': ROUTE_LABELS[r]} for r in ROUTES],
+                'roles': roles, 'catalog': sorted(self._known()), 'models': models}
 
     def apply(self, changes, by):
         """先全部驗證、再一次套用；任何一項不合就整筆不改。"""
         if not isinstance(changes, dict) or not changes:
             raise SettingsError('changes 要是有內容的物件')
-        unknown = set(changes) - {'spend_cap_usd', 'cloud_enabled', 'local_timeout_s', 'models'}
+        unknown = set(changes) - {'spend_cap_usd', 'cloud_enabled', 'local_timeout_s', 'models', 'roles', 'route'}
         if unknown:
             raise SettingsError('不認得的設定：' + '、'.join(sorted(unknown)))
         new = {}
@@ -238,16 +305,18 @@ class ComputeService:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 5 <= value <= 900:
                 raise SettingsError('local_timeout_s 要在 5～900 秒之間')
             new['local_timeout_s'] = float(value)
+        if 'route' in changes:
+            if changes['route'] not in ROUTES:
+                raise SettingsError('route 要是 ' + ' 或 '.join(ROUTES))
+            new['route'] = changes['route']
+        cloud, disabled = self.cloud, set(self.disabled)
+        if 'roles' in changes:
+            cloud, disabled = self._role_changes(changes['roles'], cloud, disabled)
         if 'models' in changes:
-            models = changes['models']
-            if not isinstance(models, dict) or not all(isinstance(v, bool) for v in models.values()):
-                raise SettingsError('models 要是「模型位址: true/false」')
-            missing = set(models) - set(self._addresses())
-            if missing:
-                raise SettingsError('設定檔裡沒有這些模型：' + '、'.join(sorted(missing)))
-            disabled = set(self.disabled)
-            for address, enabled in models.items():
-                (disabled.discard if enabled else disabled.add)(address)
+            disabled = self._model_switches(changes['models'], cloud, disabled)
+        if cloud != self.cloud:
+            new['cloud'] = cloud
+        if disabled != set(self.disabled):
             new['disabled'] = frozenset(disabled)
         for name, value in new.items():
             setattr(self, name, value)
@@ -255,11 +324,50 @@ class ComputeService:
         self.updated_by = by
         self.save()
 
+    def _role_changes(self, roles, cloud, disabled):
+        """``{角色: {"address": 位址, "enabled": true/false}}``：換模型（只能從已知模型挑）或開關。"""
+        if not isinstance(roles, dict) or not roles:
+            raise SettingsError('roles 要是「角色: {address, enabled}」')
+        known = self._known()
+        for role, change in roles.items():
+            if role not in ROLES:
+                raise SettingsError(f'不認得的角色 {role}；角色有 ' + '、'.join(ROLES))
+            if not isinstance(change, dict) or not change or set(change) - {'address', 'enabled'}:
+                raise SettingsError(f'{role} 的變更只能有 address 與 enabled')
+            if 'address' in change:
+                if change['address'] not in known:
+                    raise SettingsError(f'{change["address"]} 不在 MRC 的模型清單（設定檔的 cloud 或 catalog）')
+                model = replace(known[change['address']], role=role)
+                cloud = tuple(sorted([*(m for m in cloud if m.role != role), model],
+                                     key=lambda m: _ROLE_ORDER[m.role]))
+            if 'enabled' in change:
+                if not isinstance(change['enabled'], bool):
+                    raise SettingsError(f'{role} 的 enabled 要是 true 或 false')
+                if change['enabled'] and not any(m.role == role for m in cloud):
+                    raise SettingsError(f'{ROLE_LABELS[role]}還沒有指定模型，不能開啟')
+                (disabled.discard if change['enabled'] else disabled.add)(role)
+        return cloud, disabled
+
+    def _model_switches(self, models, cloud, disabled):
+        """舊版主控台的「模型位址: 開關」：本機模型照位址開關；雲端模型開關它擔任的所有角色。"""
+        if not isinstance(models, dict) or not all(isinstance(v, bool) for v in models.values()):
+            raise SettingsError('models 要是「模型位址: true/false」')
+        local = {m.address for m in self.local}
+        missing = set(models) - local - {m.address for m in cloud}
+        if missing:
+            raise SettingsError('設定檔裡沒有這些模型：' + '、'.join(sorted(missing)))
+        for address, enabled in models.items():
+            keys = [address] if address in local else [m.role for m in cloud if m.address == address]
+            for key in keys:
+                (disabled.discard if enabled else disabled.add)(key)
+        return disabled
+
     def save(self):
         if self.settings_path is None:
             return
         data = {'v': SETTINGS_VERSION, 'spend_cap_usd': str(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
-                'local_timeout_s': self.local_timeout_s, 'disabled': sorted(self.disabled),
+                'local_timeout_s': self.local_timeout_s, 'route': self.route,
+                'roles': {m.role: m.address for m in self.cloud}, 'disabled': sorted(self.disabled),
                 'updated_at': self.updated_at, 'updated_by': self.updated_by}
         path = Path(self.settings_path)
         temporary = path.with_name(path.name + '.tmp')
@@ -267,7 +375,8 @@ class ComputeService:
         os.replace(temporary, path)
 
     def load(self):
-        """讀回存檔的設定；檔案不存在就照目前的值寫一份。設定檔已移除的模型開關直接略過。"""
+        """讀回存檔的設定；檔案不存在就照目前的值寫一份。已不在模型清單的位址、不認得的角色直接略過；
+        舊存檔的開關記的是模型位址，換成它擔任的角色。"""
         if self.settings_path is None:
             return
         path = Path(self.settings_path)
@@ -278,7 +387,20 @@ class ComputeService:
         self.spend_cap_usd = Decimal(str(data.get('spend_cap_usd', self.spend_cap_usd)))
         self.cloud_enabled = bool(data.get('cloud_enabled', self.cloud_enabled))
         self.local_timeout_s = data.get('local_timeout_s')
-        self.disabled = frozenset(a for a in data.get('disabled', ()) if a in self._addresses())
+        if data.get('route') in ROUTES:
+            self.route = data['route']
+        known = self._known()
+        for role, address in (data.get('roles') or {}).items():
+            if role in ROLES and address in known:
+                self.cloud = self._assign(role, address)
+        local = {m.address for m in self.local}
+        disabled = set()
+        for key in data.get('disabled', ()):
+            if key in local or key in ROLES:
+                disabled.add(key)
+            else:
+                disabled.update(m.role for m in self.cloud if m.address == key)
+        self.disabled = frozenset(disabled)
         self.updated_at, self.updated_by = data.get('updated_at'), data.get('updated_by')
 
     def settings_reply(self, data, envelope):
@@ -307,8 +429,11 @@ class ComputeService:
         return [replace(m, timeout=self.local_timeout_s) if self.local_timeout_s is not None else m
                 for m in self.local if m.address not in self.disabled]
 
-    def _cloud(self):
-        return [m for m in self.cloud if m.address not in self.disabled] if self.cloud_enabled else []
+    def _slots(self):
+        """目前啟用的角色：``{角色: 模型}``；雲端總開關關掉時是空的。"""
+        if not self.cloud_enabled:
+            return {}
+        return {m.role: m for m in self.cloud if m.role not in self.disabled}
 
     # ---- 算力請求 ----
 
@@ -318,79 +443,165 @@ class ComputeService:
         home_only = request.data_class == 'care' or request.prefer == 'local'
         why_home = ('照護資料只能交給在家裡跑的模型（ADR 0003）' if request.data_class == 'care'
                     else '提問者指定只用本機模型')
-        if home_only and not self._local():
-            return reply('refused', reason=why_home + '，但目前沒有可用的本機算力端')
-        candidates, skipped = self._candidates(request, home_only)
-        if not candidates:
-            return reply('refused', reason='沒有符合規則的模型：' + '；'.join(skipped))
-        failures, attempted = [], False
-        for candidate in candidates:
-            if isinstance(candidate, LocalModel):
-                attempted = True
-                try:
-                    answer = self._ask_local(candidate, request)
-                except LocalUnavailable as error:
-                    failures.append(str(error))
-                    continue
-                if answer.cost_usd:
-                    log.warning('local worker %s reported cost %s; recorded as 0', candidate.worker,
-                                answer.cost_usd)
-                return reply('ok', text=answer.text, model=answer.model or candidate.address, cost_usd=0.0)
-            model, ceiling = candidate
+        notes, local = [], []
+        for model in self._local():
+            blocked = self._quality_skip(model.address)
+            (notes.append(blocked) if blocked else local.append(model))
+        if home_only and not local:
+            return reply('refused', reason='；'.join([why_home + '，但目前沒有可用的本機算力端', *notes]))
+        steps = ('local',) if home_only else ('cloud', 'local') if request.prefer == 'cloud' else ('local', 'cloud')
+        attempted = False
+        for step in steps:
+            if step == 'local':
+                if not local:
+                    notes.append('沒有可用的本機算力端')
+                for model in local:
+                    attempted = True
+                    try:
+                        answer = self._ask_local(model, request)
+                    except LocalUnavailable as error:
+                        notes.append(str(error))
+                        continue
+                    if answer.cost_usd:
+                        log.warning('local worker %s reported cost %s; recorded as 0', model.worker, answer.cost_usd)
+                    return reply('ok', text=answer.text, model=answer.model or model.address, cost_usd=0.0)
+                continue
+            result, tried = self._answer_in_cloud(request, envelope.id, notes)
+            if result is not None:
+                status, fields = result
+                log.info('%s %s: %s', envelope.id, status, fields.get('reason', ''))
+                return reply(status, **fields)
+            attempted = attempted or tried
+        if home_only:
+            return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(notes))
+        if attempted:
+            return reply('error', reason='；'.join(notes))
+        return reply('refused', reason='沒有符合規則的模型：' + '；'.join(notes))
+
+    def _answer_in_cloud(self, request, request_id, notes):
+        """照設定的路徑在雲端作答。回傳（結果, 是否送出過）；結果是（狀態, 回覆欄位），沒有定論時為 None，
+        原因寫進 ``notes``。"""
+        if not self.cloud_enabled:
+            notes.append('雲端模型已在設定中關閉')
+            return None, False
+        slots = {}
+        for role, model in self._slots().items():
+            blocked = self._quality_skip(model.address)
+            if blocked:
+                notes.append(f'{ROLE_LABELS[role]} {blocked}')
+            else:
+                slots[role] = model
+        if not slots:
+            notes.append('沒有啟用的雲端模型')
+            return None, False
+        limit = Decimal(str(request.max_cost_usd))
+        mark = len(notes)
+        if self.route == 'advisor_first':
+            result = self._advisor_first(request, request_id, slots, limit, notes)
+            if result is not None:
+                return result, True
+        why_path_one = notes[mark:]  # 路徑二沒走成的原因，一併寫進派工紀錄
+        result, attempted = self._open_first(request, request_id, slots, limit, notes)
+        if result is not None and why_path_one:
+            status, fields = result
+            result = status, {**fields, 'reason': '；'.join([*why_path_one, fields['reason']])}
+        return result, attempted
+
+    @staticmethod
+    def _over(model, ceiling, limit):
+        return (f'{model.address} 這題最多可能花 US${ceiling:.6f}，超過上限 US${limit}' if limit
+                else f'{model.address} 要付費，但這題的費用上限是 0')
+
+    def _open_first(self, request, request_id, slots, limit, notes):
+        """路徑一：開源先答→低→中→高，派第一個符合規則的；付費呼叫送出後不換下一個。"""
+        attempted = False
+        for role in _PATH1_ORDER:
+            model = slots.get(role)
+            if model is None:
+                continue
+            ceiling = model.ceiling(request)
+            if ceiling > limit:
+                notes.append(self._over(model, ceiling, limit))
+                continue
             blocked = self._spend_blocked(ceiling) if ceiling > 0 else None
             if blocked:
-                failures.append(blocked)
+                notes.append(blocked)
                 continue
-            digest = hashlib.sha256(model.address.encode()).hexdigest()[:12]
-            outcome = self._ask_cloud(model, ceiling, request, f'{envelope.id}.{digest}')
+            outcome = self._ask_cloud(model, ceiling, request, _call_id(request_id, model))
             if outcome is None:
-                failures.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
+                notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
             attempted = True
             status, fields = outcome
             if status == 'ok' or ceiling > 0:  # 付費呼叫送出後不換下一個付費模型
-                return reply(status, **fields)
-            failures.append(fields['reason'])
-        if home_only:
-            return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(failures))
-        return reply('error' if attempted else 'refused', reason='；'.join(failures))
+                return (status, _noted(fields, f'{ROUTE_LABELS["open_first"]}，{model.describe()}作答')), True
+            notes.append(fields['reason'])
+        return None, attempted
 
-    def _quality_skip(self, address):
-        reason = self.quality.blocked(address)
-        return None if reason is None else f'{address} 品質檢查未過，暫停派工：{reason}'
+    def _advisor_first(self, request, request_id, slots, limit, notes):
+        """路徑二：顧問排池內順序（只分派、不作答），再派建議的第一個符合規則的池。
 
-    def _candidates(self, request, home_only):
-        """依規則排好可派的模型；回傳（候選清單, 被排除的原因）。雲端候選是（模型, 最壞花費）。
-        品質檢查封鎖的模型最後才濾掉，所以不改既有的派工規則與順序。"""
-        skipped = []
-        local = []
-        for model in self._local():
-            blocked = self._quality_skip(model.address)
-            (skipped.append(blocked) if blocked else local.append(model))
-        if home_only:
-            return local, skipped
-        limit = Decimal(str(request.max_cost_usd))
-        cloud = []
-        for model in self._cloud():
-            blocked = self._quality_skip(model.address)
+        顧問沒設定、沒有池可派、或連「顧問＋最便宜的池」都超過上限時不呼叫顧問，回傳 None 改走路徑一。
+        顧問一旦送出就有定論：派一次池內模型，或回 ``error``（費用含顧問那一筆）。"""
+        from .advisor_flow import ADVISOR_SYSTEM_DELEGATE_ONLY, parse_decision
+        advisor = slots.get('advisor')
+        pools = {role: slots[role] for role in POOLS if role in slots}
+        if advisor is None:
+            notes.append('顧問先答沒有指定模型或已關閉，改走路徑一')
+            return None
+        if not pools:
+            notes.append('低／中／高池都沒有啟用，顧問無處可派，改走路徑一')
+            return None
+        question = SimpleNamespace(system=ADVISOR_SYSTEM_DELEGATE_ONLY, prompt=_advisor_prompt(request, pools),
+                                   max_output_tokens=ADVISOR_MAX_OUTPUT_TOKENS)
+        advisor_ceiling = advisor.ceiling(question)
+        ceilings = {role: model.ceiling(request) for role, model in pools.items()}
+        least = advisor_ceiling + min(ceilings.values())
+        if least > limit:
+            notes.append(f'顧問先答加上最便宜的池最多可能花 US${least:.6f}，超過上限 US${limit}，改走路徑一')
+            return None
+        blocked = self._spend_blocked(least) if least > 0 else None
+        if blocked:
+            notes.append(blocked)
+            return None
+        outcome = self._ask_cloud(advisor, advisor_ceiling, question, _call_id(request_id, advisor))
+        if outcome is None:
+            notes.append(f'{advisor.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
+            return None
+        status, fields = outcome
+        spent = Decimal(str(fields['cost_usd']))
+        decision = (parse_decision(_unfenced(fields['text']), {role: {'tier': role} for role in pools},
+                                   delegate_only=True) if status == 'ok' else
+                    {'outcome': 'incomplete', 'incomplete_reason': 'advisor_failed', 'recommendations': []})
+        order = [item['setting'] for item in decision['recommendations']]
+        if order:
+            source = '建議'
+        else:
+            source = f'回覆不能用（{decision["incomplete_reason"]}），依規則改'
+            order = [role for role in _FALLBACK_POOLS if role in pools]
+        lead = f'{ROUTE_LABELS["advisor_first"]}，顧問 {advisor.address} {source}'
+        for role in order:
+            model, ceiling = pools[role], ceilings[role]
+            if spent + ceiling > limit:
+                notes.append(self._over(model, spent + ceiling, limit))
+                continue
+            blocked = self._spend_blocked(ceiling) if ceiling > 0 else None
             if blocked:
-                skipped.append(blocked)
+                notes.append(blocked)
                 continue
-            ceiling = model.ceiling(request)
-            if ceiling > limit:
-                skipped.append(f'{model.address} 這題最多可能花 US${ceiling:.6f}，超過上限 US${limit}'
-                               if limit else f'{model.address} 要付費，但這題的費用上限是 0')
+            answer = self._ask_cloud(model, ceiling, request, _call_id(request_id, model))
+            if answer is None:
+                notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
-            cloud.append((model, ceiling))
-        cloud.sort(key=lambda item: (_TIER_ORDER[item[0].tier], item[1]))
-        if not self._local():
-            skipped.append('沒有可用的本機算力端')
-        if not self.cloud_enabled:
-            skipped.append('雲端模型已在設定中關閉')
-        elif not self._cloud():
-            skipped.append('沒有啟用的雲端模型')
-        ordered = cloud + local if request.prefer == 'cloud' else local + cloud
-        return ordered, skipped
+            a_status, a_fields = answer
+            if a_status != 'ok' and ceiling == 0:
+                notes.append(a_fields['reason'])
+                continue
+            total = spent + Decimal(str(a_fields['cost_usd']))
+            return a_status, _noted({**a_fields, 'cost_usd': float(total)},
+                                    f'{lead}派{ROLE_LABELS[role]}，{model.describe()}作答')
+        return 'error', {'model': advisor.address, 'cost_usd': float(spent),
+                         'reason': '；'.join([f'{lead}，但沒有可派的池', *notes])}
 
     def _spend_blocked(self, ceiling):
         """MRC 自己的付費總額度：已知花費＋最壞花費不得超過；有費用不明的呼叫就不再付費。"""
@@ -404,6 +615,10 @@ class ComputeService:
             return (f'MRC 付費額度不夠：已花 US${spent}，這題最多 US${ceiling:.6f}，'
                     f'總額度 US${self.spend_cap_usd}')
         return None
+
+    def _quality_skip(self, address):
+        reason = self.quality.blocked(address)
+        return None if reason is None else f'{address} 品質檢查未過，暫停派工：{reason}'
 
     def _ask_local(self, model, request, *, probe=None):
         """問本機算力端並記一筆品質結果；失敗照樣丟 ``LocalUnavailable``。"""
@@ -475,7 +690,7 @@ class ComputeService:
     def run_due_probes(self):
         """對該探測的啟用模型各問一題（在 ``serve`` 的主執行緒跑，不開背景執行緒）。回傳探測過的位址。"""
         compute = portal()
-        active = {m.address: m for m in (*self._local(), *self._cloud())}
+        active = {m.address: m for m in (*self._local(), *self._slots().values())}
         probed = []
         for address in self.quality.due_probes(set(active)):
             model = active[address]
@@ -513,6 +728,35 @@ class ComputeService:
 def _plain_head(text):
     text = ' '.join((text or '').split())
     return '「' + (text[:40] + '…' if len(text) > 40 else text) + '」'
+
+
+def _call_id(request_id, model):
+    """收據的呼叫代號：請求代號＋角色與模型的雜湊。同一個模型擔任顧問又作答時不會撞號。"""
+    return f'{request_id}.{hashlib.sha256(f"{model.role}:{model.address}".encode()).hexdigest()[:12]}'
+
+
+def _noted(fields, note):
+    """在回覆的 reason 前面加上派工紀錄（走哪條路徑、哪個角色作答）。"""
+    return {**fields, 'reason': '；'.join(filter(None, [note, fields.get('reason')]))}
+
+
+def _unfenced(text):
+    """去掉模型常加的 ```json 圍欄；其他照原樣交給嚴格解析。"""
+    text = (text or '').strip()
+    if text.startswith('```') and text.endswith('```'):
+        text = text[3:-3]
+        text = text[4:] if text.startswith('json') else text
+    return text.strip()
+
+
+def _advisor_prompt(request, pools):
+    """顧問看到的內容：題目（含系統提示）與池內各角色的模型、努力程度、牌價；不含其他欄位。"""
+    task = {'prompt': request.prompt, **({'system': request.system} if request.system else {})}
+    pool = [{'setting': role, 'tier': role, 'model_version': model.address, 'effort': model.effort,
+             'price': {'input_per_mtok': str(model.price.get('input_per_mtok')),
+                       'output_per_mtok': str(model.price.get('output_per_mtok'))}}
+            for role, model in pools.items()]
+    return json.dumps({'task': task, 'pool': pool}, ensure_ascii=False, sort_keys=True)
 
 
 def _settings_data(envelope):
@@ -623,14 +867,29 @@ class _NoOpenRouter(httpx.BaseTransport):
         return httpx.Response(400, json={'error': {'code': 400, 'message': 'openrouter_not_configured'}})
 
 
+@dataclass(frozen=True)
+class Config:
+    """設定檔的內容：本機模型、各角色的雲端模型、備用模型清單、預設路徑。"""
+    local: tuple = ()
+    cloud: tuple = ()
+    catalog: tuple = ()
+    route: str = 'open_first'
+
+
+def _cloud_model(item, role):
+    return CloudModel(item['address'], role, item['price'], tuple(item.get('accepted_models', ())),
+                      item.get('provider'), item.get('effort'))
+
+
 def load_config(path):
-    """讀設定檔，回傳（本機模型, 雲端模型）。格式見 docs/portal-compute.md。"""
+    """讀設定檔。格式見 docs/portal-compute.md：``cloud`` 每一筆有 ``role``（舊檔用 ``tier``，``open_source``
+    即開源先答）；``catalog`` 是沒有角色、可從主控台換上去的模型；``route`` 是預設路徑。"""
     data = json.loads(Path(path).read_text())
     local = tuple(LocalModel(item['address'], item['worker'], float(item.get('timeout', 120)))
                   for item in data.get('local', []))
-    cloud = tuple(CloudModel(item['address'], item['tier'], item['price'], tuple(item.get('accepted_models', ())),
-                             item.get('provider'), item.get('effort')) for item in data.get('cloud', []))
-    return local, cloud
+    cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
+    catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
+    return Config(local, cloud, catalog, data.get('route', 'open_first'))
 
 
 def load_quality_rules(path):
@@ -639,27 +898,29 @@ def load_quality_rules(path):
 
 
 def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrouter_key=None, anthropic_key=None,
-                  anthropic_workspace_id=None, transports=None, quality_rules=None, clock=time.time):
+                  anthropic_workspace_id=None, transports=None, catalog=(), route='open_first', quality_rules=None,
+                  clock=time.time):
     """組出 ``ComputeService``。``transports`` 給測試替換對外通道：``{'openrouter': ..., 'anthropic': ...}``。"""
     transports = transports or {}
     vendors = {}
     names = {OPENROUTER, ANTHROPIC}
-    anthropic_prices = {split_address(m.address, names)[1]: m.price for m in cloud
+    every = (*cloud, *catalog)
+    anthropic_prices = {split_address(m.address, names)[1]: m.price for m in every
                         if split_address(m.address, names)[0] == ANTHROPIC}
     if anthropic_prices:
         if not anthropic_key:
             raise ValueError('雲端設定有 Anthropic 模型，需要 Anthropic 金鑰')
         vendors[ANTHROPIC] = AnthropicVendor(anthropic_key, anthropic_prices, transport=transports.get(ANTHROPIC),
                                              workspace_id=anthropic_workspace_id)
-    if any(split_address(m.address, names)[0] == OPENROUTER for m in cloud) and not openrouter_key:
+    if any(split_address(m.address, names)[0] == OPENROUTER for m in every) and not openrouter_key:
         raise ValueError('雲端設定有 OpenRouter 模型，需要 OpenRouter 金鑰')
     client = None
-    if cloud:
+    if every:
         openrouter = transports.get(OPENROUTER) or (httpx.HTTPTransport() if openrouter_key else _NoOpenRouter())
         http = httpx.Client(transport=VendorTransport(openrouter, vendors))
         client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
-    return ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)),
-                          quality_rules=quality_rules or QualityRules(), clock=clock)
+    return ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
+                          route=route, quality_rules=quality_rules or QualityRules(), clock=clock)
 
 
 def main(argv=None):
@@ -692,11 +953,12 @@ def main(argv=None):
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     client = connect_portal(args.portal, args.name, token, root)
-    local, cloud = load_config(args.config)
-    service = build_service(client, local, cloud, root, spend_cap_usd=spend_cap,
+    config = load_config(args.config)
+    service = build_service(client, config.local, config.cloud, root, spend_cap_usd=spend_cap,
                             openrouter_key=key_from_args(args, OPENROUTER),
                             anthropic_key=key_from_args(args, ANTHROPIC),
                             anthropic_workspace_id=args.anthropic_workspace_id,
+                            catalog=config.catalog, route=config.route,
                             quality_rules=load_quality_rules(args.config))
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
     service.admins = tuple(args.admin or DEFAULT_ADMINS)
@@ -704,8 +966,11 @@ def main(argv=None):
     service.load()
     service.quality.path = root / 'quality.json'
     service.quality.load()
-    log.info('serving as %s: %d local, %d cloud, spend cap US$%s, cloud %s, admins %s', args.name, len(local),
-             len(cloud), service.spend_cap_usd, 'on' if service.cloud_enabled else 'off', '、'.join(service.admins))
+    roles = '、'.join(f'{ROLE_LABELS[m.role]}={m.address}{"（暫代）" if m.stand_in else ""}'
+                     f'{"（關）" if m.role in service.disabled else ""}' for m in service.cloud)
+    log.info('serving as %s: %d local, %s, %s, spend cap US$%s, cloud %s, admins %s', args.name,
+             len(service.local), roles or 'no cloud roles', ROUTE_LABELS[service.route], service.spend_cap_usd,
+             'on' if service.cloud_enabled else 'off', '、'.join(service.admins))
     try:
         serve(client, service)
     except KeyboardInterrupt:

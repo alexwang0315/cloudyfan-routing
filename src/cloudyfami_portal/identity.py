@@ -17,6 +17,10 @@ one in a base's copy of a cloud of the other kind, may message no one here. Cons
 `permission.permitted` decides with them. A base also keeps a copy of the cloud's clients and consents,
 so it can decide offline for clients homed elsewhere.
 
+Phase one open (#129) is a setting written here too, so `serve`, the operator console and `admin`
+all see the same one, and switching it takes effect without a restart. While it is on, `permission`
+lets any two registered, enabled clients message each other, the research boundary included.
+
 The registry and the key directory live in the relay's database file, each in a table of its own.
 The relay knows nothing about them.
 """
@@ -189,6 +193,18 @@ class Registry:
             row = self._db.execute("SELECT value FROM settings WHERE key = 'research'").fetchone()
         return None if row is None else row['value'] == '1'
 
+    @property
+    def phase_one_open(self):
+        """Whether every registered client may message every other (#129)."""
+        with self._lock:
+            row = self._db.execute("SELECT value FROM settings WHERE key = 'phase_one_open'").fetchone()
+        return row is not None and row['value'] == '1'
+
+    def set_phase_one_open(self, on):
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('phase_one_open', ?)",
+                             (str(int(on)),))
+
     def claim_mode(self, research):
         """Make sure this database is for the given kind of instance, writing it down if nothing did yet."""
         kinds = {principal.research for principal in self.list() if principal.role is Role.CLIENT}
@@ -334,7 +350,7 @@ class Registry:
 
     def permission(self, sender, recipient, kind=None):
         """The Verdict on `sender` messaging `recipient`, with a message of `kind` if given."""
-        parties, mode = {}, self.research
+        parties, mode, open_ = {}, self.research, self.phase_one_open
         for name in (recipient, sender):
             parties[name] = self.party(name)
             if parties[name] is None:
@@ -342,20 +358,23 @@ class Registry:
             principal = self.get(name)
             if principal is not None and principal.disabled:
                 return Verdict(False, DISABLED, f'{name} 已停用')
-            if mode is not None and parties[name].research != mode:
+            if not open_ and mode is not None and parties[name].research != mode:
                 return Verdict(False, RESEARCH_BOUNDARY, f'{name} 是{_kind(parties[name].research)}的客戶端，'
                                                          f'不屬於這個{_kind(mode)}')
-        return permitted(parties[sender], parties[recipient], self.consents(), kind)
+        return permitted(parties[sender], parties[recipient], self.consents(), kind, phase_one_open=open_)
 
     def contacts(self, client):
         """Whom `client` may message and why, and the consents waiting on one side."""
         me = self._party(client)
-        consents = self.consents()
+        consents, open_ = self.consents(), self.phase_one_open
         listing = {'client': client, 'household': me.customer, 'contacts': [], 'asked_me': [], 'i_asked': []}
+        if open_:
+            listing['phase_one_open'] = True
+        disabled = {principal.name for principal in self.list() if principal.disabled}
         for name, peer in sorted(self.parties().items()):
-            if name == client:
+            if name == client or (open_ and name in disabled):
                 continue
-            match relation(me, peer, consents):
+            match relation(me, peer, consents, phase_one_open=open_):
                 case None:
                     pass
                 case 'asked_me' | 'i_asked' as pending:
@@ -368,19 +387,19 @@ class Registry:
         """Record `client`'s consent to message `peer`. Returns how the two stand now."""
         me, them = self._pair(client, peer)
         verdict = permitted(me, them, set())
-        if verdict.reason in (EXTERNAL, RESEARCH_BOUNDARY):
+        if verdict.reason in (EXTERNAL, RESEARCH_BOUNDARY) and not self.phase_one_open:
             raise Refused(verdict)
         with self._lock:
             self._db.execute('INSERT OR IGNORE INTO consents (granter, peer, created_at) VALUES (?, ?, ?)',
                              (client, peer, self._clock()))
-        return relation(me, them, self.consents())
+        return relation(me, them, self.consents(), phase_one_open=self.phase_one_open)
 
     def withdraw(self, client, peer):
         """Withdraw `client`'s consent to message `peer`. Returns how the two stand now."""
         me, them = self._pair(client, peer)
         with self._lock:
             self._db.execute('DELETE FROM consents WHERE granter = ? AND peer = ?', (client, peer))
-        return relation(me, them, self.consents())
+        return relation(me, them, self.consents(), phase_one_open=self.phase_one_open)
 
     def quota(self, name):
         """The limits for messages sent as `name` (#105): its own where the operator set them, the

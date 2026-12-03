@@ -256,7 +256,7 @@ async function loadPeople() {
   options($('#trustWho'), people.map((item) => item.name).concat(asking ? [asking] : []));
   for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
   if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
-  const RELATION = { same_household: '同一戶', mutual: '已互相加入', research: '研究用' };
+  const RELATION = { phase_one_open: '全開', same_household: '同一戶', mutual: '已互相加入', research: '研究用' };
   $('#people').replaceChildren(
     ...listing.asked_me.map((name) => el('div', { class: 'msg' }, el('div', {}, `${name} 想和你互傳`),
       el('div', { class: 'row' }, el('button', { onclick: () => consent(name, true) }, '同意')))),

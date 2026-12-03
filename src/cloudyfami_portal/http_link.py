@@ -329,7 +329,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     if published is None:
                         raise NotFound(f'{name} has not published a key here')
                     party = registry.party(name)
-                    return 200, {**published.to_json(), 'hca': bool(party and party.hca)}
+                    record = {**published.to_json(), 'hca': bool(party and party.hca)}
+                    return 200, {**record, 'phase_one_open': True} if registry.phase_one_open else record
                 case 'GET', ['v1', 'keys']:
                     allow(Action.LIST_KEYS)
                     return 200, {'keys': [published.to_json() for published in registry.keys.list()]}
@@ -552,8 +553,9 @@ class PortalClient:
         self.keep_receipts = False
         self.refused = deque(maxlen=100)
         self._peer_keys = {}
-        # peer -> (is an HCA, monotonic time looked up). "Not an HCA" is looked up again after
-        # hca_recheck_seconds, so a peer flagged later is held to the HCA rules without a restart.
+        # peer -> (held to the HCA rules, monotonic time looked up), looked up again after
+        # hca_recheck_seconds, so a peer flagged later, or phase one open switched (#129), counts
+        # without a restart.
         self._peer_is_hca = {}
         self.hca_recheck_seconds = 60.0
         self._published = False
@@ -660,16 +662,17 @@ class PortalClient:
             public_key = base64.b64decode(record['public_key'])
             self._keys().pin(peer, public_key)
             self._peer_keys[peer] = public_key
-            self._peer_is_hca[peer] = (record.get('hca') is True, time.monotonic())
+            self._peer_is_hca[peer] = (_held_to_hca_rules(record), time.monotonic())
         return self._peer_keys[peer]
 
     def peer_is_hca(self, peer):
-        """Whether the directory at this client's home says `peer` is a household's HCA, looked up now."""
-        return self._directory_record(peer).get('hca') is True
+        """Whether the directory at this client's home says `peer` is a household's HCA held to the HCA
+        rules, looked up now. While the portal is phase one open (#129) none is."""
+        return _held_to_hca_rules(self._directory_record(peer))
 
     def _sender_is_hca(self, peer):
         is_hca, looked_up = self._peer_is_hca[peer]
-        if not is_hca and time.monotonic() - looked_up >= self.hca_recheck_seconds:
+        if time.monotonic() - looked_up >= self.hca_recheck_seconds:
             try:
                 is_hca = self.peer_is_hca(peer)
             except PortalError as error:
@@ -931,3 +934,8 @@ class PortalClient:
             raise PortalUnreachable(f'cannot reach the portal at {self._base}: {reason}') from exc
         self.connectivity = self.connectivity.observe(True)
         return result
+
+
+def _held_to_hca_rules(record):
+    """Whether a key record from the directory names an HCA whose messages must follow #99's rules."""
+    return record.get('hca') is True and record.get('phase_one_open') is not True

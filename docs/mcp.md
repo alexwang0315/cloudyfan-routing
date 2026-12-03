@@ -95,7 +95,7 @@ claude mcp remove cloudyfami-portal -s user
 | `--name` | 這個代理在平台上的名稱 | 依序找 `CLOUDYFAMI_PORTAL_NAME`、設定檔 |
 | `--token-file` | 存這個代理憑證的檔案 | 先找 `CLOUDYFAMI_PORTAL_TOKEN`（它優先於這個參數），最後找設定檔的 `token` |
 | `--save-dir` | 收到的檔案存放處（設定檔有 `quarantine` 時以它為準） | `~/Downloads/cloudyfami-portal` |
-| `--policy` | 人寫的設定檔：收件人名單、外送資料夾、隔離資料夾、大小上限、關掉的工具 | `<狀態資料夾>/mcp-<名稱>.toml`；沒有這個檔就只收不送 |
+| `--policy` | 人寫的設定檔：收件人名單、外送資料夾、隔離資料夾、大小上限、關掉的工具 | `<狀態資料夾>/mcp-<名稱>.toml`；沒有這個檔就只收不送，平台第一階段全開時例外，可以送給任何已登記的客戶端（#129） |
 | `--state-dir` | 這個代理的金鑰與記下的對方指紋，以及回條過的訊息代號（重開後不重複） | 依序找 `CLOUDYFAMI_PORTAL_STATE_DIR`、`~/.local/state/cloudyfami-portal` |
 
 設定檔的格式與位置見[使用說明](usage.md)的「設定檔」一節。

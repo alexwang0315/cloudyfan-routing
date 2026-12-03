@@ -10,6 +10,10 @@ Research mode (#104, ADR 0039 decision 2, rule 14): the researcher's own clients
 openness among themselves (any of them may send anything, files included, to any other), and between
 a research client and any other client nothing passes, either way.
 
+Phase one open (#129, ADR 0043): while the operator switches it on, every registered client may send
+anything to every other, across households and the research boundary, HCA files included. Tokens and
+end-to-end encryption still hold: an unregistered or disabled client is refused before this rule.
+
 `permitted` is the whole rule. It is pure: the registry looks the parties and consents up and hands
 them in.
 """
@@ -27,6 +31,7 @@ HCA_FILE = 'hca_file'
 RESEARCH = 'research'
 RESEARCH_BOUNDARY = 'research_boundary'
 DISABLED = 'disabled'
+PHASE_ONE_OPEN = 'phase_one_open'
 I_ASKED = 'i_asked'
 ASKED_ME = 'asked_me'
 
@@ -74,12 +79,14 @@ class Refused(Exception):
         self.verdict = verdict
 
 
-def permitted(sender, recipient, consents, kind=None):
+def permitted(sender, recipient, consents, kind=None, *, phase_one_open=False):
     """May `sender` message `recipient`? Both are Parties; `consents` holds (granter, peer) pairs.
-    With `kind`, may it send a message of that Kind?
+    With `kind`, may it send a message of that Kind? `phase_one_open` lets everything through.
 
     Apart from what kind of message, the rule is symmetric: if one may message the other, the other
     may answer."""
+    if phase_one_open:
+        return Verdict(True, PHASE_ONE_OPEN, '第一階段全開，已登記的客戶端之間都能互傳')
     s, r = sender, recipient
     if s.research or r.research:
         if s.research and r.research:
@@ -102,10 +109,10 @@ def permitted(sender, recipient, consents, kind=None):
                                       f'還沒同意的是 {"、".join(missing)}')
 
 
-def relation(client, peer, consents):
+def relation(client, peer, consents, *, phase_one_open=False):
     """How `client` stands with `peer`: the reason they may message each other, I_ASKED or ASKED_ME
     while only one side consented, or None."""
-    verdict = permitted(client, peer, consents)
+    verdict = permitted(client, peer, consents, phase_one_open=phase_one_open)
     if verdict.allowed:
         return verdict.reason
     if verdict.reason == NO_CONSENT:
@@ -117,6 +124,7 @@ def relation(client, peer, consents):
 
 
 RELATION_TEXT = {
+    PHASE_ONE_OPEN: '第一階段全開，可以互傳',
     RESEARCH: '研究模式，彼此全開',
     SAME_HOUSEHOLD: '同一戶，本來就能互傳',
     SERVICE: '平台服務，本來就能互傳',

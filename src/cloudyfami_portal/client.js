@@ -194,19 +194,28 @@ const pinnedFp = (pinned) => pinned.length === 64 ? displayFp(unhex(pinned)) : s
 function pins(me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-pins${STORE}/${me}`) || '{}'); } catch (_) { return {}; } }
 function savePins(me, value) { try { localStorage.setItem(`cloudyfami-pins${STORE}/${me}`, JSON.stringify(value)); } catch (_) {} }
 const peerKeys = new Map();
-// peer -> { hca, at }. "Not an HCA" is looked up again after a minute, as in PortalClient.
+// peer -> { hca, at }: held to the HCA rules, looked up again after a minute, as in PortalClient.
 const peerIsHca = new Map();
+// Same as http_link._held_to_hca_rules: while the portal is phase one open (#129) no HCA is.
+function heldToHcaRules(record) { return record.hca === true && record.phase_one_open !== true; }
 async function senderIsHca(peer) {
   const known = peerIsHca.get(peer);
-  if (known && (known.hca || Date.now() - known.at < 60000)) return known.hca;
-  const record = await api('GET', `/v1/keys/${path(peer)}`);
-  peerIsHca.set(peer, { hca: record.hca === true, at: Date.now() });
-  return record.hca === true;
+  if (known && Date.now() - known.at < 60000) return known.hca;
+  let record;
+  try {
+    record = await api('GET', `/v1/keys/${path(peer)}`);
+  } catch (error) {
+    // Keep the last answer and look again with the next message, as PortalClient does.
+    if (known) return known.hca;
+    throw error;
+  }
+  peerIsHca.set(peer, { hca: heldToHcaRules(record), at: Date.now() });
+  return heldToHcaRules(record);
 }
 async function directoryKey(peer) {
   try {
     const record = await api('GET', `/v1/keys/${path(peer)}`);
-    peerIsHca.set(peer, { hca: record.hca === true, at: Date.now() });
+    peerIsHca.set(peer, { hca: heldToHcaRules(record), at: Date.now() });
     return fromBase64(record.public_key);
   } catch (error) {
     if (error.status !== 404) throw error;

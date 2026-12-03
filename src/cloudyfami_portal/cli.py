@@ -267,7 +267,7 @@ def cmd_clients(args):
     return 0
 
 
-REASON_TEXT = {'research': '研究模式', 'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
+REASON_TEXT = {'phase_one_open': '第一階段全開', 'research': '研究模式', 'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
 
 
 def cmd_contacts(args):
@@ -308,7 +308,8 @@ def cmd_mcp(args):
                                    or state.resolve().is_relative_to(folder.resolve())):
             raise SettingsError(f'{folder} 和狀態資料夾 {state} 重疊；收件與外送都要用另外的資料夾')
     if not path.exists():
-        print(f'cloudyfami-portal mcp: 找不到設定檔 {path}，這個代理只能收、不能送', file=sys.stderr)
+        print(f'cloudyfami-portal mcp: 找不到設定檔 {path}；平台第一階段全開時可以送給任何已登記的客戶端，'
+              f'否則只能收、不能送', file=sys.stderr)
     elif not policy.recipients:
         print(f'cloudyfami-portal mcp: {path} 沒有列出收件人，這個代理只能收、不能送', file=sys.stderr)
     McpServer(client, args.save_dir, policy).serve()
@@ -448,6 +449,12 @@ def cmd_home(args):
     return 0
 
 
+PHASE_ONE_TEXT = {
+    True: '第一階段全開：已登記的客戶端之間不用通訊許可，HCA 可以傳檔、可以不附標示；沒有憑證的照舊擋在外面。',
+    False: '第一階段全開已關：通訊許可、HCA 傳檔與標示、研究模式隔開照第二階段規則。',
+}
+
+
 def cmd_admin(args):
     registry = Registry(args.db)
     try:
@@ -478,6 +485,10 @@ def cmd_admin(args):
                                        spool_bytes=None if megabytes is None else megabytes * 1024 * 1024,
                                        reset=args.reset)
             print(json.dumps({'name': args.name, **quota.to_json()}, ensure_ascii=False))
+        elif args.action == 'phase-one':
+            if args.state != 'show':
+                registry.set_phase_one_open(args.state == 'on')
+            print(PHASE_ONE_TEXT[registry.phase_one_open], file=sys.stderr)
         elif args.action == 'consents':
             consents = registry.own_consents()
             for granter, peer in sorted(consents):
@@ -627,6 +638,9 @@ def cmd_serve(args):
     if not registry.list():
         print(f'warning: no one is registered in {args.db}, so every request except /health and the console '
               f'will be refused. Register with: cloudyfami-portal admin add NAME --role client --db {args.db}',
+              file=sys.stderr, flush=True)
+    if registry.phase_one_open:
+        print(f'{PHASE_ONE_TEXT[True]}（關掉：cloudyfami-portal admin phase-one off --db {args.db}）',
               file=sys.stderr, flush=True)
     transfers = Transfers(relay, spool, limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
@@ -901,6 +915,11 @@ def build_parser():
         actions.add_parser(action, parents=[on_db], help=text).add_argument('name')
     actions.add_parser('list', parents=[on_db], help='list principals with household and flags (never tokens)')
     actions.add_parser('consents', parents=[on_db], help='list who consented to message whom across households')
+    phase_one = actions.add_parser('phase-one', parents=[on_db],
+                                   help='phase one open (#129, ADR 0043): every registered client may message '
+                                        'every other, files and unlabelled HCA messages included; tokens and '
+                                        'encryption still hold. Takes effect without a restart')
+    phase_one.add_argument('state', choices=('on', 'off', 'show'))
     return parser
 
 

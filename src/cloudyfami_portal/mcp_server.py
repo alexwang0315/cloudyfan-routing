@@ -128,6 +128,9 @@ class Policy:
     quarantine: Path | None = None
     max_receive_bytes: int = DEFAULT_MAX_RECEIVE_MB * 1024 * 1024
     disabled_tools: frozenset = field(default_factory=frozenset)
+    # No policy file at all: while the portal is phase one open (#129) the agent may send to anyone the
+    # portal lets it, and to no one otherwise.
+    from_file: bool = True
 
     @classmethod
     def load(cls, path, *, required=False):
@@ -137,7 +140,7 @@ class Policy:
         if not path.exists():
             if required:
                 raise PolicyError(f'找不到 MCP 設定檔 {path}')
-            return cls()
+            return cls(from_file=False)
         try:
             data = tomllib.loads(path.read_text(encoding='utf-8'))
         except (OSError, tomllib.TOMLDecodeError) as error:
@@ -182,9 +185,16 @@ class Policy:
         return cls(frozenset(recipients), folders['outbox'], folders['quarantine'], int(megabytes * 1024 * 1024),
                    frozenset(disabled) | (SENDING_TOOLS if receive_only else frozenset()))
 
-    def check_recipient(self, recipient):
-        if recipient not in self.recipients:
-            raise Refused(f'{recipient} 不在 MCP 設定檔的收件人名單上，不能送。要加，請使用者自己改設定檔')
+    def check_recipient(self, recipient, client):
+        """Refuse `recipient` unless the policy lists it or, with no policy file, `client`'s portal is
+        phase one open. The portal still decides who may message whom."""
+        if recipient in self.recipients:
+            return
+        if not self.from_file:
+            if client.contacts().get('phase_one_open') is True:
+                return
+            raise Refused('沒有 MCP 設定檔，平台也不是第一階段全開，不能送。要送，請使用者寫設定檔列出收件人')
+        raise Refused(f'{recipient} 不在 MCP 設定檔的收件人名單上，不能送。要加，請使用者自己改設定檔')
 
     def outgoing_file(self, path):
         """`path` resolved, if it is a regular file inside the outbox; symbolic links are followed first.
@@ -314,7 +324,7 @@ class McpServer:
         text = _argument(arguments, 'text', str, required=True)
         kind = Kind.SIGNAL if _argument(arguments, 'signal', bool, False) else Kind.TEXT
         wait = _seconds(arguments, 'wait_ack_seconds')
-        self.policy.check_recipient(recipient)
+        self.policy.check_recipient(recipient, self.client)
         sent = self.client.send(recipient, text, kind)
         state = self.client.status(sent.id, until=State.ACKED, wait=wait)['state'] if wait else 'queued'
         return {'id': sent.id, 'recipient': recipient, 'size': sent.size, 'state': state}
@@ -343,7 +353,7 @@ class McpServer:
 
     def _send_file(self, arguments):
         recipient = _argument(arguments, 'recipient', str, required=True)
-        self.policy.check_recipient(recipient)
+        self.policy.check_recipient(recipient, self.client)
         path = self.policy.outgoing_file(_argument(arguments, 'path', str, required=True))
         _, info = self.client.send_file(recipient, path)
         return {'id': info.id, 'recipient': recipient, 'name': info.name, 'size': info.size,

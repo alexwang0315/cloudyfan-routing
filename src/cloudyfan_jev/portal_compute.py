@@ -25,7 +25,8 @@
 
 - **路徑一（開源先答）**：依開源先答→低池→中池→高池的順序，派第一個符合規則的模型。
 - **路徑二（顧問先答）**：先把題目與低／中／高池的模型、牌價交給顧問，顧問只排派送順序、不作答
-  （ADR 0034 只分派模式），再派它建議的第一個符合規則的池；顧問回覆不能用時依 ADR 0038 改派中池。
+  先問顧問：能答就自己答（一題只付顧問一次）；判斷該交給別人時才排出派送順序，再派它建議的第一個符合規則的池
+  （ADR 0034 的作答／改派模式）；顧問回覆不能用時依 ADR 0038 改派中池。
   一題最多兩次付費呼叫：顧問一次、作答一次；兩者的最壞花費合計不得超過提問者的上限。
 
 ``cloudyfami_portal`` 不是 MRC 的套件相依；用到時才匯入，請把 ``cloudyfami-portal/src`` 放進 ``PYTHONPATH``。
@@ -65,6 +66,10 @@ _PATH1_ORDER = ('open_first', 'low', 'mid', 'high')
 # ADR 0038（2026-11-26 使用者定案）：顧問回覆不能用時改派中池（Sonnet），中池沒開再依序找。
 _FALLBACK_POOLS = ('mid', 'high', 'low')
 ADVISOR_MAX_OUTPUT_TOKENS = 1024
+# 「顧問先答」：顧問能答就自己答（2026-12-03 使用者指正：只分派會多付一次錢）。附在 ADR 0034 顧問提示之後。
+ADVISOR_ANSWER_FIRST = (
+    "Answer the task yourself (mode \"answer\") whenever you can answer it well; delegate only when a pool "
+    "setting is clearly better suited. Write the answer in the language of the task.")
 SETTINGS_REQUEST = 'cloudyfami.mrc.settings.request'
 SETTINGS_REPLY = 'cloudyfami.mrc.settings'
 SETTINGS_VERSION = 1
@@ -540,11 +545,11 @@ class ComputeService:
         return None, attempted
 
     def _advisor_first(self, request, request_id, slots, limit, notes):
-        """路徑二：顧問排池內順序（只分派、不作答），再派建議的第一個符合規則的池。
+        """路徑二：顧問先答。顧問能答就直接回答；選擇改派時依它建議的順序，派第一個符合規則的池。
 
         顧問沒設定、沒有池可派、或連「顧問＋最便宜的池」都超過上限時不呼叫顧問，回傳 None 改走路徑一。
-        顧問一旦送出就有定論：派一次池內模型，或回 ``error``（費用含顧問那一筆）。"""
-        from .advisor_flow import ADVISOR_SYSTEM_DELEGATE_ONLY, parse_decision
+        顧問一旦送出就有定論：它的回答、派一次池內模型，或回 ``error``（費用含顧問那一筆）。"""
+        from .advisor_flow import ADVISOR_SYSTEM, parse_decision
         advisor = slots.get('advisor')
         pools = {role: slots[role] for role in POOLS if role in slots}
         if advisor is None:
@@ -553,8 +558,9 @@ class ComputeService:
         if not pools:
             notes.append('低／中／高池都沒有啟用，顧問無處可派，改走路徑一')
             return None
-        question = SimpleNamespace(system=ADVISOR_SYSTEM_DELEGATE_ONLY, prompt=_advisor_prompt(request, pools),
-                                   max_output_tokens=ADVISOR_MAX_OUTPUT_TOKENS)
+        question = SimpleNamespace(system=ADVISOR_SYSTEM + ' ' + ADVISOR_ANSWER_FIRST,
+                                   prompt=_advisor_prompt(request, pools),
+                                   max_output_tokens=max(request.max_output_tokens, ADVISOR_MAX_OUTPUT_TOKENS))
         advisor_ceiling = advisor.ceiling(question)
         ceilings = {role: model.ceiling(request) for role, model in pools.items()}
         least = advisor_ceiling + min(ceilings.values())
@@ -571,9 +577,12 @@ class ComputeService:
             return None
         status, fields = outcome
         spent = Decimal(str(fields['cost_usd']))
-        decision = (parse_decision(_unfenced(fields['text']), {role: {'tier': role} for role in pools},
-                                   delegate_only=True) if status == 'ok' else
+        decision = (parse_decision(_unfenced(fields['text']), {role: {'tier': role} for role in pools})
+                    if status == 'ok' else
                     {'outcome': 'incomplete', 'incomplete_reason': 'advisor_failed', 'recommendations': []})
+        if decision['outcome'] == 'answer':
+            return 'ok', _noted({**fields, 'text': decision['answer']},
+                                f'{ROUTE_LABELS["advisor_first"]}，顧問 {advisor.address} 自己作答')
         order = [item['setting'] for item in decision['recommendations']]
         if order:
             source = '建議'

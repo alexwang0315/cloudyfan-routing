@@ -864,3 +864,17 @@ def test_an_unknown_cost_call_without_a_known_price_still_stops_paid_work(tmp_pa
     reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0),
                            SimpleNamespace(id='0d' * 16))
     assert reply.status == 'refused' and '算不出上限' in reply.reason
+
+
+def test_path_two_takes_the_advisors_own_answer_and_pays_once(tmp_path):
+    answer = json.dumps({'mode': 'answer', 'answer': '顧問答：清淡的蒸魚', 'recommendations': [
+        {'setting': 'low', 'tier': 'low', 'reason': '備援'}, {'setting': 'mid', 'tier': 'mid', 'reason': '備援'}]},
+        ensure_ascii=False)
+    cloud = Cloud(texts={'claude-sonnet-5-5': answer})
+    roles = (ROLES[0], CloudModel(SONNET.address, 'advisor', SONNET.price, effort='medium'), HAIKU, SONNET, FABLE)
+    service = build_service(None, (), roles, tmp_path / 'mrc', spend_cap_usd='5', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', transports=cloud.transports(), route='advisor_first')
+    reply = ask_roles(service)
+    assert cloud.calls == ['anthropic:claude-sonnet-5-5']
+    assert reply.status == 'ok' and reply.model == SONNET.address and reply.text == '顧問答：清淡的蒸魚'
+    assert '顧問 anthropic:claude-sonnet-5-5 自己作答' in reply.reason

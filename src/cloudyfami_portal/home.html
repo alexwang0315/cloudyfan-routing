@@ -316,24 +316,35 @@ async function consent(peer, add) {
 // ---- messages: one list, newest first ----
 // ---- what this phone keeps (#115, user 2026-12-03): every card this page shows, care questions and received
 // files included, for 30 days or the newest 500. Kept in IndexedDB, sealed with AES-GCM under a key derived from
-// this phone's own X25519 key with itself, so only this phone's key opens it; a new phone starts empty.
+// this phone's own X25519 key with itself. That keeps the text out of plain sight in storage; it is not protection
+// from someone who can read this site's storage, where the key also lives.
+// A message is acknowledged to the platform only after it is kept, so a reload in between shows it again.
 const KEEP_DAYS = 30;
 const KEEP_MAX = 500;
-const keeping = { db: null, key: null, name: '' };
+// `era` changes on sign-out and on clearing: a write begun before it lands nowhere.
+const keeping = { db: null, key: null, era: 0, queue: new Map(), broken: false };
 function keepingDb(name) {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(`cloudyfami-history${STORE}/${name}`, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('items', { keyPath: 'id' });
+    const request = indexedDB.open(`cloudyfami-history${STORE}/${name}`, 2);
+    request.onupgradeneeded = () => {
+      for (const store of ['items', 'files']) {
+        if (!request.result.objectStoreNames.contains(store)) request.result.createObjectStore(store, { keyPath: 'id' });
+      }
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
     setTimeout(() => reject(new Error('IndexedDB did not answer')), 3000);
   });
 }
-function keepingCall(mode, work) {
+// Reads resolve with the result; writes resolve once the transaction has committed.
+function keepingCall(storeName, mode, work) {
   return new Promise((resolve, reject) => {
-    const request = work(keeping.db.transaction('items', mode).objectStore('items'));
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    const transaction = keeping.db.transaction(storeName, mode);
+    const request = work(transaction.objectStore(storeName));
+    if (mode === 'readonly') request.onsuccess = () => resolve(request.result);
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error || new Error('aborted'));
   });
 }
 async function openKeeping(name) {
@@ -341,10 +352,17 @@ async function openKeeping(name) {
   const own = await crypto.subtle.importKey('raw', mine.publicRaw, { name: 'X25519' }, false, []);
   const secret = await crypto.subtle.deriveBits({ name: 'X25519', public: own }, mine.privateKey, 256);
   const ikm = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
-  keeping.key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0),
+  const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0),
     info: encoder.encode('cloudyfami-home-history/v1') }, ikm, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  keeping.db = await keepingDb(name);
-  keeping.name = name;
+  const db = await keepingDb(name);
+  closeKeeping();
+  Object.assign(keeping, { db, key, broken: false });
+}
+function closeKeeping() {
+  keeping.era++;
+  keeping.queue.clear();
+  try { keeping.db?.close(); } catch (_) {}
+  Object.assign(keeping, { db: null, key: null });
 }
 async function sealKept(bytes) {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -353,47 +371,74 @@ async function sealKept(bytes) {
 async function openKept(box) {
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.subarray(0, 12) }, keeping.key, box.subarray(12)));
 }
-// Nothing here may stop the page: a phone that cannot keep things still shows them.
-async function keepEntry(entry) {
-  if (!keeping.db) return;
-  try {
-    const box = await sealKept(encoder.encode(JSON.stringify(entry)));
-    await keepingCall('readwrite', (store) => store.put({ id: entry.id, at: entry.at, box }));
-  } catch (_) { /* shown, not kept */ }
+function cannotKeep() {
+  if (keeping.broken) return;
+  keeping.broken = true;
+  banner('這支手機現在存不了紀錄，收到的東西重新整理後可能會不見。', 'bad', 8000);
+}
+// Writes to one entry go one after another, in the order they were asked for, each with the entry as it was
+// then. A failed write still shows the card; nothing here may stop the page.
+function keepEntry(entry) {
+  if (!keeping.db) return Promise.resolve();
+  const era = keeping.era;
+  const bytes = encoder.encode(JSON.stringify(entry));
+  const before = keeping.queue.get(entry.id) || Promise.resolve();
+  const write = before.then(async () => {
+    if (era !== keeping.era) return;
+    const box = await sealKept(bytes);
+    if (era !== keeping.era) return;
+    await keepingCall('items', 'readwrite', (store) => store.put({ id: entry.id, at: entry.at, box }));
+  }).catch(cannotKeep);
+  keeping.queue.set(entry.id, write);
+  write.then(() => { if (keeping.queue.get(entry.id) === write) keeping.queue.delete(entry.id); });
+  return write;
 }
 async function keepFile(id, at, bytes) {
   if (!keeping.db) return;
+  const era = keeping.era;
   try {
     const box = await sealKept(bytes);
-    await keepingCall('readwrite', (store) => store.put({ id: `file:${id}`, at, box }));
-  } catch (_) { /* shown, not kept */ }
+    if (era === keeping.era) await keepingCall('files', 'readwrite', (store) => store.put({ id, at, box }));
+  } catch (_) { cannotKeep(); }
 }
 async function keptFile(id) {
-  try { const row = await keepingCall('readonly', (store) => store.get(`file:${id}`)); return row ? await openKept(new Uint8Array(row.box)) : null; }
+  if (!keeping.db) return null;
+  try { const row = await keepingCall('files', 'readonly', (store) => store.get(id)); return row ? await openKept(new Uint8Array(row.box)) : null; }
   catch (_) { return null; }
 }
-// Every entry still within the limits, oldest first; the rest, and whatever no longer opens, is deleted.
+// Every entry still within the limits, oldest first. Older than 30 days, or beyond the newest 500, is deleted, and
+// files no entry points to. A row that does not open is left alone (the key may only be unreadable for now) and
+// goes when it is 30 days old.
 async function keptEntries() {
   if (!keeping.db) return [];
   let rows;
-  try { rows = await keepingCall('readonly', (store) => store.getAll()); } catch (_) { return []; }
+  let files;
+  try {
+    rows = await keepingCall('items', 'readonly', (store) => store.getAll());
+    files = await keepingCall('files', 'readonly', (store) => store.getAllKeys());
+  } catch (_) { return []; }
   const cutoff = Date.now() / 1000 - KEEP_DAYS * 86400;
   const entries = [];
   const drop = [];
-  for (const row of rows.filter((item) => !String(item.id).startsWith('file:'))) {
+  const unopened = new Set();
+  for (const row of rows) {
     if (row.at < cutoff) { drop.push(row.id); continue; }
-    try { entries.push(JSON.parse(new TextDecoder().decode(await openKept(new Uint8Array(row.box))))); } catch (_) { drop.push(row.id); }
+    try { entries.push(JSON.parse(new TextDecoder().decode(await openKept(new Uint8Array(row.box))))); } catch (_) { unopened.add(row.id); }
   }
   entries.sort((a, b) => a.at - b.at);
   drop.push(...entries.splice(0, Math.max(0, entries.length - KEEP_MAX)).map((entry) => entry.id));
-  const alive = new Set(entries.map((entry) => entry.id));
-  drop.push(...rows.filter((item) => String(item.id).startsWith('file:') && !alive.has(item.id.slice(5))).map((item) => item.id));
-  for (const id of drop) keepingCall('readwrite', (store) => store.delete(id)).catch(() => {});
+  const alive = new Set([...entries.map((entry) => entry.id), ...unopened]);
+  const orphans = files.filter((id) => !alive.has(id));
+  if (drop.length) keepingCall('items', 'readwrite', (store) => { drop.forEach((id) => store.delete(id)); return store.count(); }).catch(() => {});
+  if (orphans.length) keepingCall('files', 'readwrite', (store) => { orphans.forEach((id) => store.delete(id)); return store.count(); }).catch(() => {});
   return entries;
 }
 async function forgetKept() {
   if (!keeping.db) return;
-  await keepingCall('readwrite', (store) => store.clear());
+  keeping.era++;
+  keeping.queue.clear();
+  await keepingCall('items', 'readwrite', (store) => store.clear());
+  await keepingCall('files', 'readwrite', (store) => store.clear());
 }
 
 const cards = new Map();  // message id -> card
@@ -411,6 +456,7 @@ function sentCard(entry) {
   cards.set(entry.id, card);
   if (entry.state === 'acked') { state.textContent = `${entry.peer}已收到`; state.className = 'state ok'; }
   else if (entry.state === 'failed') { state.textContent = `沒有送到${entry.peer}。`; state.className = 'state bad'; }
+  else if (entry.state === 'sent') { state.textContent = '已送出'; state.className = 'state ok'; }
   else follow(entry, state);
 }
 // What the platform's record means to the sender. "delivered" only says the peer's device took it:
@@ -425,7 +471,7 @@ async function follow(entry, state) {
     let record;
     try { record = await api('GET', `/v1/messages/${id}?until=acked&wait=10`); } catch (error) {
       // The platform forgets a message some time after it ends; one kept from long ago has nothing to follow.
-      if (error.status === 404) { show('已送出', 'ok'); return; }
+      if (error.status === 404) { show('已送出', 'ok'); settle('sent'); return; }
       await sleep(3000);
       continue;
     }
@@ -454,7 +500,7 @@ async function send() {
   note('#sendNote', '');
   $('#text').value = '';
   const entry = { kind: 'out', id, at: Date.now() / 1000, peer, text, state: 'pending' };
-  keepEntry(entry);
+  await keepEntry(entry);
   sentCard(entry);
 }
 async function sendFile(file) {
@@ -469,7 +515,7 @@ async function sendFile(file) {
   } catch (error) { note('#sendNote', plain(error, peer), 'bad'); return; }
   note('#sendNote', '');
   const entry = { kind: 'out', id, at: Date.now() / 1000, peer, file: { name: file.name, size: file.size }, state: 'pending' };
-  keepEntry(entry);
+  await keepEntry(entry);
   sentCard(entry);
 }
 const IMAGE = /\.(jpe?g|png|gif|webp)$/i;
@@ -495,7 +541,7 @@ function fileButton(incoming) {
       status.replaceChildren(...fileView(bytes, name));
       button.closest('.msg').dataset.ack = '1';
       await keepFile(manifest.id, manifest.created_at, bytes);
-      keepEntry({ kind: 'in', id: manifest.id, at: manifest.created_at, sender: manifest.sender, file: { name, size: file.size } });
+      await keepEntry({ kind: 'in', id: manifest.id, at: manifest.created_at, sender: manifest.sender, file: { name, size: file.size } });
       await acknowledge(me, manifest.id).catch(() => {});
       button.hidden = true;
     } catch (error) { status.textContent = '打不開這個檔案，可能傳送中出了問題。請請對方再傳一次。'; button.disabled = false; }
@@ -545,15 +591,15 @@ async function handle(message) {
   if (message.kind === 'text' && (message.sender === helpers.assistant || message.sender === helpers.record)) {
     // An HCA reply nobody here waits for any more (the page was reloaded, or the errand ran long), or a
     // note the home record sends on its own: shown under the questions, or as a message with its sources.
-    await acknowledge(me, message.id);
     await lateHca(message.sender, incoming.plain, message.created_at, message.id);
+    await acknowledge(me, message.id);
     return;
   }
   if (message.kind === 'text' && asking && message.sender === asking) {
     // A compute service writes only to answer: one nobody here waits for any more (the page was reloaded
     // while it worked) goes under the questions.
+    await lateAnswer(incoming.plain);
     await acknowledge(me, message.id);
-    lateAnswer(incoming.plain);
     return;
   }
   if (message.kind === 'transfer') {
@@ -584,13 +630,18 @@ function receivedCard(sender, at, body) {
 async function keptCard(entry) {
   let body;
   if (entry.file) {
-    const bytes = await keptFile(entry.id);
-    body = [el('div', { class: 'text' }, `📎 ${entry.file.name}（${sizeText(entry.file.size)}）`),
-      bytes ? el('div', { class: 'muted' }, ...fileView(bytes, entry.file.name)) : el('div', { class: 'muted' }, '這個檔案沒有留在這支手機上。')];
+    const view = el('div', { class: 'muted' });
+    const button = el('button', { class: 'ghost', onclick: async () => {
+      button.disabled = true;
+      const bytes = await keptFile(entry.id);
+      button.hidden = true;
+      view.replaceChildren(...(bytes ? fileView(bytes, entry.file.name) : ['這個檔案沒有留在這支手機上。']));
+    } }, '打開');
+    body = [el('div', { class: 'text' }, `📎 ${entry.file.name}（${sizeText(entry.file.size)}）`), el('div', { class: 'row' }, button), view];
   } else {
     let reply = null;
     try { reply = JSON.parse(entry.text); } catch (_) { /* plain text */ }
-    body = [reply && Array.isArray(reply.facts) ? factsBlock(reply) : el('div', { class: 'text' }, entry.text)];
+    body = [isHca(entry.sender) && reply && Array.isArray(reply.facts) ? factsBlock(reply) : el('div', { class: 'text' }, entry.text)];
   }
   const card = receivedCard(entry.sender, entry.at, body);
   cards.set(entry.id, card);
@@ -648,14 +699,14 @@ function askCard(prompt, label = '', entry = null) {
   const card = el('div', { class: qa.prompt ? 'msg mine' : 'msg' }, el('div', { class: 'meta' }, qa.label, when(qa.at)),
     qa.prompt ? el('div', { class: 'text' }, qa.prompt) : null, state);
   $('#answers').prepend(card);
-  if (!entry) keepEntry(qa);
-  const add = (block) => { qa.blocks.push(block); keepEntry(qa); renderBlock(card, qa, block); };
+  const kept = entry ? Promise.resolve() : keepEntry(qa);
+  const add = (block) => { qa.blocks.push(block); renderBlock(card, qa, block); return keepEntry(qa); };
   for (const block of qa.blocks) renderBlock(card, qa, block);
   if (entry) {
     state.remove();
     if (!qa.blocks.length) card.append(el('div', { class: 'muted' }, '頁面重開時還在等回答；回答到了會另外出現在上面。'));
   }
-  return { card, state, add, qa };
+  return { card, state, add, qa, kept };
 }
 function renderBlock(card, qa, block) {
   if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text)));
@@ -689,12 +740,12 @@ async function sendAndWait(worker, body, state, { timeout = ASK_TIMEOUT, waiting
   if (!answer) return { failed: `等了 ${Math.round(timeout / 60)} 分鐘還沒有回答。回答之後到了，會出現在這一頁。`, id };
   if (answer.error) return { failed: plain(answer.error), id };
   if (answer.refused) return { failed: '收到一個打不開的回答，請再問一次。', id };
-  await acknowledge(me, answer.message.id).catch(() => {});
   confirmedByOthers();
+  const ack = () => acknowledge(me, answer.message.id).catch(() => {});
   const raw = new TextDecoder().decode(answer.plain);
   let reply = null;
   try { reply = JSON.parse(raw); } catch (_) { /* plain text */ }
-  return { id, reply, raw, seconds: Math.round((Date.now() - started) / 1000), label: answer.label };
+  return { id, reply, raw, ack, seconds: Math.round((Date.now() - started) / 1000), label: answer.label };
 }
 const answerBlock = (...children) => el('div', { style: 'margin-top:8px;border-top:1px solid var(--line);padding-top:8px' }, ...children);
 // ---- the home record: facts with where each came from ----
@@ -713,7 +764,8 @@ async function askRecord(prompt) {
   state.remove();
   if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
   add(result.reply && Array.isArray(result.reply.facts) ? { type: 'facts', reply: result.reply } : { type: 'answer', text: result.raw });
-  add({ type: 'meta', text: `${result.seconds} 秒` });
+  await add({ type: 'meta', text: `${result.seconds} 秒` });
+  await result.ack();
 }
 // ---- the general assistant: an errand, its progress, and a confirmation before anything with consequences ----
 function hcaReplyBlock(card, reply, qa) {
@@ -726,7 +778,7 @@ function hcaReplyBlock(card, reply, qa) {
     const choice = el('div', { class: 'row' });
     const box = el('div', { class: 'confirm' }, el('div', {}, '家裡的助理想要：'), el('div', { class: 'text' }, String(action || '')),
       details ? el('div', { class: 'muted' }, String(details)) : null, choice);
-    const add = (item) => { qa.blocks.push(item); keepEntry(qa); renderBlock(card, qa, item); };
+    const add = (item) => { qa.blocks.push(item); renderBlock(card, qa, item); return keepEntry(qa); };
     const decide = (approved) => async () => {
       choice.replaceChildren(el('span', { class: 'muted' }, approved ? '已同意，請它去做…' : '已拒絕。'));
       qa.blocks.push({ type: 'decided', confirm: id, approved });
@@ -738,7 +790,8 @@ function hcaReplyBlock(card, reply, qa) {
       state.remove();
       if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
       choice.replaceChildren(el('span', { class: 'muted' }, approved ? '你已同意。' : '你已拒絕。'));
-      if (result.reply && result.reply.type === 'cloudyfami.hca.reply') add({ type: 'hca', reply: result.reply });
+      if (result.reply && result.reply.type === 'cloudyfami.hca.reply') await add({ type: 'hca', reply: result.reply });
+      await result.ack();
     };
     if (decided) choice.append(el('span', { class: 'muted' }, decided.approved ? '你已同意。' : '你已拒絕。'));
     else choice.append(el('button', { onclick: decide(true) }, '同意'), el('button', { class: 'ghost', onclick: decide(false) }, '不要'));
@@ -753,11 +806,13 @@ async function delegate(prompt) {
   state.remove();
   if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
   if (!result.reply || result.reply.type !== 'cloudyfami.hca.reply' || result.reply.request !== result.id) {
-    add({ type: 'fail', text: '收到的回覆格式不對，請再交辦一次。' });
+    await add({ type: 'fail', text: '收到的回覆格式不對，請再交辦一次。' });
+    await result.ack();
     return;
   }
   add({ type: 'hca', reply: result.reply });
-  add({ type: 'meta', text: `${result.seconds} 秒` });
+  await add({ type: 'meta', text: `${result.seconds} 秒` });
+  await result.ack();
 }
 async function ask() {
   const prompt = $('#question').value.trim();
@@ -798,15 +853,16 @@ async function ask() {
   if (!answer) { fail('等了 3 分鐘還沒有回答。請晚一點再問一次。'); return; }
   if (answer.error) { fail(plain(answer.error)); return; }
   if (answer.refused) { fail('收到一個打不開的回答，請再問一次。'); return; }
-  await acknowledge(me, answer.message.id).catch(() => {});
   confirmedByOthers();
+  const ack = () => acknowledge(me, answer.message.id).catch(() => {});
   let reply;
   try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
-  if (reply.type !== 'cloudyfami.compute.reply' || reply.request !== id) { fail('收到的回答格式不對，請再問一次。'); return; }
-  if (reply.status !== 'ok') { fail(plainRefusal(reply)); return; }
+  if (reply.type !== 'cloudyfami.compute.reply' || reply.request !== id) { fail('收到的回答格式不對，請再問一次。'); await ack(); return; }
+  if (reply.status !== 'ok') { fail(plainRefusal(reply)); await ack(); return; }
   state.remove();
   add({ type: 'answer', text: reply.text || '' });
-  add({ type: 'meta', text: `${((Date.now() - started) / 1000).toFixed(0)} 秒` });
+  await add({ type: 'meta', text: `${((Date.now() - started) / 1000).toFixed(0)} 秒` });
+  await ack();
 }
 
 // The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
@@ -815,9 +871,9 @@ async function ask() {
 const deadline = (text) => new Date(String(text || '').replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
 // entry: { kind: 'ask', id: 'ask-<question>', at, ask, answered: option | null }
 function questionCard(ask, at, entry = null) {
-  if (cards.has(`ask-${ask.question}`)) return;
+  if (cards.has(`ask-${ask.question}`)) return Promise.resolve();
   const saved = entry || { kind: 'ask', id: `ask-${ask.question}`, at, ask, answered: null };
-  if (!entry) keepEntry(saved);
+  const kept = entry ? Promise.resolve() : keepEntry(saved);
   const expires = deadline(ask.expires_at);
   const open = () => !Number.isNaN(expires.getTime()) && expires > new Date();
   const until = Number.isNaN(expires.getTime()) ? '' : `${expires.getMonth() + 1}/${expires.getDate()} `
@@ -860,9 +916,10 @@ function questionCard(ask, at, entry = null) {
   else close('這一題已經過期了，不用回答。');
   cards.set(`ask-${ask.question}`, card);
   place(card);
-  if (entry) return;
+  if (entry) return kept;
   bump();
   banner('家中紀錄有一題想問你，在「訊息」頁。', 'ok', 8000);
+  return kept;
 }
 async function lateHca(sender, plainBytes, at, id) {
   const raw = new TextDecoder().decode(plainBytes);
@@ -871,24 +928,24 @@ async function lateHca(sender, plainBytes, at, id) {
   if (sender === helpers.assistant && reply && reply.type === 'cloudyfami.hca.reply') {
     const { state, add } = askCard('', '家裡的助理稍早交辦的事');
     state.remove();
-    add({ type: 'hca', reply });
+    await add({ type: 'hca', reply });
     if ($('[data-tab=ask]').hidden) banner('家裡的助理回覆了，在「問問題」頁。', 'ok', 6000);
     return;
   }
   if (reply && reply.type === 'cloudyfami.hca.request') return;  // an errand the home record handed the assistant
-  if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { questionCard(reply, at); return; }
+  if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
   const entry = { kind: 'in', id, at, sender, text: raw };
   await keepEntry(entry);
   await keptCard(entry);
   bump();
 }
-function lateAnswer(plainBytes) {
+async function lateAnswer(plainBytes) {
   let reply;
   try { reply = JSON.parse(new TextDecoder().decode(plainBytes)); } catch (_) { return; }
   if (reply.type !== 'cloudyfami.compute.reply') return;
   const { state, add } = askCard('', '稍早一個問題的回答');
   state.remove();
-  add(reply.status === 'ok' ? { type: 'answer', text: reply.text || '' } : { type: 'fail', text: plainRefusal(reply) });
+  await add(reply.status === 'ok' ? { type: 'answer', text: reply.text || '' } : { type: 'fail', text: plainRefusal(reply) });
   if ($('[data-tab=ask]').hidden) banner('稍早問的問題有回答了，在「問問題」頁。', 'ok', 6000);
 }
 
@@ -938,7 +995,7 @@ async function start() {
   receive();
 }
 async function restoreKept() {
-  try { await openKeeping(me); } catch (_) { keeping.db = null; return; }
+  try { await openKeeping(me); } catch (_) { closeKeeping(); cannotKeep(); return; }
   for (const entry of await keptEntries()) {
     try {
       if (entry.kind === 'in') (await keptCard(entry)).dataset.ack = '1';
@@ -950,6 +1007,11 @@ async function restoreKept() {
 }
 function signOut(reason = '') {
   receiving++;
+  closeKeeping();
+  $('#messages').replaceChildren();
+  $('#answers').replaceChildren();
+  cards.clear();
+  $('#empty').hidden = false;
   token = '';
   keep(SLOTS.token, '');
   $('#app').hidden = true;

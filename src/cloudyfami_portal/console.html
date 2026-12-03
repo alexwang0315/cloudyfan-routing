@@ -499,7 +499,7 @@ function renderRoles(settings) {
     pick.style.marginTop = '6px';
     return el('div', { class: 'msg' },
       el('label', { style: 'margin:0;display:flex;gap:8px;align-items:center;color:var(--ink);font-size:15px' }, box, slot.label,
-        slot.stand_in ? chip('暫代', 'warn') : '', healthChip(quality.get(slot.address))),
+        slot.stand_in ? chip('暫代', 'warn') : '', healthChip(slot.quality || quality.get(slot.address))),
       pick, detail ? el('div', { class: 'muted', style: 'margin-top:4px' }, `${detail}（每百萬詞元，輸入／輸出）`) : null);
   }));
 }

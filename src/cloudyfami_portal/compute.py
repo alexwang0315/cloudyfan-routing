@@ -18,6 +18,9 @@ from .envelope import Envelope, Kind
 
 REQUEST = 'cloudyfami.compute.request'
 REPLY = 'cloudyfami.compute.reply'
+CHAT = 'cloudyfami.compute.chat'
+CHAT_REPLY = 'cloudyfami.compute.chat.reply'
+ROLES = ('system', 'user', 'assistant', 'tool')
 VERSION = 1
 DATA_CLASSES = ('general', 'care')
 PREFERENCES = ('auto', 'local', 'cloud')
@@ -110,6 +113,123 @@ class ComputeReply:
             raise ComputeError(f'malformed compute reply: {error}') from error
 
 
+def _check_tool_calls(calls):
+    if not isinstance(calls, list):
+        raise ComputeError('tool_calls must be a list')
+    for call in calls:
+        if not isinstance(call, dict) or set(call) - {'id', 'name', 'arguments'} \
+                or not all(isinstance(call.get(key), str) and call[key] for key in ('id', 'name')) \
+                or not isinstance(call.get('arguments'), dict):
+            raise ComputeError('each tool call needs id and name (text) and arguments (an object)')
+
+
+def _check_message(message):
+    if not isinstance(message, dict) or message.get('role') not in ROLES:
+        raise ComputeError(f'each message needs a role, one of {", ".join(ROLES)}')
+    role = message['role']
+    allowed = {'role', 'content'} | ({'tool_calls'} if role == 'assistant' else set()) \
+        | ({'tool_call_id'} if role == 'tool' else set())
+    if set(message) - allowed:
+        raise ComputeError(f'a {role} message may only have ' + ', '.join(sorted(allowed)))
+    if not isinstance(message.get('content', ''), str):
+        raise ComputeError('message content must be text')
+    if role == 'assistant' and 'tool_calls' in message:
+        _check_tool_calls(message['tool_calls'])
+    if role == 'tool' and not (isinstance(message.get('tool_call_id'), str) and message['tool_call_id']):
+        raise ComputeError('a tool message needs the tool_call_id it answers')
+
+
+@dataclass(frozen=True)
+class ChatRequest:
+    """A whole conversation for one more assistant turn, with the tools the asker can run (#130, #122).
+
+    Messages follow the chat-completions roles; an assistant turn may carry `tool_calls`
+    ({"id", "name", "arguments": {...}}) and a "tool" message answers one by `tool_call_id`. `tools` are
+    {"name", "description", "parameters": <JSON schema>}. The worker keeps no state: every request
+    carries the full conversation, and only the asker runs tools. The other fields mean what they mean
+    in `ComputeRequest`."""
+
+    messages: list
+    tools: list = None
+    data_class: str = 'general'
+    prefer: str = 'auto'
+    max_cost_usd: float = 0.0
+    max_output_tokens: int = 1024
+    overrides: dict | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.messages, list) or not self.messages:
+            raise ComputeError('messages must be a non-empty list')
+        for message in self.messages:
+            _check_message(message)
+        tools = [] if self.tools is None else self.tools
+        if not isinstance(tools, list):
+            raise ComputeError('tools must be a list')
+        names = set()
+        for tool in tools:
+            if not isinstance(tool, dict) or set(tool) - {'name', 'description', 'parameters'} \
+                    or not isinstance(tool.get('name'), str) or not tool['name'] \
+                    or not isinstance(tool.get('description', ''), str) \
+                    or not isinstance(tool.get('parameters', {}), dict) or tool['name'] in names:
+                raise ComputeError('each tool needs a unique name, and may have a description (text) '
+                                   'and parameters (a JSON schema object)')
+            names.add(tool['name'])
+        object.__setattr__(self, 'tools', tools)
+        # Reuse the request's checks for the shared fields.
+        ComputeRequest('-', data_class=self.data_class, prefer=self.prefer, max_cost_usd=self.max_cost_usd,
+                       max_output_tokens=self.max_output_tokens, overrides=self.overrides)
+
+    def to_body(self):
+        fields = asdict(self)
+        if fields['overrides'] is None:
+            del fields['overrides']
+        return json.dumps({'type': CHAT, 'v': VERSION, **fields}, ensure_ascii=False).encode('utf-8')
+
+    @classmethod
+    def from_body(cls, body):
+        data = _load(body, CHAT)
+        fields = {key: data[key] for key in cls.__dataclass_fields__ if key in data}
+        try:
+            return cls(**fields)
+        except TypeError as error:
+            raise ComputeError(f'malformed chat request: {error}') from error
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    """The next assistant turn: `message` is {"role": "assistant", "content": ..., "tool_calls": [...]} with
+    tool calls only when the model asks the asker to run tools. Other fields as in `ComputeReply`."""
+
+    request: str
+    status: str
+    message: dict = None
+    model: str = ''
+    cost_usd: float = 0.0
+    reason: str = ''
+    code: str = ''
+
+    def __post_init__(self):
+        if self.status not in STATUSES:
+            raise ComputeError(f'status must be one of {", ".join(STATUSES)}')
+        message = {'role': 'assistant', 'content': ''} if self.message is None else self.message
+        _check_message(message)
+        if message['role'] != 'assistant':
+            raise ComputeError('a chat reply carries an assistant message')
+        object.__setattr__(self, 'message', message)
+
+    def to_body(self):
+        return json.dumps({'type': CHAT_REPLY, 'v': VERSION, **asdict(self)}, ensure_ascii=False).encode('utf-8')
+
+    @classmethod
+    def from_body(cls, body):
+        data = _load(body, CHAT_REPLY)
+        fields = {key: data[key] for key in cls.__dataclass_fields__ if key in data}
+        try:
+            return cls(**fields)
+        except TypeError as error:
+            raise ComputeError(f'malformed chat reply: {error}') from error
+
+
 def _load(body, expected_type):
     try:
         data = json.loads(body)
@@ -122,13 +242,21 @@ def _load(body, expected_type):
     return data
 
 
-def is_request(envelope):
+def _type(envelope):
     if envelope.kind is not Kind.TEXT:
-        return False
+        return None
     try:
-        return json.loads(envelope.body).get('type') == REQUEST
+        return json.loads(envelope.body).get('type')
     except (ValueError, AttributeError):
-        return False
+        return None
+
+
+def is_request(envelope):
+    return _type(envelope) == REQUEST
+
+
+def is_chat(envelope):
+    return _type(envelope) == CHAT
 
 
 def ask(client, worker, request, *, timeout=120.0, poll=20.0):
@@ -140,6 +268,15 @@ def ask(client, worker, request, *, timeout=120.0, poll=20.0):
     Anyone who learns the request id can derive the reply id, so only a reply that opened as sealed
     by `worker` is taken. One from anyone else is left in the inbox, where it reads as theirs.
     """
+    return _ask(client, worker, request, ComputeReply, timeout=timeout, poll=poll)
+
+
+def ask_chat(client, worker, request, *, timeout=120.0, poll=20.0):
+    """`ask` for a `ChatRequest`: returns the worker's `ChatReply`."""
+    return _ask(client, worker, request, ChatReply, timeout=timeout, poll=poll)
+
+
+def _ask(client, worker, request, reply_type, *, timeout, poll):
     sent = client.send(worker, request.to_body())
     reply_id = Envelope.reply_to(sent.message_id, worker, client.name, b'').id
     deadline = time.monotonic() + timeout
@@ -153,12 +290,14 @@ def ask(client, worker, request, *, timeout=120.0, poll=20.0):
                     warned = True
                 continue
             client.ack(envelope)
-            return ComputeReply.from_body(envelope.body)
+            return reply_type.from_body(envelope.body)
     raise TimeoutError(f'no reply from {worker} within {timeout:g}s (request {sent.id})')
 
 
-def serve(client, handle, *, stop=None, until=None, wait=20.0):
-    """Answer compute requests sent to `client` with `handle(request, envelope) -> ComputeReply`.
+def serve(client, handle, *, stop=None, until=None, wait=20.0, chat=None):
+    """Answer compute requests sent to `client` with `handle(request, envelope) -> ComputeReply`, and chat
+    requests with `chat(request, envelope) -> ChatReply` when given (a worker without it answers a chat
+    request with an "error" reply saying so).
 
     A request that cannot be read gets an "error" reply. If `handle` raises, the request is left
     unacknowledged and handed out again later; the reply id stays the same, so the asker still gets
@@ -167,6 +306,17 @@ def serve(client, handle, *, stop=None, until=None, wait=20.0):
     stop = stop or threading.Event()
 
     def on_message(envelope):
+        if is_chat(envelope):
+            try:
+                request = ChatRequest.from_body(envelope.body)
+            except ComputeError as error:
+                reply = ChatReply(envelope.id, 'error', reason=str(error))
+            else:
+                reply = (chat(request, envelope) if chat is not None else
+                         ChatReply(envelope.id, 'error', reason='this worker does not take chat requests',
+                                   code='chat_not_supported'))
+            client.reply(envelope, envelope.sender, reply.to_body())
+            return
         if not is_request(envelope):
             log.info('ignoring %s from %s: not a compute request', envelope.id, envelope.sender)
             return

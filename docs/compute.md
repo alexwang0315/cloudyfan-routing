@@ -100,3 +100,29 @@ python3 -m cloudyfami_portal ask "長輩夜裡跌倒要注意什麼？" --max-co
 請求與回答都和一般訊息一樣端對端加密（#97）：`ask`、`serve` 用的客戶端在送出前加密、收到後解密，所以 MRC 與算力端看得到題目，平台與沿途的基地看不到。`ollama_worker.py` 與命令列 `ask` 第一次執行時會產生自己的金鑰（放在 `CLOUDYFAMI_PORTAL_STATE_DIR`），並把公鑰登記到平台。
 
 提問端與算力端都要有自己的憑證（#96）：營運者先登記算力端：`mrc` 是 Cloudyfami 營運的平台服務，用 `admin add mrc --role client --service --db ...`，任何一戶都能問它、它也能回任何人；`scout-compute` 這類跑在住戶自己設備上的算力端，登記成那一戶的客戶端（`--customer <戶>`），同戶成員可以直接問它，`mrc` 也能把題目轉給它，別戶則不行（#98，見 README 的「通訊許可」）。命令列 `ask` 與 `ollama_worker.py` 都從 `CLOUDYFAMI_PORTAL_TOKEN` 或 `--token-file` 讀憑證，見[使用說明](usage.md)的「身分與憑證」。
+
+## 帶工具、多輪的對話（`cloudyfami.compute.chat`，#130／#122）
+
+白話：HCA 的 Hermes 這類 agent 要一整段對話加上工具清單，換模型的下一步回答（可能是要它去跑某個工具）。
+跟上面的單題請求並列，單題請求照用。
+
+```json
+{"type": "cloudyfami.compute.chat", "v": 1,
+ "messages": [{"role": "system", "content": "…"}, {"role": "user", "content": "玄關有人嗎？"}],
+ "tools": [{"name": "sensing_presence", "description": "…", "parameters": {"type": "object", "properties": {}}}],
+ "data_class": "care", "prefer": "local", "max_cost_usd": 0.0, "max_output_tokens": 1024}
+```
+
+```json
+{"type": "cloudyfami.compute.chat.reply", "v": 1, "request": "<請求的訊息代號>", "status": "ok",
+ "message": {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c2", "name": "sensing_presence", "arguments": {"place": "玄關鞋櫃"}}]},
+ "model": "<廠商:模型>", "cost_usd": 0.0, "reason": "", "code": ""}
+```
+
+- `messages` 的角色是 `system`／`user`／`assistant`／`tool`。`assistant` 可帶 `tool_calls`（`id`、`name`、`arguments` 物件）；
+  `tool` 要帶它回答的 `tool_call_id`。`tools` 每個要有不重複的 `name`，可有 `description` 與 `parameters`（JSON schema）。
+- 每次都帶完整對話，算力端不記狀態；工具只由提問端執行，回覆的 `tool_calls` 原樣交回。
+- `data_class`、`prefer`、`max_cost_usd`、`max_output_tokens`、`overrides` 的意思與單題請求相同。
+- 回覆代號照舊由請求代號算出，重送只留一份。不支援對話的算力端回 `error`、`code` 為 `chat_not_supported`。
+- 程式：`ChatRequest`、`ChatReply`、`ask_chat`；`serve(..., chat=處理函式)` 讓算力端同時收兩種請求。

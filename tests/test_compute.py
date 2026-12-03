@@ -11,7 +11,16 @@ from support import Accounts
 from test_cli import cli, portal  # noqa: F401  (portal is a fixture)
 
 from cloudyfami_portal import DeliveryPolicy, Envelope, Relay
-from cloudyfami_portal.compute import ComputeError, ComputeReply, ComputeRequest, ask, serve
+from cloudyfami_portal.compute import (
+    ChatReply,
+    ChatRequest,
+    ComputeError,
+    ComputeReply,
+    ComputeRequest,
+    ask,
+    ask_chat,
+    serve,
+)
 from cloudyfami_portal.envelope import Kind
 from cloudyfami_portal.http_link import HttpLink
 
@@ -35,10 +44,10 @@ def worker(link):
     """Run a compute worker named `算力` with the handler the test hands in."""
     stops = []
 
-    def start(handle, name='算力'):
+    def start(handle, name='算力', chat=None):
         stop = threading.Event()
         thread = threading.Thread(target=serve, args=(link.client(name), handle),
-                                  kwargs={'stop': stop, 'wait': 0.5}, daemon=True)
+                                  kwargs={'stop': stop, 'wait': 0.5, 'chat': chat}, daemon=True)
         thread.start()
         stops.append((stop, thread))
 
@@ -200,3 +209,56 @@ def _wait_for_reply(client, attempts=20):
         if found:
             return found
     raise AssertionError('no reply')
+
+
+# ---- 帶工具、多輪的對話請求（cloudyfami.compute.chat，#130／#122） ----
+
+TOOLS = [{'name': 'sensing_presence', 'description': '某處現在有沒有人',
+          'parameters': {'type': 'object', 'properties': {'place': {'type': 'string'}}}}]
+CONVERSATION = [{'role': 'system', 'content': '你是家中紀錄助理'}, {'role': 'user', 'content': '玄關有人嗎？'}]
+
+
+def test_chat_requests_and_replies_keep_their_fields_and_refuse_bad_shapes():
+    chat = ChatRequest(CONVERSATION, tools=TOOLS, data_class='care', prefer='local')
+    assert ChatRequest.from_body(chat.to_body()) == chat
+    assert ChatRequest(CONVERSATION).tools == [] and 'overrides' not in json.loads(ChatRequest(CONVERSATION).to_body())
+    turn = {'role': 'assistant', 'content': '',
+            'tool_calls': [{'id': 'c1', 'name': 'sensing_presence', 'arguments': {'place': '玄關'}}]}
+    follow = ChatRequest([*CONVERSATION, turn, {'role': 'tool', 'tool_call_id': 'c1', 'content': '有一人'}], tools=TOOLS)
+    assert ChatRequest.from_body(follow.to_body()) == follow
+    reply = ChatReply('ab' * 16, 'ok', message=turn, model='proxy:openai/gpt-oss-120b')
+    assert ChatReply.from_body(reply.to_body()) == reply
+    assert ChatReply('ab' * 16, 'refused', reason='沒有本機算力端').message == {'role': 'assistant', 'content': ''}
+    bad_requests = [{'messages': []}, {'messages': [{'role': 'robot', 'content': 'x'}]},
+                    {'messages': [{'role': 'tool', 'content': 'x'}]},
+                    {'messages': [{'role': 'user', 'content': 'x', 'tool_calls': []}]},
+                    {'messages': [{'role': 'assistant', 'tool_calls': [{'id': 'c', 'name': 'n', 'arguments': '{}'}]}]},
+                    {'messages': CONVERSATION, 'tools': [{'name': 'a'}, {'name': 'a'}]},
+                    {'messages': CONVERSATION, 'data_class': 'secret'}, {'messages': CONVERSATION, 'overrides': {}}]
+    for bad in bad_requests:
+        with pytest.raises(ComputeError):
+            ChatRequest(**bad)
+    with pytest.raises(ComputeError):
+        ChatReply('ab' * 16, 'ok', message={'role': 'user', 'content': 'x'})
+
+
+def test_ask_chat_gets_the_workers_turn_and_a_worker_without_chat_says_so(link, worker):
+    def chat(request, envelope):
+        last = request.messages[-1]
+        if last['role'] == 'tool':
+            return ChatReply(envelope.id, 'ok', message={'role': 'assistant', 'content': f'結果：{last["content"]}'})
+        return ChatReply(envelope.id, 'ok', model='test:chat', message={
+            'role': 'assistant', 'content': '',
+            'tool_calls': [{'id': 'c1', 'name': request.tools[0]['name'], 'arguments': {'place': '玄關'}}]})
+
+    worker(echo, name='對話', chat=chat)
+    worker(echo, name='只會單題')
+    asker = link.client('甲')
+    first = ask_chat(asker, '對話', ChatRequest(CONVERSATION, tools=TOOLS), timeout=20, poll=1)
+    assert first.status == 'ok' and first.message['tool_calls'][0]['arguments'] == {'place': '玄關'}
+    done = ask_chat(asker, '對話', ChatRequest([*CONVERSATION, first.message,
+                                                 {'role': 'tool', 'tool_call_id': 'c1', 'content': '有一人'}],
+                                                tools=TOOLS), timeout=20, poll=1)
+    assert done.message['content'] == '結果：有一人'
+    refused = ask_chat(asker, '只會單題', ChatRequest(CONVERSATION), timeout=20, poll=1)
+    assert refused.status == 'error' and refused.code == 'chat_not_supported'

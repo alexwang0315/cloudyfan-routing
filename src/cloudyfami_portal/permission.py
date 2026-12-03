@@ -81,12 +81,18 @@ class Refused(Exception):
 
 def permitted(sender, recipient, consents, kind=None, *, phase_one_open=False):
     """May `sender` message `recipient`? Both are Parties; `consents` holds (granter, peer) pairs.
-    With `kind`, may it send a message of that Kind? `phase_one_open` lets everything through.
+    With `kind`, may it send a message of that Kind? `phase_one_open` lets through what the phase two
+    rules would refuse; what they allow keeps its reason, so a service still shows as one.
 
     Apart from what kind of message, the rule is symmetric: if one may message the other, the other
     may answer."""
-    if phase_one_open:
+    verdict = _phase_two(sender, recipient, consents, kind)
+    if phase_one_open and not verdict.allowed:
         return Verdict(True, PHASE_ONE_OPEN, '第一階段全開，已登記的客戶端之間都能互傳')
+    return verdict
+
+
+def _phase_two(sender, recipient, consents, kind):
     s, r = sender, recipient
     if s.research or r.research:
         if s.research and r.research:

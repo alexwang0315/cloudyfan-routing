@@ -4,16 +4,18 @@ end-to-end encryption still hold."""
 import json
 import subprocess
 import sys
+import time
 from urllib import error, parse, request
 
 import pytest
 from support import Accounts, clean_env
 from test_cli import admin
+from test_home_gate import DAY, PURPOSE, homes  # noqa: F401
 from test_mcp import McpClient, refusal
 from test_mcp import portal as mcp_portal  # noqa: F401
 
-from cloudyfami_portal import Relay
-from cloudyfami_portal.envelope import Kind
+from cloudyfami_portal import Envelope, Relay
+from cloudyfami_portal.envelope import Category, Kind
 from cloudyfami_portal.http_link import Forbidden, HttpLink, NotPermitted
 from cloudyfami_portal.identity import Registry
 from cloudyfami_portal.permission import (
@@ -130,9 +132,19 @@ def test_unregistered_and_disabled_clients_are_still_refused(portal):
     assert '李一' not in {item['name'] for item in portal.client('王一').contacts()['contacts']}
 
 
-def test_a_client_still_cannot_send_as_another(portal):
+def test_a_client_still_cannot_send_as_another_or_read_anothers_inbox(portal):
+    forged = Envelope.new('李一', '王一', '冒名')
+    assert raw(portal, 'POST', '/v1/messages', portal.token('王一'), forged.to_json()) == 403
+    assert not portal.relay.exists(forged.message_id)
     with pytest.raises(Forbidden):
         portal.client('王一')._call('GET', '/v1/inbox/' + parse.quote('李一'))
+
+
+def test_a_service_and_ones_household_keep_their_reasons_so_pages_still_find_them(portal):
+    portal.token('mrc', customer=None, service=True)
+    reasons = {item['name']: item['reason'] for item in portal.client('王一').contacts()['contacts']}
+    assert reasons['mrc'] == 'service' and reasons['hca-王家'] == 'same_household'
+    assert reasons['李一'] == PHASE_ONE_OPEN
 
 
 def test_admin_switches_it_without_a_restart(tmp_path):
@@ -156,10 +168,10 @@ def test_an_agent_without_a_policy_file_sends_to_anyone_while_open(mcp_portal, t
     client = McpClient.__new__(McpClient)
     client.process, client.next_id = process, 0
     client.initialize()
-    assert '沒有 MCP 設定檔' in refusal(client, 'portal_send', recipient='李一', text='hi')
+    assert '收件人名單' in refusal(client, 'portal_send', recipient='李一', text='hi')
     mcp_portal.registry.set_phase_one_open(True)
     assert client.call('portal_send', recipient='李一', text='全開')['recipient'] == '李一'
-    assert '第一階段全開' in client.close()
+    assert '只能收、不能送' in client.close()
     [arrived] = mcp_portal.client('李一').receive(wait=2)
     assert arrived.sender == '甲'
 
@@ -170,3 +182,24 @@ def test_a_policy_file_still_limits_the_agent_while_open(mcp_portal, tmp_path): 
     client.initialize()
     assert '收件人名單' in refusal(client, 'portal_send', recipient='丙', text='hi')
     client.close()
+
+
+def test_a_recall_to_another_households_hca_is_still_requested_while_open(homes):  # noqa: F811
+    wang = homes.gate['王家']
+    made = wang.grant('hca-李家', Category.EVENT_SUMMARY, PURPOSE, time.time() + DAY, subjects={'王一'},
+                      consented_by={'王一'})
+    homes.registry.set_phase_one_open(True)
+    wang.revoke(made.id)
+    homes.stub['王家'].step()
+    assert wang.get_grant(made.id).recall == 'requested'
+
+
+def test_an_hca_stays_held_to_the_rules_while_closed_even_if_unflagged(portal):
+    portal.registry.set_phase_one_open(False)
+    family = portal.client('王一')
+    family.hca_recheck_seconds = 0
+    portal.client('hca-王家').send('王一', '有標示也好，先認得金鑰', label=None)
+    family.receive(wait=2)
+    portal.registry.set('hca-王家', hca=False)
+    portal.client('hca-王家').send('王一', '拿掉旗標後沒有標示')
+    assert family.receive(wait=2) == [] and len(family.refused) == 2

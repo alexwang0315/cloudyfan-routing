@@ -387,7 +387,7 @@ class Registry:
         """Record `client`'s consent to message `peer`. Returns how the two stand now."""
         me, them = self._pair(client, peer)
         verdict = permitted(me, them, set())
-        if verdict.reason in (EXTERNAL, RESEARCH_BOUNDARY) and not self.phase_one_open:
+        if verdict.reason in (EXTERNAL, RESEARCH_BOUNDARY):
             raise Refused(verdict)
         with self._lock:
             self._db.execute('INSERT OR IGNORE INTO consents (granter, peer, created_at) VALUES (?, ?, ?)',

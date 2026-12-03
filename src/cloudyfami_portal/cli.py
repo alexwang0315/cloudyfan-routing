@@ -294,7 +294,7 @@ def cmd_contacts(args):
 
 
 def cmd_mcp(args):
-    from .mcp_server import McpServer, Policy, PolicyError
+    from .mcp_server import McpServer, Policy, PolicyError, platform_open
 
     client = _sealing_client(args, receiving=True)
     state = state_folder(args)
@@ -308,8 +308,11 @@ def cmd_mcp(args):
                                    or state.resolve().is_relative_to(folder.resolve())):
             raise SettingsError(f'{folder} 和狀態資料夾 {state} 重疊；收件與外送都要用另外的資料夾')
     if not path.exists():
-        print(f'cloudyfami-portal mcp: 找不到設定檔 {path}；平台第一階段全開時可以送給任何已登記的客戶端，'
-              f'否則只能收、不能送', file=sys.stderr)
+        if platform_open(client):
+            print(f'cloudyfami-portal mcp: 找不到設定檔 {path}；平台第一階段全開，可以送給任何已登記的客戶端',
+                  file=sys.stderr)
+        else:
+            print(f'cloudyfami-portal mcp: 找不到設定檔 {path}，這個代理只能收、不能送', file=sys.stderr)
     elif not policy.recipients:
         print(f'cloudyfami-portal mcp: {path} 沒有列出收件人，這個代理只能收、不能送', file=sys.stderr)
     McpServer(client, args.save_dir, policy).serve()

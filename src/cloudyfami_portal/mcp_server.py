@@ -188,12 +188,8 @@ class Policy:
     def check_recipient(self, recipient, client):
         """Refuse `recipient` unless the policy lists it or, with no policy file, `client`'s portal is
         phase one open. The portal still decides who may message whom."""
-        if recipient in self.recipients:
+        if recipient in self.recipients or (not self.from_file and platform_open(client)):
             return
-        if not self.from_file:
-            if client.contacts().get('phase_one_open') is True:
-                return
-            raise Refused('沒有 MCP 設定檔，平台也不是第一階段全開，不能送。要送，請使用者寫設定檔列出收件人')
         raise Refused(f'{recipient} 不在 MCP 設定檔的收件人名單上，不能送。要加，請使用者自己改設定檔')
 
     def outgoing_file(self, path):
@@ -211,6 +207,15 @@ class Policy:
         if resolved.stat().st_nlink != 1:
             raise Refused('這個檔案另有硬連結，可能連到外送資料夾以外，不能送；請複製一份再送')
         return resolved
+
+
+def platform_open(client):
+    """Whether `client`'s portal says it is phase one open (#129); False if it cannot be asked."""
+    try:
+        return client.contacts().get('phase_one_open') is True
+    except PortalError as error:
+        log.warning('cannot ask the portal whether it is phase one open: %s', error)
+        return False
 
 
 def _overlap(a, b):

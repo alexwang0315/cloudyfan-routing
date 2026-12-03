@@ -555,7 +555,7 @@ class PortalClient:
         self._peer_keys = {}
         # peer -> (held to the HCA rules, monotonic time looked up), looked up again after
         # hca_recheck_seconds, so a peer flagged later, or phase one open switched (#129), counts
-        # without a restart.
+        # without a restart. Only phase one open lets an HCA off the rules.
         self._peer_is_hca = {}
         self.hca_recheck_seconds = 60.0
         self._published = False
@@ -666,21 +666,23 @@ class PortalClient:
         return self._peer_keys[peer]
 
     def peer_is_hca(self, peer):
-        """Whether the directory at this client's home says `peer` is a household's HCA held to the HCA
-        rules, looked up now. While the portal is phase one open (#129) none is."""
-        return _held_to_hca_rules(self._directory_record(peer))
+        """Whether the directory at this client's home says `peer` is a household's HCA, looked up now."""
+        return self._directory_record(peer).get('hca') is True
 
     def _sender_is_hca(self, peer):
-        is_hca, looked_up = self._peer_is_hca[peer]
+        """Whether messages from `peer` must follow the HCA rules (#99). An HCA stays held to them
+        until the portal says it is phase one open (#129)."""
+        held, looked_up = self._peer_is_hca[peer]
         if time.monotonic() - looked_up >= self.hca_recheck_seconds:
             try:
-                is_hca = self.peer_is_hca(peer)
+                record = self._directory_record(peer)
             except PortalError as error:
                 # Keep the last answer and look again with the next message, rather than fail the batch.
                 log.warning('cannot check again whether %s is an HCA: %s', peer, error)
-                return is_hca
-            self._peer_is_hca[peer] = (is_hca, time.monotonic())
-        return is_hca
+                return held
+            held = _held_to_hca_rules(record) or (held and record.get('phase_one_open') is not True)
+            self._peer_is_hca[peer] = (held, time.monotonic())
+        return held
 
     def _publish_once(self):
         if not self._published:

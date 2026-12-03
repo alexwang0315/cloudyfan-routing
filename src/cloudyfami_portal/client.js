@@ -209,8 +209,10 @@ async function senderIsHca(peer) {
     if (known) return known.hca;
     throw error;
   }
-  peerIsHca.set(peer, { hca: heldToHcaRules(record), at: Date.now() });
-  return heldToHcaRules(record);
+  // Only phase one open lets an HCA off the rules, as in PortalClient.
+  const held = heldToHcaRules(record) || (Boolean(known && known.hca) && record.phase_one_open !== true);
+  peerIsHca.set(peer, { hca: held, at: Date.now() });
+  return held;
 }
 async function directoryKey(peer) {
   try {

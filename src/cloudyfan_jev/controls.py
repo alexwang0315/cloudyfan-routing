@@ -240,14 +240,15 @@ def read_mrc_settings(args):
     """經平台送一則 ``cloudyfami.mrc.settings.request``（get）給 MRC，回傳它的設定回覆。只讀、不改。"""
     import time
 
-    from cloudyfami_portal.cli import read_token
+    from cloudyfami_portal.cli import connect, read_token
     from cloudyfami_portal.envelope import Envelope
 
-    from .portal_compute import connect_portal
     token = read_token(args.token_file)
     if not token:
         raise ControlError('需要平台憑證：--token-file 或 CLOUDYFAMI_PORTAL_TOKEN')
-    client = connect_portal(args.portal, args.name, token, Path(args.state_dir))
+    # 金鑰資料夾的意思與平台指令列的 --state-dir／CLOUDYFAMI_PORTAL_STATE_DIR 相同，所以兩邊用同一把金鑰；
+    # 換資料夾就會產生並登記新金鑰，對方（mrc）會因金鑰改變而拒收。
+    client = connect(args.portal, args.name, token, state_dir=Path(args.state_dir))
     body = json.dumps({'type': 'cloudyfami.mrc.settings.request', 'v': 1, 'action': 'get'}).encode()
     sent = client.send(args.to, body)
     reply_id = Envelope.reply_to(sent.message_id, args.to, args.name, b'').id
@@ -288,7 +289,8 @@ def main(argv=None):
     look.add_argument('--portal', required=True, help='平台網址')
     look.add_argument('--name', required=True, help='你在平台上的客戶端名稱')
     look.add_argument('--token-file', help='平台憑證檔；也可用環境變數 CLOUDYFAMI_PORTAL_TOKEN')
-    look.add_argument('--state-dir', required=True, help='這個客戶端的金鑰資料夾（不要借用別人的身分）')
+    look.add_argument('--state-dir', required=True,
+                      help='這個客戶端的金鑰資料夾，與平台指令列的 --state-dir 相同（不要借用別人的身分）')
     look.add_argument('--to', default='mrc')
     look.add_argument('--wait', type=float, default=30.0)
     definition = sub.add_parser('definition', help='輸出共用的控制定義')

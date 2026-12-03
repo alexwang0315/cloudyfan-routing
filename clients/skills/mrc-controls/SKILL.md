@@ -76,6 +76,8 @@ python -m cloudyfan_jev.controls settings --portal <平台網址> --name <你的
   --state-dir <你自己的金鑰資料夾>
 ```
 
+金鑰資料夾要和送題時平台指令列用的同一個（`--state-dir` 或 `CLOUDYFAMI_PORTAL_STATE_DIR`）。換資料夾會產生新金鑰並登記上去，MRC 會因金鑰改變而拒收。
+
 輸出的 `settings.route`、`settings.roles`（五個角色：開源先答、顧問先答、低池、中池、高池，暫代與品質狀態）、`spent_usd` 用白話轉述。
 
 ## MRC 拒絕時的錯誤碼

@@ -66,6 +66,11 @@ _PATH1_ORDER = ('open_first', 'low', 'mid', 'high')
 # ADR 0038（2026-11-26 使用者定案）：顧問回覆不能用時改派中池（Sonnet），中池沒開再依序找。
 _FALLBACK_POOLS = ('mid', 'high', 'low')
 ADVISOR_MAX_OUTPUT_TOKENS = 1024
+# 提問者對一題的派工覆寫（#130，ADR 0038 的形狀）。setting 是角色名稱；顧問先答不能單獨指定。
+OVERRIDE_CHOICES = {'risk': ('normal', 'high'), 'route': ('path1', 'path2'), 'escalation': ('auto', 'off')}
+OVERRIDE_FIELDS = (*OVERRIDE_CHOICES, 'setting', 'max_usd')
+_SETTABLE_ROLES = ('open_first', 'low', 'mid', 'high')
+_ROUTE_BY_OVERRIDE = {'path1': 'open_first', 'path2': 'advisor_first'}
 # 「顧問先答」：顧問能答就自己答（2026-12-03 使用者指正：只分派會多付一次錢）。附在 ADR 0034 顧問提示之後。
 ADVISOR_ANSWER_FIRST = (
     "Answer the task yourself (mode \"answer\") whenever you can answer it well; delegate only when a pool "
@@ -449,6 +454,10 @@ class ComputeService:
         home_only = request.data_class == 'care' or request.prefer == 'local'
         why_home = ('照護資料只能交給在家裡跑的模型（ADR 0003）' if request.data_class == 'care'
                     else '提問者指定只用本機模型')
+        overrides, problem = self._read_overrides(getattr(request, 'overrides', None), home_only, why_home)
+        if problem is not None:
+            status, code, why = problem
+            return reply(status, reason=f'{why}（{code}）', **_with_code(compute, code))
         notes, local = [], []
         for model in self._local():
             blocked = self._quality_skip(model.address)
@@ -472,7 +481,7 @@ class ComputeService:
                         log.warning('local worker %s reported cost %s; recorded as 0', model.worker, answer.cost_usd)
                     return reply('ok', text=answer.text, model=answer.model or model.address, cost_usd=0.0)
                 continue
-            result, tried = self._answer_in_cloud(request, envelope.id, notes)
+            result, tried = self._answer_in_cloud(request, envelope.id, notes, overrides)
             if result is not None:
                 status, fields = result
                 log.info('%s %s: %s', envelope.id, status, fields.get('reason', ''))
@@ -484,9 +493,51 @@ class ComputeService:
             return reply('error', reason='；'.join(notes))
         return reply('refused', reason='沒有符合規則的模型：' + '；'.join(notes))
 
-    def _answer_in_cloud(self, request, request_id, notes):
-        """照設定的路徑在雲端作答。回傳（結果, 是否送出過）；結果是（狀態, 回覆欄位），沒有定論時為 None，
-        原因寫進 ``notes``。"""
+    def _read_overrides(self, raw, home_only, why_home):
+        """逐項檢查這一題的覆寫（#130，ADR 0038）。回傳（整理好的覆寫, 問題）；問題是（狀態, 錯誤碼, 原因）。"""
+        if raw is None:
+            return {}, None
+        if not isinstance(raw, dict):
+            return None, ('error', 'overrides_not_object', 'overrides 要是物件')
+        if not raw:
+            return None, ('error', 'overrides_empty', 'overrides 是空的')
+        unknown = sorted(set(raw) - set(OVERRIDE_FIELDS))
+        if unknown:
+            return None, ('error', 'unsupported_override_field',
+                          '不支援的覆寫：' + '、'.join(unknown) + '；可用 ' + '、'.join(OVERRIDE_FIELDS))
+        overrides = {}
+        for field, choices in OVERRIDE_CHOICES.items():
+            if field in raw:
+                if raw[field] not in choices:
+                    return None, ('error', 'invalid_override_value', f'{field} 要是 ' + ' 或 '.join(choices))
+                overrides[field] = raw[field]
+        if 'max_usd' in raw:
+            value = raw['max_usd']
+            try:
+                amount = Decimal(str(value)) if not isinstance(value, bool) else None
+            except ArithmeticError:
+                amount = None
+            if amount is None or not amount.is_finite() or amount < 0:
+                return None, ('error', 'invalid_override_value', 'max_usd 要是 0 以上的金額（美元）')
+            overrides['max_usd'] = amount
+        if 'setting' in raw:
+            role = raw['setting']
+            if role not in _SETTABLE_ROLES:
+                return None, ('error', 'invalid_override_value',
+                              'setting 要是角色名稱：' + '、'.join(_SETTABLE_ROLES))
+            if role not in self._slots():
+                return None, ('error', 'setting_not_in_pool', f'{ROLE_LABELS[role]}沒有指定模型、已關閉，或雲端已關')
+            if overrides.get('escalation') == 'auto':
+                return None, ('error', 'override_conflict', '指定模型只作答一次，不能同時要求自動升級')
+            overrides['setting'] = role
+        if home_only and ({'route', 'setting'} & set(overrides)):
+            return None, ('refused', 'care_stays_home', why_home + '，覆寫不能改送雲端')
+        return overrides, None
+
+    def _answer_in_cloud(self, request, request_id, notes, overrides=None):
+        """照設定的路徑（或這一題的覆寫）在雲端作答。回傳（結果, 是否送出過）；結果是（狀態, 回覆欄位），
+        沒有定論時為 None，原因寫進 ``notes``。"""
+        overrides = overrides or {}
         if not self.cloud_enabled:
             notes.append('雲端模型已在設定中關閉')
             return None, False
@@ -501,9 +552,19 @@ class ComputeService:
             notes.append('沒有啟用的雲端模型')
             return None, False
         limit = Decimal(str(request.max_cost_usd))
+        if 'max_usd' in overrides:
+            limit = min(limit, overrides['max_usd'])
+        if 'setting' in overrides:
+            role = overrides['setting']
+            if role not in slots:
+                notes.append(f'指定的{ROLE_LABELS[role]}目前不能用（品質檢查未過）')
+                return None, False
+            return self._open_first(request, request_id, {role: slots[role]}, limit, notes,
+                                    lead=f'指定模型：{ROLE_LABELS[role]}')
+        route = _ROUTE_BY_OVERRIDE.get(overrides.get('route'), self.route)
         mark = len(notes)
-        if self.route == 'advisor_first':
-            result = self._advisor_first(request, request_id, slots, limit, notes)
+        if route == 'advisor_first':
+            result = self._advisor_first(request, request_id, slots, limit, notes, risk=overrides.get('risk'))
             if result is not None:
                 return result, True
         why_path_one = notes[mark:]  # 路徑二沒走成的原因，一併寫進派工紀錄
@@ -518,7 +579,7 @@ class ComputeService:
         return (f'{model.address} 這題最多可能花 US${ceiling:.6f}，超過上限 US${limit}' if limit
                 else f'{model.address} 要付費，但這題的費用上限是 0')
 
-    def _open_first(self, request, request_id, slots, limit, notes):
+    def _open_first(self, request, request_id, slots, limit, notes, *, lead=ROUTE_LABELS['open_first']):
         """路徑一：開源先答→低→中→高，派第一個符合規則的；付費呼叫送出後不換下一個。"""
         attempted = False
         for role in _PATH1_ORDER:
@@ -540,11 +601,11 @@ class ComputeService:
             attempted = True
             status, fields = outcome
             if status == 'ok' or ceiling > 0:  # 付費呼叫送出後不換下一個付費模型
-                return (status, _noted(fields, f'{ROUTE_LABELS["open_first"]}，{model.describe()}作答')), True
+                return (status, _noted(fields, f'{lead}，{model.describe()}作答')), True
             notes.append(fields['reason'])
         return None, attempted
 
-    def _advisor_first(self, request, request_id, slots, limit, notes):
+    def _advisor_first(self, request, request_id, slots, limit, notes, *, risk=None):
         """路徑二：顧問先答。顧問能答就直接回答；選擇改派時依它建議的順序，派第一個符合規則的池。
 
         顧問沒設定、沒有池可派、或連「顧問＋最便宜的池」都超過上限時不呼叫顧問，回傳 None 改走路徑一。
@@ -589,6 +650,9 @@ class ComputeService:
         else:
             source = f'回覆不能用（{decision["incomplete_reason"]}），依規則改'
             order = [role for role in _FALLBACK_POOLS if role in pools]
+        if risk == 'high' and 'high' in pools:  # ADR 0038：高風險題改派時第一順位是高池
+            order = ['high', *(role for role in order if role != 'high')]
+            source += '（高風險，高池優先）'
         lead = f'{ROUTE_LABELS["advisor_first"]}，顧問 {advisor.address} {source}'
         for role in order:
             model, ceiling = pools[role], ceilings[role]
@@ -778,6 +842,11 @@ class ComputeService:
 def _plain_head(text):
     text = ' '.join((text or '').split())
     return '「' + (text[:40] + '…' if len(text) > 40 else text) + '」'
+
+
+def _with_code(compute, code):
+    """平台的回覆有 ``code`` 欄位（#130 之後）才帶上；舊版平台只看得到 reason 裡的錯誤碼。"""
+    return {'code': code} if 'code' in getattr(compute.ComputeReply, '__dataclass_fields__', {}) else {}
 
 
 def _call_id(request_id, model):

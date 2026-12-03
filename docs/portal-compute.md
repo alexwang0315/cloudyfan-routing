@@ -38,6 +38,32 @@ anthropic:claude-sonnet-5-5 作答」；`mrc` 的記錄檔也有同一行。
 同一個模型可以擔任好幾個角色（例如 Haiku 同時是開源先答的暫代與低池）；收據的呼叫代號含角色，不會撞號。
 本機算力端（Scout）不屬於任何角色，照下表規則在雲端之前或之後問。
 
+## 每一題的派工覆寫（#130，ADR 0038）
+
+提問者可以在算力請求帶選填的 `overrides`（平台 `cloudyfami.compute.request` 的欄位），只影響這一題，不改主控台的設定：
+
+| 欄位 | 值 | 作用 |
+|---|---|---|
+| `route` | `path1`／`path2` | 這一題走路徑一（開源先答）或路徑二（顧問先答） |
+| `setting` | `open_first`／`low`／`mid`／`high` | 只由這一格作答一次，不經顧問；顧問先答不能單獨指定 |
+| `risk` | `normal`／`high` | 高風險：路徑二的顧問改派時，第一順位換成高池（ADR 0038）。顧問自己作答時不受影響 |
+| `escalation` | `auto`／`off` | 平台算力本來就只作答一次，兩者效果相同；但 `setting` 配 `auto` 是衝突 |
+| `max_usd` | 字串金額 | 這一題的上限改成 `max_cost_usd` 與它兩者取低 |
+
+照護題（或 `prefer` 為 `local`）帶 `route`／`setting` 一律拒絕，覆寫不能讓它出家門。不合規在任何模型呼叫前就回覆，
+錯誤碼放在回覆的 `code`（平台 #130 之後的欄位；舊版平台看 `reason` 結尾括號）：
+
+| 錯誤碼 | 狀態 | 情況 |
+|---|---|---|
+| `overrides_not_object`／`overrides_empty` | `error` | 不是物件／是空的 |
+| `unsupported_override_field` | `error` | 不認得的欄位 |
+| `invalid_override_value` | `error` | 值不在允許範圍（含 `max_usd` 不是 0 以上金額、`setting` 不是可指定的角色） |
+| `setting_not_in_pool` | `error` | 指定的角色沒有模型、已關閉，或雲端總開關關了 |
+| `override_conflict` | `error` | `setting` 又要 `escalation: auto` |
+| `care_stays_home` | `refused` | 照護題（或只用本機）要改路徑或指定雲端角色 |
+
+派工紀錄（`reason`）會寫「指定模型：中池」或「（高風險，高池優先）」。
+
 ## 派工規則
 
 | 情況 | MRC 怎麼做 |

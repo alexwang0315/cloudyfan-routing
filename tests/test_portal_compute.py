@@ -878,3 +878,79 @@ def test_path_two_takes_the_advisors_own_answer_and_pays_once(tmp_path):
     assert cloud.calls == ['anthropic:claude-sonnet-5-5']
     assert reply.status == 'ok' and reply.model == SONNET.address and reply.text == '顧問答：清淡的蒸魚'
     assert '顧問 anthropic:claude-sonnet-5-5 自己作答' in reply.reason
+
+
+# ---- 經平台傳的派工覆寫（#130，ADR 0038） ----
+
+def routed(overrides, *, prompt='晚餐吃什麼比較清淡？', data_class='general', prefer='cloud', max_cost_usd=1.0):
+    """帶 overrides 的請求；用簡單物件組，平台程式新舊版都能測（MRC 只讀這幾個欄位）。"""
+    return SimpleNamespace(prompt=prompt, system='', data_class=data_class, prefer=prefer, max_cost_usd=max_cost_usd,
+                           max_output_tokens=1024, overrides=overrides)
+
+
+def code_of(reply):
+    return getattr(reply, 'code', '') or reply.reason.rsplit('（', 1)[-1].rstrip('）')
+
+
+def test_route_override_sends_one_request_down_path_two_without_changing_the_setting(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': ADVICE})
+    service = roles_service(tmp_path, cloud)
+    reply = service.handle(routed({'route': 'path2'}), SimpleNamespace(id='21' * 16))
+    assert reply.status == 'ok' and '路徑二' in reply.reason and service.route == 'open_first'
+    assert cloud.calls == ['anthropic:claude-haiku-5-5', 'anthropic:claude-sonnet-5-5']
+
+
+def test_setting_override_answers_once_with_that_role_and_no_advisor(tmp_path):
+    cloud = Cloud()
+    service = roles_service(tmp_path, cloud, route='advisor_first')
+    reply = service.handle(routed({'setting': 'high', 'escalation': 'off'}), SimpleNamespace(id='22' * 16))
+    assert reply.status == 'ok' and reply.model == FABLE.address and '指定模型：高池' in reply.reason
+    assert cloud.calls == ['anthropic:claude-fable-5-2']
+
+
+def test_high_risk_puts_the_high_pool_first_when_the_advisor_delegates(tmp_path):
+    cloud = Cloud(texts={'claude-haiku-5-5': ADVICE})
+    reply = roles_service(tmp_path, cloud, route='advisor_first').handle(
+        routed({'risk': 'high'}), SimpleNamespace(id='23' * 16))
+    assert reply.status == 'ok' and reply.model == FABLE.address and '高風險，高池優先' in reply.reason
+
+
+def test_max_usd_override_tightens_the_ceiling(tmp_path):
+    cloud = Cloud()
+    reply = roles_service(tmp_path, cloud).handle(routed({'setting': 'high', 'max_usd': '0.000001'}),
+                                                  SimpleNamespace(id='24' * 16))
+    assert reply.status == 'refused' and '超過上限' in reply.reason and cloud.calls == []
+
+
+def test_bad_overrides_get_their_error_codes_before_any_call(tmp_path):
+    cloud = Cloud()
+    service = roles_service(tmp_path, cloud)
+    service.apply({'roles': {'mid': {'enabled': False}}}, '營運')
+    cases = [({'speed': 'fast'}, 'unsupported_override_field'), ({'risk': 'extreme'}, 'invalid_override_value'),
+             ({'max_usd': '-1'}, 'invalid_override_value'), ({'setting': 'advisor'}, 'invalid_override_value'),
+             ({'setting': 'mid'}, 'setting_not_in_pool'), ({'setting': 'low', 'escalation': 'auto'}, 'override_conflict'),
+             ({}, 'overrides_empty'), (['route'], 'overrides_not_object')]
+    for number, (overrides, code) in enumerate(cases):
+        reply = service.handle(routed(overrides), SimpleNamespace(id=f'{30 + number:02d}' * 16))
+        assert reply.status == 'error' and code_of(reply) == code, (overrides, reply.reason)
+    assert cloud.calls == []
+
+
+def test_care_cannot_be_rerouted_to_the_cloud_by_an_override(tmp_path):
+    cloud = Cloud()
+    service = roles_service(tmp_path, cloud)
+    reply = service.handle(routed({'setting': 'low'}, data_class='care'), SimpleNamespace(id='40' * 16))
+    assert reply.status == 'refused' and code_of(reply) == 'care_stays_home' and cloud.calls == []
+
+
+def test_overrides_and_codes_travel_through_the_platform(link, mrc_serving):
+    if 'overrides' not in compute.ComputeRequest.__dataclass_fields__:
+        pytest.skip('這版平台程式還沒有 overrides（#130）')
+    mrc_serving(Cloud(), local=())
+    asker = link.client('mac')
+    ok = compute.ask(asker, 'mrc', compute.ComputeRequest('一加一', max_cost_usd=1.0, overrides={'setting': 'mid'}),
+                     timeout=20, poll=1)
+    assert ok.status == 'ok' and ok.model == SONNET.address and '指定模型：中池' in ok.reason
+    bad = compute.ask(asker, 'mrc', compute.ComputeRequest('一加一', max_cost_usd=1.0, overrides={'route': 'path9'}),
+                      timeout=20, poll=1)
+    assert bad.status == 'error' and bad.code == 'invalid_override_value'

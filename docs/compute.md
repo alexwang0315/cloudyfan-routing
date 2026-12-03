@@ -38,10 +38,11 @@
 |---|---|---|
 | `prompt` | 問題，不能空白 | 必填 |
 | `system` | 給模型的系統提示 | 空 |
-| `data_class` | `general` 一般內容；`care` 照護資料，**只能交給在家裡跑的模型**（ADR 0003） | `general` |
+| `data_class` | `general` 一般內容；`care` 照護資料，**只交給 MRC 登記的本機算力端**（Cloudyfami 機房的強主機；研究模式下是代測算力端；ADR 0042） | `general` |
 | `prefer` | `auto` 由 MRC 決定；`local` 只用本機模型；`cloud` 偏好雲端 | `auto` |
 | `max_cost_usd` | 這一題最多願意花多少美元。**0 表示只能用不花錢的模型**；要用付費模型必須給正數 | `0` |
 | `max_output_tokens` | 回答長度上限，1～32768 | `1024` |
+| `overrides` | 選填（#130）：提問者對這一題的派工覆寫，照 ADR 0038 的形狀：`risk`（`normal`／`high`）、`route`（`path1`／`path2`）、`setting`（指定由哪一格作答）、`escalation`（`auto`／`off`）、`max_usd`（字串金額）。平台只檢查它是非空的物件，內容由 MRC 逐項檢查，不合規回 `error` 並附 `code`。沒帶時請求本文不含這個欄位，與 #130 之前完全一樣 | 不帶 |
 
 **算力回覆**
 
@@ -58,6 +59,7 @@
 | 欄位 | 意思 |
 |---|---|
 | `status` | `ok` 有答案；`refused` 依規則不能答（例如照護資料卻只有雲端模型可用、費用上限不夠）；`error` 出錯 |
+| `code` | 選填（#130）：`refused`／`error` 的機器可讀原因，例如 `unsupported_override_field`、`invalid_override_value`、`setting_not_in_pool`、`override_conflict`、`care_stays_home`；沒有時為空字串。舊版回覆沒有這個欄位，讀成空字串 |
 | `model` | 實際回答的模型，用 MRC 的「廠商:模型」寫法（ADR 0037） |
 | `cost_usd` | 這一題實際花費 |
 | `reason` | `refused` 或 `error` 時的原因，用白話寫 |
@@ -89,6 +91,8 @@ serve(client, handle)      # 算力端：一直收題、一直回覆
 
 ```bash
 python3 -m cloudyfami_portal ask "今天適合出門散步嗎？" --to scout-compute --wait 120
+# 帶派工覆寫（#130）：這一題走路徑二、當高風險
+python3 -m cloudyfami_portal ask "長輩夜裡跌倒要注意什麼？" --max-cost 0.05 --override route=path2 --override risk=high
 ```
 
 本機模型算力端範例：`examples/ollama_worker.py`，把題目轉給 Ollama 介面（Scout 的 AI HAT 服務在 `127.0.0.1:8000`，CPU 服務在 `127.0.0.1:11434`）。

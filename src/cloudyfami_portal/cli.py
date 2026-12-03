@@ -118,8 +118,14 @@ def cmd_ask(args):
     client = _sealing_client(args)
     prompt = args.prompt if args.prompt is not None else sys.stdin.read()
     try:
+        overrides = None
+        for item in args.override or ():
+            field, equals, value = item.partition('=')
+            if not equals or not field.strip():
+                raise ComputeError(f'--override wants FIELD=VALUE, got {item!r}')
+            overrides = {**(overrides or {}), field.strip(): value.strip()}
         request = ComputeRequest(prompt, system=args.system or '', data_class=args.data_class, prefer=args.prefer,
-                                 max_cost_usd=args.max_cost, max_output_tokens=args.max_tokens)
+                                 max_cost_usd=args.max_cost, max_output_tokens=args.max_tokens, overrides=overrides)
     except ComputeError as error:
         raise SettingsError(f'cannot ask: {error}') from error
     try:
@@ -133,7 +139,8 @@ def cmd_ask(args):
         print(reply.text, flush=True)
         print(f'（{reply.model or "未註明模型"}，US${reply.cost_usd:.4f}）', file=sys.stderr)
     else:
-        print(f'{args.to} 回覆 {reply.status}：{reply.reason}', file=sys.stderr)
+        code = f'（{reply.code}）' if reply.code else ''
+        print(f'{args.to} 回覆 {reply.status}{code}：{reply.reason}', file=sys.stderr)
     return 0 if reply.status == 'ok' else 1
 
 
@@ -771,6 +778,9 @@ def build_parser():
     asking.add_argument('--max-cost', type=float, default=0.0,
                         help='most US dollars this question may cost (default 0: free models only)')
     asking.add_argument('--max-tokens', type=int, default=1024)
+    asking.add_argument('--override', action='append', metavar='FIELD=VALUE',
+                        help='a routing override for MRC (#130), repeatable: risk=high, route=path2, setting=mid, '
+                             'escalation=off, max_usd=0.05')
     asking.add_argument('--wait', type=float, default=120.0, help='seconds to wait for the answer')
 
     send = commands.add_parser('send', help='send a text message (reads stdin when TEXT is omitted)')

@@ -32,7 +32,10 @@ class ComputeError(ValueError):
 @dataclass(frozen=True)
 class ComputeRequest:
     """`data_class` "care" may only be answered by a model that runs in the household (ADR 0003).
-    `max_cost_usd` 0 allows only models that cost nothing; a paid model needs a positive ceiling."""
+    `max_cost_usd` 0 allows only models that cost nothing; a paid model needs a positive ceiling.
+    `overrides` (optional, #130) is the asker's per-request routing choice, ADR 0038's shape: risk, route,
+    setting, escalation, max_usd. The portal only checks it is a non-empty object; the worker (MRC) checks
+    each field and answers status "error" with a `code` when it may not follow one."""
 
     prompt: str
     system: str = ''
@@ -40,8 +43,11 @@ class ComputeRequest:
     prefer: str = 'auto'
     max_cost_usd: float = 0.0
     max_output_tokens: int = 1024
+    overrides: dict | None = None
 
     def __post_init__(self):
+        if self.overrides is not None and (not isinstance(self.overrides, dict) or not self.overrides):
+            raise ComputeError('overrides must be a non-empty object when given')
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ComputeError('prompt must be non-empty text')
         if not isinstance(self.system, str):
@@ -58,7 +64,10 @@ class ComputeRequest:
             raise ComputeError('max_output_tokens must be a whole number 1..32768')
 
     def to_body(self):
-        return json.dumps({'type': REQUEST, 'v': VERSION, **asdict(self)}, ensure_ascii=False).encode('utf-8')
+        fields = asdict(self)
+        if fields['overrides'] is None:  # a request without overrides reads the same as before #130
+            del fields['overrides']
+        return json.dumps({'type': REQUEST, 'v': VERSION, **fields}, ensure_ascii=False).encode('utf-8')
 
     @classmethod
     def from_body(cls, body):
@@ -72,7 +81,9 @@ class ComputeRequest:
 
 @dataclass(frozen=True)
 class ComputeReply:
-    """`request` is the hex id of the request it answers; `model` is "vendor:model" as MRC names it."""
+    """`request` is the hex id of the request it answers; `model` is "vendor:model" as MRC names it.
+    `code` is a short machine-readable cause for "refused" or "error" (for example "setting_not_in_pool"),
+    empty when the worker gives none."""
 
     request: str
     status: str
@@ -80,6 +91,7 @@ class ComputeReply:
     model: str = ''
     cost_usd: float = 0.0
     reason: str = ''
+    code: str = ''
 
     def __post_init__(self):
         if self.status not in STATUSES:

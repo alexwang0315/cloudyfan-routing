@@ -49,7 +49,8 @@ def worker(link):
 
 
 def echo(request, envelope):
-    return ComputeReply(envelope.id, 'ok', text=f'答：{request.prompt}', model='test:echo')
+    routed = f'（{json.dumps(request.overrides)}）' if request.overrides else ''
+    return ComputeReply(envelope.id, 'ok', text=f'答：{request.prompt}{routed}', model='test:echo')
 
 
 def test_requests_and_replies_keep_their_fields_and_refuse_bad_values():
@@ -64,6 +65,20 @@ def test_requests_and_replies_keep_their_fields_and_refuse_bad_values():
             ComputeRequest(**bad)
     with pytest.raises(ComputeError):
         ComputeRequest.from_body(json.dumps({'type': 'cloudyfami.compute.request', 'v': 2, 'prompt': 'x'}))
+
+
+def test_overrides_and_reply_codes_travel_and_requests_without_them_read_as_before():
+    plain = ComputeRequest('多少？')
+    assert 'overrides' not in json.loads(plain.to_body())
+    routed = ComputeRequest('多少？', max_cost_usd=0.1, overrides={'route': 'path2', 'risk': 'high'})
+    assert ComputeRequest.from_body(routed.to_body()) == routed
+    reply = ComputeReply('ab' * 16, 'error', reason='池裡沒有這個設定', code='setting_not_in_pool')
+    assert ComputeReply.from_body(reply.to_body()) == reply
+    assert ComputeReply.from_body(json.dumps({'type': 'cloudyfami.compute.reply', 'v': 1, 'request': 'ab' * 16,
+                                              'status': 'ok'})).code == ''
+    for bad in ({}, ['route'], 'path2'):
+        with pytest.raises(ComputeError):
+            ComputeRequest('x', overrides=bad)
 
 
 def test_ask_gets_the_answer_and_leaves_other_messages_queued(link, worker):
@@ -137,6 +152,10 @@ def test_ask_from_the_command_line(portal):  # noqa: F811
         assert answered.stdout.strip() == '答：今天星期幾' and 'test:echo' in answered.stderr
         refused = cli(portal, '甲', 'ask', 'x', '--to', '算力', '--max-cost', '-1')
         assert refused.returncode != 0 and 'max_cost_usd' in refused.stderr
+        routed = cli(portal, '甲', 'ask', '路徑', '--to', '算力', '--override', 'route=path2', '--override', 'risk=high')
+        assert routed.returncode == 0 and 'path2' in routed.stdout and 'high' in routed.stdout, routed.stderr
+        malformed = cli(portal, '甲', 'ask', 'x', '--to', '算力', '--override', 'route')
+        assert malformed.returncode != 0 and 'FIELD=VALUE' in malformed.stderr
     finally:
         stop.set()
         thread.join(timeout=5)

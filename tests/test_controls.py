@@ -1,4 +1,5 @@
 """使用者控制（ADR 0038 第 7 點）：skill 與 mod 共用的指令解析、高風險提醒與每題回報。"""
+from decimal import Decimal
 import json
 from pathlib import Path
 
@@ -107,3 +108,14 @@ def test_cli_round_trip_keeps_session_state_and_totals(tmp_path, capsys, monkeyp
 
 def test_mod_definition_copy_matches_the_shared_definition():
     assert (MOD / 'hooks' / 'definition.ts').read_text() == controls.mod_definition_source()
+
+
+def test_platform_replies_get_a_one_line_report_and_count_towards_the_total():
+    ok = {'request': 'ab' * 16, 'status': 'ok', 'text': '答', 'model': 'anthropic:claude-haiku-5-5', 'cost_usd': 0.000266,
+          'reason': '路徑一：開源先答，開源先答（暫代：anthropic:claude-haiku-5-5）作答', 'code': ''}
+    assert controls.report_line(ok) == ('本題：路徑一：開源先答，開源先答（暫代：anthropic:claude-haiku-5-5）作答／'
+                                        'anthropic:claude-haiku-5-5／約 US$0.000266')
+    refused = {**ok, 'status': 'error', 'cost_usd': 0.0, 'code': 'setting_not_in_pool', 'reason': '中池已關閉'}
+    assert controls.report_line(refused) == '本題：MRC 回覆 error（setting_not_in_pool）：中池已關閉'
+    state = controls.record(controls.record(controls.empty_state(), ok), refused)
+    assert state['tasks'] == 2 and Decimal(state['spent_usd']) == Decimal('0.000266')

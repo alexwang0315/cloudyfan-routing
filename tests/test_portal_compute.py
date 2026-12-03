@@ -1085,3 +1085,14 @@ def test_chat_rules_care_without_a_home_worker_and_no_advisor_route(tmp_path):
     path2 = service.handle_chat(compute.ChatRequest(ASK_PRESENCE, max_cost_usd=1.0, overrides={'route': 'path2'}),
                                 SimpleNamespace(id='5c' * 16))
     assert path2.status == 'error' and code_of(path2) == 'override_not_allowed'
+
+
+def test_controls_reads_mrc_settings_through_the_platform(link, mrc_serving, tmp_path):
+    from cloudyfan_jev import controls
+    mrc_serving(Cloud(), local=())
+    token = tmp_path / 'skill.token'
+    token.write_text(link.client('skill-user')._token)  # 測試平台發的憑證；金鑰另放在自己的資料夾
+    args = SimpleNamespace(portal=link.url, name='skill-user', token_file=str(token), state_dir=str(tmp_path / 'keys'),
+                           to='mrc', wait=20.0)
+    reply = controls.read_mrc_settings(args)
+    assert reply['status'] == 'ok' and [r['role'] for r in reply['settings']['roles']][:3] == ['open_first', 'advisor', 'low']

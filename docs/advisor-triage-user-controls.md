@@ -117,3 +117,12 @@ HTTP 的 `outcome.json` 與 `GET /v1/tasks/<id>/result` 多一個 `routing` 物�
   - 在 Claude Code 輸入框打 `/風險 高` 這類中文斜線字會不會被當成未知指令，沒有測。skill 建議改用 `/mrc 風險 高` 或單題標記。
 - 還沒做：
   - Monitor 顯示分流路徑、理由、轉送與備案次數（ADR 0038「後果」），以及 Monitor 轉送 `overrides`。這兩項要在 Monitor 倉庫另外處理。
+
+## 經 Cloudyfami 平台（#130，2026-12-03）
+
+- skill 的送題預設改經平台：`cloudyfami_portal ask --override 欄位=值`，MRC 的平台算力服務照同一組欄位檢查（說明在 `docs/portal-compute.md`「每一題的派工覆寫」）。
+  平台上的 `setting` 是角色名稱（`open_first`／`low`／`mid`／`high`）。
+- mod 的面板設定以 `mrc-controls（mod）` 區塊交給 skill，所以 mod 送題也經平台；mod 本身沒改。
+- `controls settings` 經平台讀 MRC 設定（`cloudyfami.mrc.settings`，只讀）；`controls report` 也讀得懂平台的回覆。
+- 還沒做：mod 的「查詢」分頁仍讀 Monitor（研究資料，不在平台上）；mod 面板的模型按鈕仍是研究引擎的設定識別。
+

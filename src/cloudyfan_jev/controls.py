@@ -172,8 +172,26 @@ def describe(session):
     return '目前設定：' + '／'.join(parts)
 
 
+def _is_platform_reply(outcome):
+    """經平台問 MRC 的回覆（``cloudyfami_portal ask --json`` 印出的 ComputeReply）。"""
+    return 'routing' not in outcome and {'status', 'cost_usd', 'reason'} <= set(outcome)
+
+
+def platform_report_line(outcome):
+    """經平台的題目（#130）：派工紀錄（reason 開頭到「作答」）、模型、花費；被拒時附錯誤碼。"""
+    if outcome['status'] != 'ok':
+        code = f'（{outcome["code"]}）' if outcome.get('code') else ''
+        return f'本題：MRC 回覆 {outcome["status"]}{code}：{outcome.get("reason") or "沒有說明"}'
+    route = (outcome.get('reason') or '').split('作答')[0].strip('；')
+    parts = [route + '作答' if route else '派工紀錄不明', outcome.get('model') or '未註明模型',
+             '約 US$' + _rounded(str(outcome['cost_usd']))]
+    return '本題：' + '／'.join(parts)
+
+
 def report_line(outcome):
     """每題一行：路徑、模型、風險、花費；推翻分流或轉送時附上顧問原判斷。"""
+    if _is_platform_reply(outcome):
+        return platform_report_line(outcome)
     routing = outcome.get('routing')
     if not routing:
         raise ControlError('這題不是顧問先分流模式，沒有路徑紀錄')
@@ -203,7 +221,8 @@ def _rounded(cost):
 def record(state, outcome):
     """把一題的花費加進對話累計（狀態列顯示用）。"""
     state = dict(state)
-    cost = (outcome.get('costs') or {}).get('complete_api_usd')
+    cost = (str(outcome['cost_usd']) if _is_platform_reply(outcome) else
+            (outcome.get('costs') or {}).get('complete_api_usd'))
     state['tasks'] = state.get('tasks', 0) + 1
     if cost is not None:
         state['spent_usd'] = str(Decimal(state.get('spent_usd', '0')) + Decimal(cost))
@@ -215,6 +234,30 @@ def mod_definition_source():
     return ('// 由 `python -m cloudyfan_jev.controls definition --typescript` 產生；不要手改。\n'
             'export const DEFINITION = ' + json.dumps(DEFINITION, ensure_ascii=False, indent=2, sort_keys=True)
             + ' as const\n')
+
+
+def read_mrc_settings(args):
+    """經平台送一則 ``cloudyfami.mrc.settings.request``（get）給 MRC，回傳它的設定回覆。只讀、不改。"""
+    import time
+
+    from cloudyfami_portal.cli import read_token
+    from cloudyfami_portal.envelope import Envelope
+
+    from .portal_compute import connect_portal
+    token = read_token(args.token_file)
+    if not token:
+        raise ControlError('需要平台憑證：--token-file 或 CLOUDYFAMI_PORTAL_TOKEN')
+    client = connect_portal(args.portal, args.name, token, Path(args.state_dir))
+    body = json.dumps({'type': 'cloudyfami.mrc.settings.request', 'v': 1, 'action': 'get'}).encode()
+    sent = client.send(args.to, body)
+    reply_id = Envelope.reply_to(sent.message_id, args.to, args.name, b'').id
+    deadline = time.monotonic() + args.wait
+    while (remaining := deadline - time.monotonic()) > 0:
+        for envelope in client.receive(wait=min(5.0, remaining), only=[reply_id]):
+            if envelope.sender == args.to:
+                client.ack(envelope)
+                return json.loads(envelope.body)
+    raise ControlError(f'{args.to} 在 {args.wait:g} 秒內沒有回覆設定')
 
 
 def _load(path):
@@ -241,6 +284,13 @@ def main(argv=None):
     rep = sub.add_parser('report', help='讀一題的結果（標準輸入的 JSON），輸出一行回報')
     rep.add_argument('--state', help='同上；會累計這段對話的花費')
     sub.add_parser('show', help='顯示目前的整段對話設定').add_argument('--state')
+    look = sub.add_parser('settings', help='經 Cloudyfami 平台讀 MRC 的設定（cloudyfami.mrc.settings，只讀）')
+    look.add_argument('--portal', required=True, help='平台網址')
+    look.add_argument('--name', required=True, help='你在平台上的客戶端名稱')
+    look.add_argument('--token-file', help='平台憑證檔；也可用環境變數 CLOUDYFAMI_PORTAL_TOKEN')
+    look.add_argument('--state-dir', required=True, help='這個客戶端的金鑰資料夾（不要借用別人的身分）')
+    look.add_argument('--to', default='mrc')
+    look.add_argument('--wait', type=float, default=30.0)
     definition = sub.add_parser('definition', help='輸出共用的控制定義')
     definition.add_argument('--typescript', action='store_true')
     args = parser.parse_args(argv)
@@ -248,6 +298,9 @@ def main(argv=None):
         if args.command == 'definition':
             sys.stdout.write(mod_definition_source() if args.typescript
                              else json.dumps(DEFINITION, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+            return 0
+        if args.command == 'settings':
+            print(json.dumps(read_mrc_settings(args), ensure_ascii=False, indent=2))
             return 0
         state = _load(args.state)
         if args.command == 'show':

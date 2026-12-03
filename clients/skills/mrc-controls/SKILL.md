@@ -46,9 +46,20 @@ MRC 的「顧問先分流」模式（ADR 0038）會自動判斷每題走哪條�
    - 說明大約多花多少：用 `python -m cloudyfan_jev.controls definition` 輸出的 `high_risk_note`。
    - 使用者回答後，用同一則訊息重跑：`prepare --state <同一個設定檔> --risk high`（或 `normal`），再往下走。
 
-4. **送題。** `POST /v1/tasks` 帶 `run_id`、`contract_id`、`prompt`。`overrides` 不是 null 時才加上這個欄位，原樣送出，不要改寫或補欄位。不帶 `overrides` 的題目，MRC 的行為和以前完全一樣。
+4. **送題（經 Cloudyfami 平台，#130）。** 預設經平台問 `mrc`，在 cloudyfami-portal 的環境執行：
 
-5. **回報。** 拿到結果後（`GET /v1/tasks/<run_id>/result` 的 JSON），從標準輸入送進：
+   ```bash
+   python -m cloudyfami_portal ask "<prompt>" --to mrc --name <你的客戶端名稱> --token-file <憑證> \
+     --max-cost <這題願付的美元> --json [--override 欄位=值 ...]
+   ```
+
+   `overrides` 的每一項各給一個 `--override`，例如 `--override route=path2 --override risk=high`；`overrides` 是 null 就不加。
+   原樣送出，不要改寫或補欄位。平台上的 `setting` 是**角色名稱**：`open_first`（開源先答）、`low`、`mid`、`high`，
+   不是研究引擎的設定識別（`sonnet-xhigh`）；使用者打 `#模型 sonnet-xhigh` 時，告訴他平台上要寫 `#模型 mid` 這類角色名稱。
+   用自己的平台身分與金鑰資料夾，不要借用「家人」「營運」等別人的身分（會蓋掉對方的金鑰）。
+   直接連 MRC 研究引擎（`POST /v1/tasks`，帶 `run_id`、`contract_id`）的舊做法仍可用於研究，規則同上。
+
+5. **回報。** 拿到回覆後（`ask --json` 印出的那行 JSON，或研究引擎 `GET /v1/tasks/<run_id>/result` 的 JSON），從標準輸入送進：
 
    ```bash
    python -m cloudyfan_jev.controls report --state <同一個設定檔>
@@ -56,7 +67,21 @@ MRC 的「顧問先分流」模式（ADR 0038）會自動判斷每題走哪條�
 
    把印出的「本題：…」那一行原樣附在回答最後，例如「本題：開放題／anthropic:claude-sonnet-5-5 xhigh／一般風險／約 US$0.11」。第二行「累計：…」是這段對話的累計花費，使用者問起時再提。
 
+## 看 MRC 目前的設定
+
+使用者問「MRC 現在怎麼設」時，經平台讀（只讀，改設定請到主控台）：
+
+```bash
+python -m cloudyfan_jev.controls settings --portal <平台網址> --name <你的客戶端名稱> --token-file <憑證> \
+  --state-dir <你自己的金鑰資料夾>
+```
+
+輸出的 `settings.route`、`settings.roles`（五個角色：開源先答、顧問先答、低池、中池、高池，暫代與品質狀態）、`spent_usd` 用白話轉述。
+
 ## MRC 拒絕時的錯誤碼
+
+經平台時錯誤碼在回覆的 `code`（舊版平台在 `reason` 結尾括號）；平台另有 `care_stays_home`（照護題不能用覆寫改送雲端）、
+`override_not_allowed`（對話請求不支援路徑二）。下表是研究引擎的完整清單，平台用得到的意思相同。
 
 | 錯誤碼 | 白話說明 | 下一步 |
 | --- | --- | --- |

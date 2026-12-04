@@ -84,6 +84,34 @@ td button { padding: 3px 10px; font-size: 13px; }
     </table></div>
     <div id="listNote" class="note"></div>
   </section>
+
+  <section id="hcaSection">
+    <h2>HCA 權限 <button id="hcaRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">每一戶的 HCA 有自己的權限清單。家人告知要開或關哪一項後，在這裡切換；清單與切換紀錄存在那一戶的 HCA，這裡經平台加密問它。</p>
+    <div class="row">
+      <div><label for="hcaPick">哪一戶</label><select id="hcaPick"></select></div>
+      <div><label for="hcaBy">設定人（你的名字，選填）</label><input id="hcaBy" autocomplete="off" placeholder="例如：王小明"></div>
+      <button id="hcaLoad">取回清單</button>
+    </div>
+    <div id="hcaNote" class="note"></div>
+    <div id="hcaBody" hidden>
+      <p class="muted" id="hcaMeta"></p>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>項目</th><th>資料與對象</th><th>開／關</th><th>最後設定</th><th>何時告知家人</th><th>備註</th></tr></thead>
+        <tbody id="hcaItems"></tbody>
+      </table></div>
+      <div class="row" style="margin-top:10px">
+        <button id="hcaSave" disabled>送出變更</button>
+        <button id="hcaReset" class="ghost" disabled>放棄變更</button>
+        <span class="muted" id="hcaChanged"></span>
+      </div>
+      <h2 style="margin-top:18px">切換紀錄（最近 50 筆）</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>時間</th><th>項目</th><th>改成</th><th>設定人</th><th>何時告知家人</th><th>備註</th></tr></thead>
+        <tbody id="hcaHistory"></tbody>
+      </table></div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -193,6 +221,113 @@ async function moveHousehold(person) {
     await load();
   } catch (error) { note('#listNote', error.message, 'bad'); }
 }
+// HCA permissions: the HCA keeps the list; this page shows it, collects changes and sends them in one go.
+let hcaState = null;
+const hcaEdits = new Map();
+function dayInput(seconds) {
+  if (!seconds) return '';
+  const date = new Date(seconds * 1000);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+function daySeconds(value) {
+  if (!value) return null;
+  const [year, month, day] = value.split('-').map(Number);
+  return Math.floor(new Date(year, month - 1, day).getTime() / 1000);
+}
+function hcaName() { return $('#hcaPick').value; }
+async function loadHcas() {
+  let data;
+  try { data = await call('GET', '/api/hca'); } catch (error) { note('#hcaNote', error.message, 'bad'); return; }
+  const chosen = hcaName();
+  $('#hcaPick').replaceChildren(...data.hcas.map((item) =>
+    el('option', { value: item.hca }, `${item.household || '還沒分戶'}（${item.hca}）`)));
+  if (chosen) $('#hcaPick').value = chosen;
+  const usable = data.asker && data.hcas.length;
+  $('#hcaLoad').disabled = !usable;
+  if (!data.asker) note('#hcaNote', '營運主控台沒有設定自己的收發身分，問不了 HCA。請用 --name 營運台 重新啟動。', 'bad');
+  else if (!data.hcas.length) note('#hcaNote', '還沒有登記任何 HCA。', '');
+  else note('#hcaNote', `用「${data.asker}」的身分問 HCA。`, '');
+}
+function showHca(state) {
+  hcaState = state;
+  hcaEdits.clear();
+  $('#hcaBody').hidden = false;
+  $('#hcaMeta').textContent = `${state.household || ''}：${state.items.length} 項` +
+    (state.updated_at ? `，最後更新 ${when(state.updated_at)}` : '');
+  $('#hcaItems').replaceChildren(...state.items.map((item) => {
+    const toggle = el('input', { type: 'checkbox', style: 'min-width:0' });
+    toggle.checked = item.enabled === true;
+    const notified = el('input', { type: 'date', style: 'min-width:0' });
+    notified.value = dayInput(item.notified_at);
+    const memo = el('input', { autocomplete: 'off', style: 'min-width:140px' });
+    memo.value = item.note || '';
+    const edited = () => {
+      const change = { id: item.id, enabled: toggle.checked };
+      const day = daySeconds(notified.value);
+      if (day !== null) change.notified_at = day;
+      if (memo.value.trim()) change.note = memo.value.trim();
+      const same = toggle.checked === (item.enabled === true) && notified.value === dayInput(item.notified_at)
+        && memo.value.trim() === (item.note || '');
+      if (same) hcaEdits.delete(item.id); else hcaEdits.set(item.id, change);
+      $('#hcaSave').disabled = $('#hcaReset').disabled = hcaEdits.size === 0;
+      $('#hcaChanged').textContent = hcaEdits.size ? `有 ${hcaEdits.size} 項還沒送出` : '';
+    };
+    for (const input of [toggle, notified, memo]) input.addEventListener('input', edited);
+    toggle.addEventListener('change', edited);
+    const set = item.set_at ? [el('div', {}, item.set_by || '—'), el('div', { class: 'muted' }, when(item.set_at))]
+      : [el('span', { class: 'muted' }, '—')];
+    return el('tr', {},
+      el('td', {}, el('div', {}, item.title || item.id), el('div', { class: 'mono muted' }, item.id)),
+      el('td', {}, el('div', {}, item.data || '—'), el('div', { class: 'muted' }, item.recipient || '')),
+      el('td', {}, el('label', { style: 'display:flex;gap:6px;align-items:center;color:inherit;font-size:14px' }, toggle,
+        el('span', { class: `chip ${item.enabled ? 'ok' : 'bad'}` }, item.enabled ? '開' : '關'))),
+      el('td', {}, ...set), el('td', {}, notified), el('td', {}, memo));
+  }));
+  const titles = new Map(state.items.map((item) => [item.id, item.title || item.id]));
+  $('#hcaHistory').replaceChildren(...(state.history || []).map((entry) => el('tr', {},
+    el('td', {}, entry.set_at ? when(entry.set_at) : '—'), el('td', {}, titles.get(entry.id) || entry.id),
+    el('td', {}, el('span', { class: `chip ${entry.enabled ? 'ok' : 'bad'}` }, entry.enabled ? '開' : '關')),
+    el('td', {}, entry.set_by || '—'), el('td', {}, entry.notified_at ? dayInput(entry.notified_at) : '—'),
+    el('td', {}, entry.note || ''))));
+  if (!(state.history || []).length) $('#hcaHistory').replaceChildren(el('tr', {}, el('td', { colspan: '6', class: 'muted' }, '還沒有切換紀錄')));
+  $('#hcaSave').disabled = $('#hcaReset').disabled = true;
+  $('#hcaChanged').textContent = '';
+}
+async function loadHca() {
+  const hca = hcaName();
+  if (!hca) return;
+  if (hcaEdits.size && !confirm('還有沒送出的變更，重新取回會放棄它們。確定？')) return;
+  note('#hcaNote', `正在問 ${hca}，最多等 30 秒…`);
+  $('#hcaLoad').disabled = true;
+  try {
+    showHca(await call('GET', `/api/hca/${encodeURIComponent(hca)}/permissions`));
+    note('#hcaNote', `已取回 ${hca} 的權限清單。`, 'ok');
+  } catch (error) { note('#hcaNote', error.message, 'bad'); }
+  finally { $('#hcaLoad').disabled = false; }
+}
+async function saveHca() {
+  const hca = hcaName();
+  const changes = [...hcaEdits.values()];
+  if (!changes.length) return;
+  const lines = changes.map((change) => `・${hcaState.items.find((item) => item.id === change.id)?.title || change.id}：${change.enabled ? '開' : '關'}`);
+  if (!confirm(`要把 ${hca} 的這些權限改成：\n${lines.join('\n')}\n\n家人已經知道這些改變了嗎？確定送出？`)) return;
+  note('#hcaNote', `正在送給 ${hca}，最多等 30 秒…`);
+  $('#hcaSave').disabled = true;
+  try {
+    const by = $('#hcaBy').value.trim();
+    showHca(await call('POST', `/api/hca/${encodeURIComponent(hca)}/permissions`, by ? { changes, by } : { changes }));
+    note('#hcaNote', `${hca} 已套用，HCA 下一回合開始生效。`, 'ok');
+  } catch (error) {
+    note('#hcaNote', error.message, 'bad');
+    $('#hcaSave').disabled = false;
+  }
+}
+$('#hcaLoad').addEventListener('click', loadHca);
+$('#hcaRefresh').addEventListener('click', loadHcas);
+$('#hcaPick').addEventListener('change', () => { $('#hcaBody').hidden = true; hcaEdits.clear(); hcaState = null; });
+$('#hcaSave').addEventListener('click', saveHca);
+$('#hcaReset').addEventListener('click', () => { if (hcaState) showHca(hcaState); });
+loadHcas();
 $('#add').addEventListener('click', add);
 $('#refresh').addEventListener('click', load);
 $('#copy').addEventListener('click', async () => {

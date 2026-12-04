@@ -10,17 +10,26 @@ secret made at start and printed only in the URL the operator opens (after '#', 
 a request line or a log). A web page elsewhere could not send that header without a CORS preflight,
 which this server never grants, and a request must name the console by its own address (no DNS
 rebinding).
+
+With a client of its own (`--name 營運台`), it also reads and switches each household's HCA
+permissions, by sealed messages to that household's HCA (see hca_permissions). Without one, that page
+says the console has no client to ask with.
 """
 import hmac
 import json
 import re
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import parse
 
+from . import hca_permissions
 from .envelope import EnvelopeError
+from .http_link import PortalError
 from .identity import Registry, RegistryError, Role
+from .keys import KeyStoreError
+from .sealing import SealError
 
 DEFAULT_PORT = 8792
 PAGE = Path(__file__).with_name('operator.html')
@@ -57,9 +66,51 @@ def _text(data, field, *, required=True):
     return value.strip()
 
 
-def act(registry, method, parts, data):
-    """One request's work on the registry: (status, body)."""
+def hca_clients(registry):
+    """Every enabled HCA client, with its household: flagged as an HCA, or named hca-<household>."""
+    return [{'hca': principal.name, 'household': principal.customer} for principal in registry.list()
+            if principal.role is Role.CLIENT and not principal.disabled
+            and (principal.hca or principal.name.startswith('hca-'))]
+
+
+class Asker:
+    """The console's own client, asking one HCA at a time."""
+
+    def __init__(self, client, timeout=hca_permissions.TIMEOUT):
+        self.client, self.timeout = client, timeout
+        self._lock = threading.Lock()
+
+    def ask(self, registry, hca, body):
+        if hca not in {item['hca'] for item in hca_clients(registry)}:
+            raise Refused(404, f'「{hca}」不是登記中、可用的 HCA')
+        with self._lock:
+            try:
+                return hca_permissions.ask(self.client, hca, body, timeout=self.timeout)
+            except TimeoutError as error:
+                raise Refused(504, f'{hca} 沒有回應（可能不在線或忙碌），請稍後再試') from error
+            except hca_permissions.PermissionsError as error:
+                raise Refused(502 if error.code == 'bad_reply' else 409, f'{hca}：{error}') from error
+            except (PortalError, KeyStoreError, SealError) as error:
+                raise Refused(502, f'寄不到 {hca}：{error}') from error
+
+
+def act(registry, method, parts, data, asker=None):
+    """One request's work on the registry, or with an HCA through `asker`: (status, body)."""
+    if parts[:2] == ['api', 'hca'] and len(parts) > 2 and asker is None:
+        raise Refused(409, '營運主控台沒有設定自己的收發身分（--name 營運台），問不了 HCA')
     match method, parts:
+        case 'GET', ['api', 'hca']:
+            return 200, {'hcas': hca_clients(registry), 'asker': asker.client.name if asker else None}
+        case 'GET', ['api', 'hca', hca, 'permissions']:
+            return 200, asker.ask(registry, hca, hca_permissions.get_body(history=50))
+        case 'POST', ['api', 'hca', hca, 'permissions']:
+            try:
+                body = hca_permissions.set_body(data.get('changes'), data.get('by'))
+            except hca_permissions.PermissionsError as error:
+                raise Refused(400, str(error)) from error
+            state = asker.ask(registry, hca, body)
+            # The HCA may answer a change without its history; ask again so the page shows the record.
+            return 200, state if 'history' in state else asker.ask(registry, hca, hca_permissions.get_body(history=50))
         case 'GET', ['api', 'people']:
             return 200, {'people': people(registry)}
         case 'POST', ['api', 'people']:
@@ -81,8 +132,9 @@ def act(registry, method, parts, data):
 
 
 class OperatorConsole:
-    def __init__(self, db, port=DEFAULT_PORT):
+    def __init__(self, db, port=DEFAULT_PORT, client=None):
         registry = Registry(db)
+        asker = self.asker = Asker(client) if client is not None else None
         self.secret = secret = secrets.token_urlsafe(24)
         self.registry = registry
         page = PAGE.read_bytes()
@@ -121,7 +173,7 @@ class OperatorConsole:
                         raise Refused(403, '鑰匙不對：請用 operator 指令印出的完整網址打開（含 # 後面那段）')
                     if method == 'POST':
                         length = int(self.headers.get('Content-Length') or 0)
-                        if length > 4096:
+                        if length > 65536:
                             raise Refused(413, '內容太大')
                         try:
                             data = json.loads(self.rfile.read(length) or b'{}')
@@ -130,7 +182,7 @@ class OperatorConsole:
                         if not isinstance(data, dict):
                             raise Refused(400, '內容要是 JSON 物件')
                     parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
-                    status, body = act(registry, method, parts, data)
+                    status, body = act(registry, method, parts, data, asker)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
                 except (RegistryError, EnvelopeError) as error:

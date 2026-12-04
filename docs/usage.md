@@ -225,6 +225,36 @@ python3 -m cloudyfami_portal operator --db <平台 serve 用的資料庫>
 - 新發或換新的登入碼只顯示一次，有「複製」按鈕。名單上會顯示每個人目前的確認碼與最後換的時間，一天內換過的會標出來：同一個名稱在兩台裝置上用、互相蓋掉金鑰時，從這裡看得出來。
 - 同一個人要在第二台裝置上用，在 #117 做好之前請另外登記一個名稱（例如「家人-電腦」），不要共用。
 
+### HCA 權限開關
+
+每一戶的 HCA 有自己的一份權限清單（每項有代號、說明、資料類別、給誰或做什麼、開或關）。家人告知要開或關哪一項，由公司在營運主控台替這一戶切換；程式只看開關，不寫死哪些不允許。清單與每次切換的紀錄都存在那一戶的 HCA，營運主控台經平台用加密訊息問它，不直接碰 HCA 的檔案。
+
+要用這一頁，營運主控台需要自己的收發身分。先登記一次（平台服務，憑證只顯示一次）：
+
+```bash
+python3 -m cloudyfami_portal admin add 營運台 --role client --service --db <平台資料庫>
+```
+
+再啟動營運主控台時帶上它，憑證照一般客戶端的給法（`CLOUDYFAMI_PORTAL_TOKEN`、`--token-file` 或設定檔）：
+
+```bash
+python3 -m cloudyfami_portal operator --db <平台資料庫> --url http://127.0.0.1:8790 --name 營運台 --state-dir <營運台的狀態資料夾>
+```
+
+- 「HCA 權限」區塊列出登記中、可用的 HCA（標成 HCA，或名稱是 `hca-<戶名>`）。選一戶按「取回清單」，看到每一項目前開或關、最後誰在何時設定、何時告知家人、備註，以及最近 50 筆切換紀錄。
+- 逐項切換開關、填「何時告知家人」與備註，按「送出變更」一次送出；「設定人」填你的名字，HCA 記成「營運台／名字」。送出前會再確認一次家人已經知道。HCA 套用後回傳新的清單，在 HCA 的下一回合開始生效。
+- HCA 30 秒內沒回，顯示「沒有回應（可能不在線或忙碌）」，什麼都沒改；不接受時（例如寄件人不在它設定的營運身分名單上）顯示 HCA 給的原因。
+- 能改權限的身分由 HCA 自己的設定決定（預設 `營運台`），平台這邊不另外擋。
+
+訊息格式（JSON，`type` 與 `v` 同 `cloudyfami.compute.*`，時間是 Unix 秒）：
+
+| 訊息 | 內容 |
+|---|---|
+| `cloudyfami.hca.permissions.get` | `history`（選填，要帶最近幾筆切換紀錄） |
+| `cloudyfami.hca.permissions.set` | `changes: [{id, enabled, notified_at?, note?}]`、`by`（選填，設定人姓名） |
+| `cloudyfami.hca.permissions.state`（HCA 用 reply 回） | `household`、`items: [{id, title, data, recipient, enabled, set_by, set_at, notified_at, note}]`、`updated_at`、`history?` |
+| `cloudyfami.hca.permissions.error`（HCA 用 reply 回） | `code`、`error`（白話原因） |
+
 ## 身分與憑證
 
 憑證由營運者用 `admin` 管理，直接作用在平台的資料庫檔（`--db` 與 `serve` 用的同一個）。改了之後，平台的下一個請求就照新的規則判斷，不必重開。

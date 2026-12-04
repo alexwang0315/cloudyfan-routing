@@ -577,11 +577,15 @@ def cmd_operator(args):
 
     if not Path(args.db).expanduser().exists():
         raise SettingsError(f'{args.db} does not exist: give the database the platform serves (serve --db)')
+    client = _sealing_client(args, receiving=True) if args.name else None
     try:
-        server = OperatorConsole(Path(args.db).expanduser(), port=args.port)
+        server = OperatorConsole(Path(args.db).expanduser(), port=args.port, client=client)
     except OSError as error:
         raise SettingsError(f'cannot listen on 127.0.0.1:{args.port}: {error}') from error
     print(f'營運主控台：{server.private_url}\n（只在這台電腦用瀏覽器開這整串網址；直接改 {args.db} 的登記資料）', flush=True)
+    if client is None:
+        print('沒有給 --name：HCA 權限頁不能用。要用，加 --url 平台網址 --name 營運台（憑證照一般客戶端的給法）',
+              file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -766,6 +770,7 @@ def build_parser():
                                                     'replace tokens, households (acts on the database, #113)')
     operator.add_argument('--db', required=True, help='the database the platform serves')
     operator.add_argument('--port', type=int, default=8792, help='port on 127.0.0.1 (default 8792)')
+    _client_options(operator)
 
     asking = commands.add_parser('ask', help='ask a compute worker (MRC by default) and print its answer')
     _client_options(asking)

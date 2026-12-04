@@ -220,7 +220,10 @@ async function publishedIdentity(name) {
   if (me.publishedWith !== myToken()) {
     const body = { public_key: toBase64(me.publicRaw) };
     if (me.signPublic) body.sign_key = toBase64(me.signPublic);
-    await api('PUT', `/v1/keys/${path(name)}`, body);
+    const listed = await api('PUT', `/v1/keys/${path(name)}`, body);
+    // The platform keeps the signing key first registered with a key (2a80d4d). Another of this person's devices,
+    // paired before signing keys, registered its own: this one's signs nothing others will take (ADR 0045).
+    me.signConflict = !!me.signPublic && typeof listed.sign_key === 'string' && listed.sign_key !== toBase64(me.signPublic);
     me.publishedWith = myToken();
   }
   return me;
@@ -353,6 +356,8 @@ async function signingKeys(raw) {
 }
 const ENDORSE_HEAD = encoder.encode('cloudyfami-endorse/v2\0');
 function endorsementStatement(e) {
+  // Same bounds as endorsement.statement, so both sides refuse the same endorsements.
+  if (encoder.encode(e.subject).length > 1024 || encoder.encode(e.by).length > 1024) throw new Error('name too long');
   const fields = [encoder.encode(e.subject), encoder.encode(e.by), encoder.encode(e.kind), e.replaces, e.boxKey, e.signKey, u64(e.at)];
   return concat(ENDORSE_HEAD, ...fields.flatMap((field) => [new Uint8Array([field.length >> 8, field.length & 255]), field]));
 }

@@ -205,7 +205,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <p id="deviceState" style="margin:0"></p>
         <label>這支手機的確認碼</label>
         <p id="myCode" class="code" style="margin:0"></p>
-        <p class="muted">換手機或家人換手機時，請互相唸這組確認碼。最好當面核對一次：當面核對過的家人，之後可以替你的新手機向其他家人擔保。</p>
+        <p class="muted">換手機或家人換手機時，請當面互相看這組確認碼。當面核對過的家人，之後可以替你的新手機向其他家人擔保，所以不要在電話裡核對：電話那頭可能是冒名的人。</p>
       </section>
       <section>
         <h2>加一台新裝置</h2>
@@ -229,7 +229,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       </section>
       <section>
         <h2>核對家人的確認碼</h2>
-        <p class="muted" style="margin:0">家人換了手機，或你想和家人先當面核對一次時用：請對方唸他「我的手機」頁上的確認碼，填在這裡。當面核對過的家人，之後替別的家人的新手機擔保時，你這邊會自動接受，不用再唸一次。</p>
+        <p class="muted" style="margin:0">家人換了手機，或你想和家人先核對一次時用：請當面看著他「我的手機」頁上的確認碼，填在這裡。核對過的家人，之後替別的家人的新手機擔保時，你這邊會自動接受。所以只填當面看到的，不要填電話裡聽到的：電話那頭可能是冒名的人。</p>
         <label for="trustWho">核對誰</label>
         <select id="trustWho"></select>
         <label for="trustCode">對方唸給你的確認碼</label>
@@ -298,7 +298,7 @@ function note(target, text, tone = '') {
 // Plain words for what went wrong, and what to do about it.
 function plain(error, peer = '') {
   if (error.unknownPeer) return `${peer || '對方'}還沒打開過 Cloudyfami。等對方打開一次之後才能傳。`;
-  if (error.keyChanged) return `${peer}換了手機（或清掉了瀏覽器資料）。請對方唸新的確認碼，到「我的手機」頁確認後再傳。`;
+  if (error.keyChanged) return `${peer}換了手機（或清掉了瀏覽器資料）。請當面核對他新手機上的確認碼，到「我的手機」頁確認後再傳。`;
   if (error.code === 'not_permitted') return `你和${peer || '對方'}還不能互傳。別戶的人要雙方都在「家人」頁加對方。`;
   if (error.status === 401) return '這組登入碼不能用了（打錯、換新或停用）。請向 Cloudyfami 要一組新的。';
   if (error.status === 403) return '這個名稱和登入碼對不起來，或沒有權限做這件事。';
@@ -327,16 +327,21 @@ async function startIdentity() {
     if (before && hex(before) !== hex(mine.publicRaw)) keep(SLOTS.moved(), '1');
   }
   await publishedIdentity(me);
-  // Both keys when this browser has a signing key: what a family member compares before vouching (endorsement.py).
-  $('#myCode').textContent = mine.signPublic ? await keysFp(mine.publicRaw, mine.signPublic) : await displayFp(mine.publicRaw);
+  // Both keys when this browser has the person's signing key: what a family member compares before vouching
+  // (endorsement.py). A signing key the platform did not take is never shown: it would vouch for nothing.
+  signConflict = !!mine.signConflict;
+  $('#myCode').textContent = mine.signPublic && !signConflict ? await keysFp(mine.publicRaw, mine.signPublic) : await displayFp(mine.publicRaw);
   showDeviceState();
+  showVouchRow();
 }
+let signConflict = false;
 const moved = () => kept(SLOTS.moved()) === '1';
 function showDeviceState() {
   $('#deviceState').textContent = moved()
-    ? '這是你的新裝置。家人要先確認它，你傳的訊息才收得到：請把下面的確認碼唸給家人。當面給一位家人核對並請他擔保，其他家人就會自動接受。'
+    ? '這是你的新裝置。家人要先確認它，你傳的訊息才收得到：請當面給一位家人看下面的確認碼，請他核對並替你擔保，其他家人就會自動接受。'
+    : signConflict ? '這台裝置和你的另一台裝置用的確認資料不一樣，家人沒辦法靠這台替你或別人擔保。請在這台登出，再用另一台裝置配對登入一次。'
     : '這台裝置已登入。';
-  $('#deviceState').className = moved() ? 'state warn' : '';
+  $('#deviceState').className = moved() || signConflict ? 'state warn' : '';
 }
 function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDeviceState(); } }
 
@@ -674,7 +679,7 @@ async function handle(message) {
       // earlier key, an old phone, and this one never can.
       const why = incoming.unopened
         ? `這則是傳給你舊手機的，這支手機打不開。請${from}再傳一次。`
-        : `${from}好像換了手機，這則訊息先不打開。請對方唸新的確認碼，到「我的手機」頁確認後就會出現。`;
+        : `${from}好像換了手機，這則訊息先不打開。請當面核對他新手機上的確認碼，到「我的手機」頁確認後就會出現。`;
       const card = el('div', { class: 'msg' }, el('div', { class: 'meta' }, `${from} 傳來`, when(message.created_at)),
         el('div', { class: 'state warn' }, why));
       card.dataset.refused = '1';
@@ -982,7 +987,7 @@ let familyInfo = { family: null, members: [], bonded: [] };
 const inMyFamily = (peer) => familyInfo.members.some((member) => member.name === peer && member.name !== me);
 async function showVouchRow() {
   const mine = await myIdentity(me).catch(() => ({}));
-  $('#vouchRow').hidden = !(mine.signKey && inMyFamily($('#trustWho').value));
+  $('#vouchRow').hidden = !(mine.signKey && !mine.signConflict && inMyFamily($('#trustWho').value));
   if ($('#vouchRow').hidden) $('#trustVouch').checked = false;
 }
 async function trust() {
@@ -1101,6 +1106,8 @@ function keptInvites() {
   const now = Date.now() / 1000;
   return Object.fromEntries(Object.entries(data).filter(([, item]) => item && item.expires_at > now));
 }
+// Gone on sign-out and on clearing this phone's records, so the next person on a shared phone does not see them.
+function forgetInvites() { try { if (me) localStorage.removeItem(INVITES()); } catch (_) {} }
 const REQUEST_STATE = { pending: '等 Cloudyfami 審核', approved: '已核准', rejected: '沒有通過' };
 function showRequests(list) {
   const invites = keptInvites();
@@ -1201,6 +1208,7 @@ function signOut(reason = '') {
   $('#empty').hidden = false;
   token = '';
   keep(SLOTS.token, '');
+  forgetInvites();
   $('#app').hidden = true;
   $('#nav').hidden = true;
   $('#setup').hidden = false;
@@ -1542,6 +1550,7 @@ $('#forget').addEventListener('click', async () => {
   if (!confirm('清除這支手機上的所有訊息、檔案與問答紀錄？清掉就找不回來。')) return;
   try {
     await forgetKept();
+    forgetInvites();
     $('#messages').replaceChildren();
     $('#answers').replaceChildren();
     cards.clear();

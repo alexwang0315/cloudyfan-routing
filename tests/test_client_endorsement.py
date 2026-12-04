@@ -40,6 +40,9 @@ vm.runInContext(`(async () => {
   out.made = await makeEndorsement(signing.signKey, { subject: '爸爸', by: '媽媽', kind: 'member', replaces: b(I.old_box),
     boxKey: b(I.box), signKey: b(I.sign), at: 1764800000 });
   out.freshSign = (await newSigningRaw()).length;
+  // Names over 1024 bytes are refused on both sides, as endorsement.statement does.
+  out.longRefused = await makeEndorsement(signing.signKey, { subject: '爸'.repeat(342), by: '媽媽', kind: 'member',
+    replaces: b(I.old_box), boxKey: b(I.box), signKey: b(I.sign), at: 1764800000 }).then(() => false, () => true);
   // The bundle carries the signing key and the signers both ways.
   const pairing = await pairingKeyPair(b(I.pairing_private));
   const approver = await pairingKeyPair(b(I.approver_private));
@@ -112,7 +115,7 @@ def test_the_household_page_signs_vouches_and_takes_new_keys_like_the_python_cli
 
     assert out['keysFp'] == fingerprint(box, sign)
     assert out['pythonHolds'] and not out['tamperedHolds']
-    assert out['mySignPublic'] == _b64(raw(mine)) and out['freshSign'] == 32
+    assert out['mySignPublic'] == _b64(raw(mine)) and out['freshSign'] == 32 and out['longRefused']
     assert Endorsement.from_json(out['made']).verify(raw(mine))
 
     name, opened, _, _, sign_key, signers = open_bundle(pairing_private, public(approver_private), '123456',

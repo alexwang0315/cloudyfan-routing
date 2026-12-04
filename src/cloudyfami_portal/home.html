@@ -167,6 +167,36 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <div class="row"><button id="addGo">加入</button></div>
         <div id="familyNote" class="note"></div>
       </section>
+      <section id="familyBox" hidden>
+        <h2>我的家族</h2>
+        <p id="familyName" class="muted" style="margin:0"></p>
+        <div id="familyMembers" class="list" style="margin-top:10px"></div>
+        <div id="bondedFamilies"></div>
+      </section>
+      <section id="requestBox" hidden>
+        <h2>加新的家人</h2>
+        <p class="muted" style="margin:0">家族裡還沒有 Cloudyfami 的人。Cloudyfami 核准後，這裡會顯示一組邀請碼，請交給他在自己的手機上輸入。</p>
+        <label for="reqName">他在 Cloudyfami 要用的名稱</label>
+        <input type="text" id="reqName" autocomplete="off">
+        <label for="reqTitle">家人怎麼稱呼他（可不填）</label>
+        <input type="text" id="reqTitle" autocomplete="off" placeholder="例如：小姑姑">
+        <label for="reqHousehold">住哪一戶</label>
+        <select id="reqHousehold"></select>
+        <label for="reqText">想告訴 Cloudyfami 的話（可不填）</label>
+        <textarea id="reqText" placeholder="例如：他是我妹妹，下個月搬來同住"></textarea>
+        <div class="row"><button id="reqGo">送出申請</button></div>
+        <div id="reqNote" class="note"></div>
+        <div id="requests" class="list"></div>
+      </section>
+      <section id="bondBox" hidden>
+        <h2>和另一個家族連起來</h2>
+        <p class="muted" style="margin:0">例如夫妻各自屬於原本的家族。你邀請對方家族的一個人，他同意後，兩個家族的人都能互傳。只連這兩個家族，不會再連到對方家族連著的其他家族。</p>
+        <label for="bondWith">對方的名稱</label>
+        <input type="text" id="bondWith" autocomplete="off">
+        <div class="row"><button id="bondGo">邀請</button></div>
+        <div id="bondNote" class="note"></div>
+        <div id="bonds" class="list"></div>
+      </section>
     </div>
 
     <div data-tab="device" hidden>
@@ -175,7 +205,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <p id="deviceState" style="margin:0"></p>
         <label>這支手機的確認碼</label>
         <p id="myCode" class="code" style="margin:0"></p>
-        <p class="muted">換手機或家人換手機時，請用電話或當面互相唸這組確認碼。</p>
+        <p class="muted">換手機或家人換手機時，請互相唸這組確認碼。最好當面核對一次：當面核對過的家人，之後可以替你的新手機向其他家人擔保。</p>
       </section>
       <section>
         <h2>加一台新裝置</h2>
@@ -198,12 +228,13 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <div id="devicesNote" class="note"></div>
       </section>
       <section>
-        <h2>家人換了手機</h2>
-        <p class="muted" style="margin:0">傳訊息時畫面說「某人換了手機」，請對方唸他手機上的確認碼，填在這裡。</p>
-        <label for="trustWho">誰換了手機</label>
+        <h2>核對家人的確認碼</h2>
+        <p class="muted" style="margin:0">家人換了手機，或你想和家人先當面核對一次時用：請對方唸他「我的手機」頁上的確認碼，填在這裡。當面核對過的家人，之後替別的家人的新手機擔保時，你這邊會自動接受，不用再唸一次。</p>
+        <label for="trustWho">核對誰</label>
         <select id="trustWho"></select>
         <label for="trustCode">對方唸給你的確認碼</label>
         <input type="text" id="trustCode" autocomplete="off" inputmode="latin">
+        <label class="check" id="vouchRow" hidden><input type="checkbox" id="trustVouch"> 他換了手機，我是當面看著他的新手機核對的，也替他向其他家人擔保</label>
         <div class="row"><button id="trustGo">確認</button></div>
         <div id="trustNote" class="note"></div>
       </section>
@@ -296,13 +327,14 @@ async function startIdentity() {
     if (before && hex(before) !== hex(mine.publicRaw)) keep(SLOTS.moved(), '1');
   }
   await publishedIdentity(me);
-  $('#myCode').textContent = await displayFp(mine.publicRaw);
+  // Both keys when this browser has a signing key: what a family member compares before vouching (endorsement.py).
+  $('#myCode').textContent = mine.signPublic ? await keysFp(mine.publicRaw, mine.signPublic) : await displayFp(mine.publicRaw);
   showDeviceState();
 }
 const moved = () => kept(SLOTS.moved()) === '1';
 function showDeviceState() {
   $('#deviceState').textContent = moved()
-    ? '這是你的新裝置。家人與 Cloudyfami 要先確認它，你傳的訊息才收得到：請打電話唸下面的確認碼給他們。'
+    ? '這是你的新裝置。家人要先確認它，你傳的訊息才收得到：請把下面的確認碼唸給家人。當面給一位家人核對並請他擔保，其他家人就會自動接受。'
     : '這台裝置已登入。';
   $('#deviceState').className = moved() ? 'state warn' : '';
 }
@@ -348,17 +380,25 @@ async function loadPeople() {
   options($('#trustWho'), people.map((item) => item.name).concat(helpers.record ? [helpers.record] : []));
   for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
   if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
-  const RELATION = { phase_one_open: '全開', same_household: '同一戶', mutual: '已互相加入', research: '研究用' };
+  const RELATION = { phase_one_open: '全開', same_household: '同一戶', same_family: '同一家族', bonded: '連起來的家族',
+    mutual: '已互相加入', research: '研究用' };
   $('#people').replaceChildren(
     ...listing.asked_me.map((name) => el('div', { class: 'msg' }, el('div', {}, `${name} 想和你互傳`),
       el('div', { class: 'row' }, el('button', { onclick: () => consent(name, true) }, '同意')))),
     ...people.map((item) => el('div', { class: 'msg' }, el('div', {}, item.name),
-      el('div', { class: 'meta' }, RELATION[item.reason] || ''),
+      el('div', { class: 'meta' }, el('span', {}, RELATION[item.reason] || ''), trustText(item.name)),
       item.reason === 'mutual' ? el('div', { class: 'row' },
         el('button', { class: 'ghost', onclick: () => consent(item.name, false) }, '不再互傳')) : null)),
     ...listing.i_asked.map((name) => el('div', { class: 'msg' }, el('div', {}, name),
       el('div', { class: 'meta' }, '你已加入，等對方也加你'))));
   if (!$('#people').children.length) $('#people').append(el('p', { class: 'muted' }, '目前沒有可以互傳的人。'));
+}
+// How this device came to trust a person's current keys: compared in person, or vouched for by someone (ADR 0045).
+function trustText(peer) {
+  const vouch = vouched(me)[peer];
+  if (vouch) return el('span', {}, `新手機${vouch.label}（${when(vouch.at).textContent}）`);
+  const signer = signerOf(me, peer);
+  return signer && signer.verified ? el('span', {}, '確認碼當面核對過') : null;
 }
 async function consent(peer, add) {
   if (!add && !confirm(`不再和 ${peer} 互傳？之後雙方都傳不了，除非再加一次。`)) return;
@@ -935,23 +975,53 @@ async function lateAnswer(plainBytes) {
   if ($('[data-tab=ask]').hidden) banner('稍早問的問題有回答了，在「問問題」頁。', 'ok', 6000);
 }
 
-// ---- a peer who moved to a new device ----
+// ---- comparing a peer's code: a moved device, or once in person beforehand (ADR 0045) ----
+// The code read out covers both of the peer's keys; one from an older page covers only the encryption key, which
+// is still taken but forgets the signing key known for the old one (keys.trust).
+let familyInfo = { family: null, members: [], bonded: [] };
+const inMyFamily = (peer) => familyInfo.members.some((member) => member.name === peer && member.name !== me);
+async function showVouchRow() {
+  const mine = await myIdentity(me).catch(() => ({}));
+  $('#vouchRow').hidden = !(mine.signKey && inMyFamily($('#trustWho').value));
+  if ($('#vouchRow').hidden) $('#trustVouch').checked = false;
+}
 async function trust() {
   const peer = $('#trustWho').value;
   const code = compactFp($('#trustCode').value);
-  if (!peer) { note('#trustNote', '請選是誰換了手機。', 'bad'); return; }
+  if (!peer) { note('#trustNote', '請選要核對誰。', 'bad'); return; }
   if (!code) { note('#trustNote', '請填對方唸給你的確認碼。', 'bad'); $('#trustCode').focus(); return; }
-  let raw;
-  try { raw = await directoryKey(peer); } catch (error) { note('#trustNote', plain(error, peer), 'bad'); return; }
+  let record;
+  try { record = await directoryRecord(peer); } catch (error) { note('#trustNote', plain(error, peer), 'bad'); return; }
+  const boxRaw = fromBase64(record.public_key);
+  const signRaw = signKeyOf(record);
   // Never show the platform's code here: it would be copied back instead of read out by the peer.
-  if (code !== compactFp(await displayFp(raw))) {
+  const both = signRaw && code === compactFp(await keysFp(boxRaw, signRaw));
+  if (!both && code !== compactFp(await displayFp(boxRaw))) {
     note('#trustNote', `和${peer}現在的確認碼對不起來，沒有確認。請再請對方唸一次。`, 'bad');
     return;
   }
-  savePins(me, { ...pins(me), [peer]: hex(raw) });
-  peerKeys.delete(`${me}\n${peer}`);
+  const before = pins(me)[peer];
+  const moved = !!before && before !== hex(boxRaw) && before !== hex(await fingerprint(boxRaw));
+  let vouchedFor = false;
+  if ($('#trustVouch').checked && !$('#vouchRow').hidden && moved) {
+    if (!both) { note('#trustNote', `這組確認碼是舊版頁面的，不能用來擔保。請${peer}重新整理頁面後，唸「我的手機」頁上的確認碼。`, 'bad'); return; }
+    if (before.length !== 64) { note('#trustNote', `這支手機記著的是${peer}很舊的資料，沒辦法替他擔保。請其他家人擔保，或只確認不擔保。`, 'bad'); return; }
+    try {
+      const mine = await myIdentity(me);
+      // Names the key pinned here as the one replaced, so this can never bring back a key since replaced.
+      const endorsement = await makeEndorsement(mine.signKey, { subject: peer, by: me, kind: 'member', replaces: unhex(before),
+        boxKey: boxRaw, signKey: signRaw, at: Math.floor(Date.now() / 1000) });
+      await api('POST', `/v1/keys/${path(peer)}/endorsements`, endorsement);
+      vouchedFor = true;
+    } catch (error) { note('#trustNote', error.detail || plain(error, peer), 'bad'); return; }
+  }
+  if (both) verifyPeer(me, peer, boxRaw, signRaw); else trustPeer(me, peer, boxRaw);
   $('#trustCode').value = '';
-  note('#trustNote', `已確認${peer}的新手機。之後的訊息都會正常收發。`, 'ok');
+  $('#trustVouch').checked = false;
+  note('#trustNote', vouchedFor ? `已確認${peer}的新手機，也替他向其他家人擔保了。`
+    : moved ? `已確認${peer}的新手機。之後的訊息都會正常收發。`
+    : both ? `已記下：${peer}的確認碼當面核對過。` : `已確認${peer}的確認碼。`, 'ok');
+  loadPeople().catch(() => {});
 }
 
 // ---- screens ----
@@ -959,6 +1029,7 @@ function show(tab) {
   for (const pane of document.querySelectorAll('[data-tab]')) pane.hidden = pane.dataset.tab !== tab;
   for (const button of document.querySelectorAll('nav button')) button.classList.toggle('on', button.dataset.go === tab);
   if (tab === 'messages') { unread = 0; $('#unread').hidden = true; document.title = 'Cloudyfami'; }
+  if (tab === 'family') loadFamily();
   window.scrollTo(0, 0);
 }
 async function start() {
@@ -988,7 +1059,127 @@ async function aboutMe() {
     const mine = await api('GET', '/v1/me');
     $('#who').textContent = mine.title || '';
     showDevices(mine.devices, mine.device);
+    showFamily(mine);
   } catch (_) { /* an older platform: no header, no device list */ $('#devicesBox').hidden = true; }
+}
+
+// ---- the family: its members, asking to add one, and bonds with other families (ADR 0045) ----
+const memberText = (member) => member.title && member.title !== member.name ? `${member.title}（${member.name}）` : member.name;
+function showFamily(mine) {
+  familyInfo = { family: mine.family || null, members: mine.members || [], bonded: mine.bonded || [] };
+  showVouchRow();
+  const has = !!familyInfo.family;
+  for (const id of ['#familyBox', '#requestBox', '#bondBox']) $(id).hidden = !has;
+  if (!has) return;
+  $('#familyName').textContent = `你屬於「${familyInfo.family}」家族。家族裡的人都可以互傳，住不同戶也一樣。`;
+  $('#familyMembers').replaceChildren(...familyInfo.members.filter((member) => !member.hca).map((member) =>
+    el('div', { class: 'msg' }, el('div', {}, memberText(member) + (member.name === me ? '（你）' : '')),
+      el('div', { class: 'meta' }, el('span', {}, member.household ? `住「${member.household}」` : ''),
+        member.name === me ? null : trustText(member.name)))));
+  $('#bondedFamilies').replaceChildren(...familyInfo.bonded.map((other) => el('div', { class: 'msg' },
+    el('div', {}, `連起來的家族「${other.family}」`),
+    el('div', { class: 'meta' }, other.members.filter((member) => !member.hca).map(memberText).join('、') || '還沒有成員'))));
+  const households = [...new Set(familyInfo.members.map((member) => member.household).filter(Boolean))];
+  const mineHere = (familyInfo.members.find((member) => member.name === me) || {}).household;
+  const was = $('#reqHousehold').value;
+  $('#reqHousehold').replaceChildren(...households.map((name) => el('option', { value: name }, name)));
+  $('#reqHousehold').value = households.includes(was) ? was : mineHere || households[0] || '';
+}
+async function loadFamily() {
+  if (!token) return;
+  try { showFamily(await api('GET', '/v1/me')); } catch (_) { return; }
+  if (!familyInfo.family) return;
+  try { showRequests((await api('GET', '/v1/member-requests')).requests || []); } catch (_) { /* keep the last list */ }
+  try { showBonds((await api('GET', '/v1/bonds')).bonds || []); } catch (_) { /* keep the last list */ }
+}
+// The platform shows an approved request's invite code once, to the member who asked; this device keeps it
+// until it expires, so a reload or a list fetched in the background does not lose it.
+const INVITES = () => `cloudyfami-invites${STORE}/${me}`;
+function keptInvites() {
+  let data = {};
+  try { data = JSON.parse(localStorage.getItem(INVITES()) || '{}'); } catch (_) {}
+  const now = Date.now() / 1000;
+  return Object.fromEntries(Object.entries(data).filter(([, item]) => item && item.expires_at > now));
+}
+const REQUEST_STATE = { pending: '等 Cloudyfami 審核', approved: '已核准', rejected: '沒有通過' };
+function showRequests(list) {
+  const invites = keptInvites();
+  for (const item of list) {
+    if (item.invite_code) invites[item.id] = { code: item.invite_code, expires_at: item.invite_expires_at, name: item.name };
+  }
+  try { localStorage.setItem(INVITES(), JSON.stringify(invites)); } catch (_) {}
+  $('#requests').replaceChildren(...list.map((item) => {
+    const invite = invites[item.id];
+    return el('div', { class: 'msg' },
+      el('div', {}, memberText(item) + `：${REQUEST_STATE[item.status] || item.status}`),
+      el('div', { class: 'meta' }, el('span', {}, item.asked_by === me ? '你提出的' : `${item.asked_by} 提出的`), when(item.created_at)),
+      item.status === 'rejected' && item.reason ? el('div', {}, `原因：${item.reason}`) : null,
+      invite ? el('div', {}, el('div', {}, `請把這組邀請碼交給${item.name}，在他自己的手機打開 cloudyfami.com/home，選「我有邀請碼」輸入：`),
+        el('p', { class: 'code big', style: 'margin:6px 0' }, invite.code),
+        el('div', { class: 'meta' }, `只能用一次，${when(invite.expires_at).textContent} 前有效。`)) : null,
+      item.status === 'approved' && !invite && item.asked_by === me ? el('div', { class: 'meta' }, '邀請碼已經過期或用掉了；需要新的，請告訴 Cloudyfami。') : null);
+  }));
+}
+async function askToAdd() {
+  const name = $('#reqName').value.trim();
+  if (!name) { note('#reqNote', '請填他在 Cloudyfami 要用的名稱。', 'bad'); $('#reqName').focus(); return; }
+  const body = { name, household: $('#reqHousehold').value || undefined };
+  if ($('#reqTitle').value.trim()) body.title = $('#reqTitle').value.trim();
+  if ($('#reqText').value.trim()) body.note = $('#reqText').value.trim();
+  $('#reqGo').disabled = true;
+  try {
+    await api('POST', '/v1/member-requests', body);
+    for (const id of ['#reqName', '#reqTitle', '#reqText']) $(id).value = '';
+    note('#reqNote', '已送出。Cloudyfami 審核後，邀請碼會出現在下面。', 'ok');
+    loadFamily();
+  } catch (error) { note('#reqNote', error.detail || plain(error), 'bad'); }
+  $('#reqGo').disabled = false;
+}
+const BOND_STATE = { asked: '等對方同意', bonded: '已連起來', declined: '對方沒有同意', broken: '已斷開' };
+const BOND_EVENT = { asked: '提出', accepted: '同意', declined: '拒絕', broken: '斷開' };
+function showBonds(list) {
+  $('#bonds').replaceChildren(...list.map((bond) => {
+    const other = bond.families.find((family) => family !== familyInfo.family) || bond.families[1];
+    const mine = bond.asked_by === me || bond.invited === me;
+    const buttons = [];
+    if (bond.state === 'asked' && bond.invited === me) {
+      buttons.push(el('button', { onclick: () => bondAction(bond, 'accept') }, '同意'),
+        el('button', { class: 'ghost', onclick: () => bondAction(bond, 'decline') }, '不同意'));
+    } else if (bond.state === 'asked' && bond.asked_by === me) {
+      buttons.push(el('button', { class: 'ghost', onclick: () => bondAction(bond, 'end') }, '收回邀請'));
+    } else if (bond.state === 'bonded' && mine) {
+      buttons.push(el('button', { class: 'ghost', onclick: () => bondAction(bond, 'end') }, '斷開'));
+    }
+    return el('div', { class: 'msg' },
+      el('div', {}, `和「${other}」家族：${BOND_STATE[bond.state] || bond.state}`),
+      el('div', { class: 'meta' }, `${bond.asked_by} 邀請 ${bond.invited}`),
+      bond.log && bond.log.length ? el('details', {}, el('summary', {}, '紀錄'),
+        ...bond.log.map((entry) => el('div', { class: 'meta' }, el('span', {}, `${entry.by} ${BOND_EVENT[entry.event] || entry.event}`), when(entry.at)))) : null,
+      buttons.length ? el('div', { class: 'row' }, ...buttons) : null);
+  }));
+}
+async function bondAction(bond, action) {
+  const other = bond.families.find((family) => family !== familyInfo.family) || bond.families[1];
+  if (action === 'end' && bond.state === 'bonded' && !confirm(`和「${other}」家族斷開？斷開後兩個家族不再因為這條紐帶互傳，要重新邀請才能再連。`)) return;
+  try {
+    if (action === 'end') await api('DELETE', `/v1/bonds/${path(bond.id)}`);
+    else await api('POST', `/v1/bonds/${path(bond.id)}/${action}`);
+    note('#bondNote', { accept: `已和「${other}」家族連起來。`, decline: '已回覆不同意。', end: bond.state === 'bonded' ? `已和「${other}」家族斷開。` : '已收回邀請。' }[action], 'ok');
+  } catch (error) { note('#bondNote', error.detail || plain(error), 'bad'); }
+  loadFamily();
+  loadPeople().catch(() => {});
+}
+async function askBond() {
+  const other = $('#bondWith').value.trim();
+  if (!other) { note('#bondNote', '請填對方的名稱。', 'bad'); $('#bondWith').focus(); return; }
+  $('#bondGo').disabled = true;
+  try {
+    await api('POST', '/v1/bonds', { with: other });
+    $('#bondWith').value = '';
+    note('#bondNote', `已邀請 ${other}。他同意後兩個家族就連起來。`, 'ok');
+    loadFamily();
+  } catch (error) { note('#bondNote', error.detail || plain(error), 'bad'); }
+  $('#bondGo').disabled = false;
 }
 async function restoreKept() {
   try { await openKeeping(me); } catch (_) { closeKeeping(); cannotKeep(); return; }
@@ -1172,7 +1363,10 @@ async function takeBundle(p, reply) {
     await refuse('收到的登入資料不是你的，什麼都沒收下。請按「回上一步」重新開始。');
     return;
   }
-  const record = { pkcs8: pkcs8Of(opened.boxRaw), publicRaw: await publicOfRaw(opened.boxRaw), retired: [] };
+  // The person's one signing key replaces any made here; without one (an older device) this device's stays.
+  const here = await keyRecord(opened.name).catch(() => null);
+  const record = { pkcs8: pkcs8Of(opened.boxRaw), publicRaw: await publicOfRaw(opened.boxRaw), retired: [],
+    sign: opened.signRaw || (here && here.sign) || null };
   for (const item of opened.retired) record.retired.push({ at: item.at, pkcs8: pkcs8Of(item.raw), publicRaw: await publicOfRaw(item.raw) });
   try {
     const listed = await withToken(reply.token, () => api('GET', `/v1/keys/${path(opened.name)}`));
@@ -1184,7 +1378,12 @@ async function takeBundle(p, reply) {
   try { await saveKey(opened.name, record); } catch (error) { await refuse(`${error.message}，什麼都沒收下。`); return; }
   identities.delete(opened.name);
   peerKeys.clear();
-  savePins(opened.name, { ...opened.pins, ...pins(opened.name) });  // what this device already trusts stays
+  // What this device already trusts stays. A signing key comes along only for a peer pinned here to the same key.
+  const knownPins = pins(opened.name);
+  const taken = Object.fromEntries(Object.entries(opened.signers)
+    .filter(([peer]) => !(peer in knownPins) || opened.pins[peer] === knownPins[peer]));
+  savePins(opened.name, { ...opened.pins, ...knownPins });
+  saveJson('signers', opened.name, { ...taken, ...signers(opened.name) });
   keep(`cloudyfami-moved${STORE}/${opened.name}`, '');
   pairingNow = null;
   finish(opened.name, reply.token);
@@ -1262,7 +1461,8 @@ async function approveSame() {
   try {
     const record = await keyRecord(me);
     const retired = freshRetired(record.retired).map((item) => ({ at: item.at, raw: rawPrivate(item.pkcs8) }));
-    const bundle = await sealPairingBundle(a.mine, a.pairingRaw, a.code, me, rawPrivate(record.pkcs8), { retired, pins: pins(me) });
+    const bundle = await sealPairingBundle(a.mine, a.pairingRaw, a.code, me, rawPrivate(record.pkcs8),
+      { retired, pins: pins(me), signRaw: record.sign || null, signers: signers(me) });
     await api('POST', `/v1/pairings/${a.code}/approve`, { bundle: toBase64(bundle) });
   } catch (error) { stopApproving(error.pairing ? '加入新裝置時出錯，什麼都沒交出。請在新裝置重新開始。' : plain(error), 'bad'); return; }
   $('#approveCode').value = '';
@@ -1330,6 +1530,14 @@ $('#addGo').addEventListener('click', async () => {
   $('#addName').value = '';
 });
 $('#trustGo').addEventListener('click', trust);
+$('#trustWho').addEventListener('change', showVouchRow);
+$('#reqGo').addEventListener('click', askToAdd);
+$('#bondGo').addEventListener('click', askBond);
+// A peer's new key taken on someone's word (ADR 0045): the person sees whose, and 「我的家人」 keeps saying so.
+onVouched = (peer, label) => {
+  banner(`${shownName(peer)}換了新手機，${label}，已自動接受。`, 'ok', 10000);
+  loadPeople().catch(() => {});
+};
 $('#forget').addEventListener('click', async () => {
   if (!confirm('清除這支手機上的所有訊息、檔案與問答紀錄？清掉就找不回來。')) return;
   try {
@@ -1359,7 +1567,7 @@ checkSealing().then((problem) => {
   token = kept(SLOTS.token);
   if (me && token) start(); else signOut();
 });
-setInterval(() => { if (token && !$('[data-tab=family]').hidden) loadPeople().catch(() => {}); }, 15000);
+setInterval(() => { if (token && !$('[data-tab=family]').hidden) { loadPeople().catch(() => {}); loadFamily(); } }, 15000);
 </script>
 </body>
 </html>

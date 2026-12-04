@@ -126,8 +126,9 @@ const keySlot = (name) => `cloudyfami-key${STORE}/${name}`;
 function importPrivate(pkcs8) {
   return crypto.subtle.importKey('pkcs8', pkcs8, { name: 'X25519' }, false, ['deriveBits']);
 }
-// A record: { pkcs8, publicRaw, retired: [{ at, pkcs8, publicRaw }] }. Retired keys came with a key handed over
+// A record: { pkcs8, publicRaw, retired: [{ at, pkcs8, publicRaw }], sign }. Retired keys came with a key handed over
 // from another device (ADR 0045) and still open messages sealed to them for OLD_KEY_SECONDS, as keys.py keeps.
+// `sign` is the person's raw 32-byte Ed25519 signing key, shared by their devices like the key (endorsement.py).
 const OLD_KEY_SECONDS = 14 * 24 * 3600;
 const freshRetired = (retired) => (retired || []).filter((item) => item.at + OLD_KEY_SECONDS >= Date.now() / 1000);
 // What this device keeps for `name`: the record, { legacy } for a CryptoKey pair saved by an earlier version, or null.
@@ -138,14 +139,16 @@ async function keyRecord(name) {
     if (found && found.privateKey && found.publicKey) return { legacy: found };
     if (found && found.pkcs8 && found.publicRaw) {
       return { pkcs8: new Uint8Array(found.pkcs8), publicRaw: new Uint8Array(found.publicRaw),
-        retired: (found.retired || []).map((item) => ({ at: item.at, pkcs8: new Uint8Array(item.pkcs8), publicRaw: new Uint8Array(item.publicRaw) })) };
+        retired: (found.retired || []).map((item) => ({ at: item.at, pkcs8: new Uint8Array(item.pkcs8), publicRaw: new Uint8Array(item.publicRaw) })),
+        sign: found.sign ? new Uint8Array(found.sign) : null };
     }
   } catch (error) { silent = !!error.silent; /* fall through to localStorage */ }
   try {
     const text = JSON.parse(localStorage.getItem(keySlot(name)) || 'null');
     if (text) {
       return { pkcs8: fromBase64(text.pkcs8), publicRaw: fromBase64(text.publicRaw),
-        retired: (text.retired || []).map((item) => ({ at: item.at, pkcs8: fromBase64(item.pkcs8), publicRaw: fromBase64(item.publicRaw) })) };
+        retired: (text.retired || []).map((item) => ({ at: item.at, pkcs8: fromBase64(item.pkcs8), publicRaw: fromBase64(item.publicRaw) })),
+        sign: text.sign ? fromBase64(text.sign) : null };
     }
   } catch (_) { /* no usable copy */ }
   if (silent) {
@@ -164,7 +167,7 @@ async function loadKey(name) {
   try {
     const retired = [];
     for (const item of freshRetired(record.retired)) retired.push({ privateKey: await importPrivate(item.pkcs8), publicRaw: item.publicRaw });
-    return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, retired };
+    return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, retired, record };
   } catch (_) { return null; }
 }
 async function saveKey(name, record) {
@@ -173,26 +176,40 @@ async function saveKey(name, record) {
   try { await keyRequest(await keyDb(), 'readwrite', (store) => store.put({ ...record, retired }, name)); kept = true; } catch (_) { /* try the other place */ }
   try {
     localStorage.setItem(keySlot(name), JSON.stringify({ pkcs8: toBase64(record.pkcs8), publicRaw: toBase64(record.publicRaw),
-      retired: retired.map((item) => ({ at: item.at, pkcs8: toBase64(item.pkcs8), publicRaw: toBase64(item.publicRaw) })) }));
+      retired: retired.map((item) => ({ at: item.at, pkcs8: toBase64(item.pkcs8), publicRaw: toBase64(item.publicRaw) })),
+      sign: record.sign ? toBase64(record.sign) : null }));
     kept = true;
   } catch (_) { /* IndexedDB may still have it */ }
   if (!kept) throw new Error('這個瀏覽器不讓網頁保存金鑰');
 }
 const freshKeys = new Set();  // names whose key was generated in this page load
-const identities = new Map();  // name -> promise of { privateKey, publicRaw, retired, publishedWith }
+// name -> promise of { privateKey, publicRaw, retired, signKey, signPublic, publishedWith }. A browser without
+// Ed25519 has no signKey: it still sends and receives, and others take its new keys only by the code read aloud.
+const identities = new Map();
+async function signingOf(signRaw) {
+  try { return signRaw ? await signingKeys(signRaw) : {}; } catch (_) { return {}; }
+}
 function myIdentity(name) {
   if (!identities.has(name)) {
     identities.set(name, (async () => {
       const saved = await loadKey(name);
-      if (saved) return { ...saved, publishedWith: null };
+      if (saved) {
+        let signRaw = saved.record ? saved.record.sign : null;
+        if (saved.record && !signRaw) {
+          // A key from before signing keys (ADR 0045) gets its signing key now.
+          signRaw = await newSigningRaw().catch(() => null);
+          if (signRaw) await saveKey(name, { ...saved.record, sign: signRaw });
+        }
+        return { privateKey: saved.privateKey, publicRaw: saved.publicRaw, retired: saved.retired, ...await signingOf(signRaw), publishedWith: null };
+      }
       const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
       const record = { pkcs8: new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)),
-        publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)) };
+        publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)), sign: await newSigningRaw().catch(() => null) };
       await saveKey(name, { ...record, retired: [] });
       freshKeys.add(name);
       // Ask the browser not to evict this site's storage; losing the key means every peer must re-trust.
       try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) {}
-      return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, retired: [], publishedWith: null };
+      return { privateKey: await importPrivate(record.pkcs8), publicRaw: record.publicRaw, retired: [], ...await signingOf(record.sign), publishedWith: null };
     })());
     identities.get(name).catch(() => identities.delete(name));  // let a later call try again
   }
@@ -201,7 +218,9 @@ function myIdentity(name) {
 async function publishedIdentity(name) {
   const me = await myIdentity(name);
   if (me.publishedWith !== myToken()) {
-    await api('PUT', `/v1/keys/${path(name)}`, { public_key: toBase64(me.publicRaw) });
+    const body = { public_key: toBase64(me.publicRaw) };
+    if (me.signPublic) body.sign_key = toBase64(me.signPublic);
+    await api('PUT', `/v1/keys/${path(name)}`, body);
     me.publishedWith = myToken();
   }
   return me;
@@ -233,11 +252,11 @@ async function senderIsHca(peer) {
   peerIsHca.set(peer, { hca: held, at: Date.now() });
   return held;
 }
-async function directoryKey(peer) {
+async function directoryRecord(peer) {
   try {
     const record = await api('GET', `/v1/keys/${path(peer)}`);
     peerIsHca.set(peer, { hca: heldToHcaRules(record), at: Date.now() });
-    return fromBase64(record.public_key);
+    return record;
   } catch (error) {
     if (error.status !== 404) throw error;
     const missing = new Error(`${peer} 還沒有登記金鑰，等對方先上線一次`);
@@ -245,23 +264,156 @@ async function directoryKey(peer) {
     throw missing;
   }
 }
+const directoryKey = async (peer) => fromBase64((await directoryRecord(peer)).public_key);
+const signKeyOf = (record) => {
+  try { const raw = record.sign_key ? fromBase64(record.sign_key) : null; return raw && raw.length === 32 ? raw : null; } catch (_) { return null; }
+};
 async function peerKey(me, peer) {
   const cached = `${me}\n${peer}`;
   if (peerKeys.has(cached)) return peerKeys.get(cached);
-  const raw = await directoryKey(peer);
+  const record = await directoryRecord(peer);
+  const raw = fromBase64(record.public_key);
   const pinned = pins(me);
   const known = pinned[peer];
   if (known !== hex(raw)) {
     if (known && known !== hex(await fingerprint(raw))) {
-      const changed = new Error(`${peer} 的金鑰變了：記下的是 ${await pinnedFp(known)}。`
-        + `請對方用電話或當面唸出指紋，填進「信任對方的新金鑰」旁邊的欄位再按`);
-      changed.keyChanged = true;
-      throw changed;
+      if (!await takeEndorsed(me, peer, record)) {
+        const changed = new Error(`${peer} 的金鑰變了：記下的是 ${await pinnedFp(known)}。`
+          + `請對方用電話或當面唸出指紋，填進「信任對方的新金鑰」旁邊的欄位再按`);
+        changed.keyChanged = true;
+        throw changed;
+      }
+    } else {
+      // A peer's signing key is taken only with the first key pinned for it, never later on its own (keys.pin_first).
+      const sign = signKeyOf(record);
+      if (!known && sign && !signers(me)[peer]) setSigner(me, peer, sign, false);
+      savePins(me, { ...pinned, [peer]: hex(raw) });
     }
-    savePins(me, { ...pinned, [peer]: hex(raw) });
   }
   peerKeys.set(cached, raw);
   return raw;
+}
+
+// ---- signing keys and endorsements (ADR 0045; endorsement.py, keys.py) ----
+// Stored per person on this device beside the pins:
+//   signers  peer -> that peer's signing public key: hex, or { key: hex, verified: true } once compared in person
+//   vouched  peer -> { label, at }: whose word the peer's current key was taken on
+// A signing key learnt with a peer's first key vouches only for that peer's own next key. To vouch for someone
+// else, as a family member does, it must have been compared in person (`verifyPeer`) or handed over so by pairing.
+function storedJson(kind, me) { try { return JSON.parse(localStorage.getItem(`cloudyfami-${kind}${STORE}/${me}`) || '{}'); } catch (_) { return {}; } }
+function saveJson(kind, me, value) { try { localStorage.setItem(`cloudyfami-${kind}${STORE}/${me}`, JSON.stringify(value)); } catch (_) {} }
+const signers = (me) => storedJson('signers', me);
+const vouched = (me) => storedJson('vouched', me);
+function signerOf(me, peer) {
+  const value = signers(me)[peer];
+  const key = value && typeof value === 'object' ? value.key : value;
+  if (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) return null;
+  return { key: unhex(key), verified: typeof value === 'object' && value.verified === true };
+}
+function setSigner(me, peer, raw, verified) {
+  saveJson('signers', me, { ...signers(me), [peer]: verified ? { key: hex(raw), verified: true } : hex(raw) });
+}
+function forgetSigner(me, peer) {
+  for (const kind of ['signers', 'vouched']) {
+    const data = storedJson(kind, me);
+    if (peer in data) { delete data[peer]; saveJson(kind, me, data); }
+  }
+}
+// Both of a person's keys, as a new device shows them and a family member compares them (endorsement.fingerprint).
+async function keysFp(boxRaw, signRaw) {
+  return showFp((await sha256(concat(encoder.encode('cloudyfami-keys/v1\0'), boxRaw, signRaw))).slice(0, 32));
+}
+// `peer`'s keys compared in person by the combined code: its signing key may now vouch for others' new keys.
+function verifyPeer(me, peer, boxRaw, signRaw) {
+  savePins(me, { ...pins(me), [peer]: hex(boxRaw) });
+  setSigner(me, peer, signRaw, true);
+  const data = vouched(me);
+  if (peer in data) { delete data[peer]; saveJson('vouched', me, data); }
+  peerKeys.delete(`${me}\n${peer}`);
+}
+// `peer`'s key compared by the encryption key's code alone: the signing key known for the old key goes (keys.trust).
+function trustPeer(me, peer, boxRaw) {
+  savePins(me, { ...pins(me), [peer]: hex(boxRaw) });
+  forgetSigner(me, peer);
+  peerKeys.delete(`${me}\n${peer}`);
+}
+
+const PKCS8_ED25519 = unhex('302e020100300506032b657004220420');  // the fixed PKCS#8 head of a raw Ed25519 key
+async function newSigningRaw() {
+  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  if (pkcs8.length !== 48 || hex(pkcs8.subarray(0, 16)) !== hex(PKCS8_ED25519)) throw new Error('unexpected Ed25519 key format');
+  return pkcs8.slice(16);
+}
+async function signingKeys(raw) {
+  const pkcs8 = concat(PKCS8_ED25519, raw);
+  const open = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, true, ['sign']);
+  return { signKey: await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'Ed25519' }, false, ['sign']),
+    signPublic: fromJwkX((await crypto.subtle.exportKey('jwk', open)).x) };
+}
+const ENDORSE_HEAD = encoder.encode('cloudyfami-endorse/v2\0');
+function endorsementStatement(e) {
+  const fields = [encoder.encode(e.subject), encoder.encode(e.by), encoder.encode(e.kind), e.replaces, e.boxKey, e.signKey, u64(e.at)];
+  return concat(ENDORSE_HEAD, ...fields.flatMap((field) => [new Uint8Array([field.length >> 8, field.length & 255]), field]));
+}
+function readEndorsement(data) {
+  try {
+    const e = { subject: String(data.subject), by: String(data.by), kind: String(data.kind), replaces: exactBytes(data.replaces, 32),
+      boxKey: exactBytes(data.box_key, 32), signKey: exactBytes(data.sign_key, 32), at: data.at, signature: exactBytes(data.signature, 64) };
+    return ['self', 'member', 'operator'].includes(e.kind) && Number.isSafeInteger(e.at) && e.at >= 0 ? e : null;
+  } catch (_) { return null; }
+}
+async function endorsementHolds(e, signerRaw) {
+  try {
+    const key = await crypto.subtle.importKey('raw', signerRaw, { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, e.signature, endorsementStatement(e));
+  } catch (_) { return false; }
+}
+async function makeEndorsement(signKey, e) {
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, signKey, endorsementStatement(e)));
+  return { subject: e.subject, by: e.by, kind: e.kind, replaces: toBase64(e.replaces), box_key: toBase64(e.boxKey),
+    sign_key: toBase64(e.signKey), at: e.at, signature: toBase64(signature) };
+}
+const endorsementLabel = (e) => e.kind === 'self' ? `${e.subject} 用自己原本的金鑰確認`
+  : e.kind === 'member' ? `由家人 ${e.by} 確認` : '由 Cloudyfami 營運端確認';
+let onVouched = () => {};  // (peer, label): the page tells the person whose word a new key was taken on
+// `peer`'s key changed. Take the new one if someone this device knows by signing key vouched for it, naming the
+// key pinned here as the one replaced (http_link._take_endorsed). Returns how it was vouched for, or null.
+// An endorsement by Cloudyfami's operator is never taken here: this page comes from the platform, so trusting
+// it would be the platform vouching for itself.
+async function takeEndorsed(me, peer, record) {
+  const pinned = pins(me)[peer];
+  const boxRaw = fromBase64(record.public_key);
+  if (!pinned) return null;
+  for (const data of Array.isArray(record.endorsements) ? record.endorsements : []) {
+    const e = readEndorsement(data);
+    if (!e || e.subject !== peer || hex(e.boxKey) !== hex(boxRaw)) continue;
+    if (pinned !== hex(e.replaces) && pinned !== hex(await fingerprint(e.replaces))) continue;
+    let signer = null;
+    if (e.kind === 'self') {
+      const known = signerOf(me, peer);
+      // One's own key vouches only for keeping the same signing key.
+      if (known && hex(known.key) === hex(e.signKey)) signer = known.key;
+    } else if (e.kind === 'member' && e.by !== peer) {
+      const known = signerOf(me, e.by);
+      // Only a signing key compared in person may vouch for someone else.
+      if (known && known.verified) signer = known.key;
+    }
+    if (!signer || !await endorsementHolds(e, signer)) continue;
+    let label = endorsementLabel(e);
+    const verified = e.kind === 'self' && signerOf(me, peer).verified;
+    const earlier = vouched(me)[peer];
+    if (e.kind === 'self' && earlier) {
+      label = earlier.label.includes('先前') ? `${label}；${earlier.label.slice(earlier.label.indexOf('；') + 1)}`
+        : `${label}；這把簽章金鑰先前${earlier.label}`;
+    }
+    savePins(me, { ...pins(me), [peer]: hex(boxRaw) });
+    setSigner(me, peer, e.signKey, verified);
+    saveJson('vouched', me, { ...vouched(me), [peer]: { label, at: Math.floor(Date.now() / 1000) } });
+    try { onVouched(peer, label); } catch (_) { /* the page's notice must not stop the message */ }
+    return label;
+  }
+  return null;
 }
 async function pairWith(me, peer, sending) {
   const mine = await publishedIdentity(me);
@@ -375,10 +527,10 @@ function rawPrivate(pkcs8) {
   return pkcs8.slice(16);
 }
 const pkcs8Of = (raw) => concat(PKCS8_X25519, raw);
+const fromJwkX = (x) => fromBase64(x.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - x.length % 4) % 4));
 async function publicOfRaw(raw) {
   const key = await crypto.subtle.importKey('pkcs8', pkcs8Of(raw), { name: 'X25519' }, true, ['deriveBits']);
-  const x = (await crypto.subtle.exportKey('jwk', key)).x;
-  return fromBase64(x.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - x.length % 4) % 4));
+  return fromJwkX((await crypto.subtle.exportKey('jwk', key)).x);
 }
 async function pairingKeyPair(raw = null) {
   if (raw) return { privateKey: await importPrivate(pkcs8Of(raw)), publicRaw: await publicOfRaw(raw) };
@@ -408,18 +560,22 @@ function pyJson(value) {
   if (value && typeof value === 'object') return `{${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${pyJson(v)}`).join(', ')}}`;
   return JSON.stringify(value);
 }
-// The approving device's side: seal `name`'s key to the new device. `retired` [{ at, raw }], `pins` { peer: hex }.
-async function sealPairingBundle(approver, pairingRaw, code, name, boxRaw, { retired = [], pins = {}, nonce = null } = {}) {
+// The approving device's side: seal `name`'s key to the new device. `retired` [{ at, raw }], `pins` { peer: hex },
+// `signRaw` the person's signing key, `signers` { peer: hex or { key: hex, verified: true } } as stored.
+async function sealPairingBundle(approver, pairingRaw, code, name, boxRaw, { retired = [], pins = {}, signRaw = null, signers = {}, nonce = null } = {}) {
   if (pairingRaw.length !== 32) throw pairingFailed('配對用的金鑰不對');
   const content = { name, box_key: toBase64(boxRaw) };
   if (retired.length) content.retired = retired.map((item) => ({ at: Math.floor(item.at), key: toBase64(item.raw) }));
   if (Object.keys(pins).length) content.pins = pins;
+  if (signRaw) content.sign_key = toBase64(signRaw);
+  if (Object.keys(signers).length) content.signers = signers;
   const iv = nonce || crypto.getRandomValues(new Uint8Array(12));
   const key = await bundleKey(approver.privateKey, pairingRaw, code, approver.publicRaw, pairingRaw);
   const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: PAIRING_INFO }, key, encoder.encode(pyJson(content)));
   return concat(iv, new Uint8Array(box));
 }
-// The new device's side: { name, boxRaw, retired: [{ at, raw }] only those still kept, pins: { peer: hex } }.
+// The new device's side: { name, boxRaw, retired: [{ at, raw }] only those still kept, pins: { peer: hex },
+// signRaw or null, signers: { peer: hex or { key: hex, verified: true } } }.
 async function openPairingBundle(pairing, approverRaw, code, bundle) {
   if (bundle.length <= 12 + TAG) throw pairingFailed('金鑰包太短');
   const key = await bundleKey(pairing.privateKey, approverRaw, code, approverRaw, pairing.publicRaw);
@@ -438,7 +594,14 @@ async function openPairingBundle(pairing, approverRaw, code, bundle) {
   for (const [peer, value] of Object.entries(data.pins && typeof data.pins === 'object' ? data.pins : {})) {
     if (typeof value === 'string' && (value.length === 64 || value.length === 16) && /^[0-9a-f]+$/i.test(value)) pins[peer] = value.toLowerCase();
   }
-  return { name: data.name, boxRaw, retired, pins };
+  const signRaw = data.sign_key ? exactBytes(data.sign_key, 32) : null;
+  const signers = {};
+  for (const [peer, value] of Object.entries(data.signers && typeof data.signers === 'object' ? data.signers : {})) {
+    const key = value && typeof value === 'object' ? value.key : value;
+    if (typeof key !== 'string' || !/^[0-9a-f]{64}$/i.test(key)) continue;
+    signers[peer] = value && typeof value === 'object' && value.verified === true ? { key: key.toLowerCase(), verified: true } : key.toLowerCase();
+  }
+  return { name: data.name, boxRaw, retired, pins, signRaw, signers };
 }
 
 // ---- small helpers ----
@@ -490,6 +653,7 @@ async function api(method, url, body) {
     const error = new Error(message);
     error.status = response.status;
     error.code = data.code;
+    error.detail = typeof data.error === 'string' ? data.error : '';
     throw error;
   }
   const type = response.headers.get('Content-Type') || '';

@@ -84,6 +84,7 @@ def setup(tmp_path):
     accounts.token('營運台', customer=None, service=True)
     accounts.token('hca-王家', customer='王家', hca=True)
     accounts.token('王一', customer='王家')
+    accounts.token('hca-王家-assistant', customer='王家', hca=True)
     hca = FakeHca(accounts.client('hca-王家'))
     console = OperatorConsole(db, port=0, client=accounts.client('營運台'))
     console.asker.timeout = 3.0

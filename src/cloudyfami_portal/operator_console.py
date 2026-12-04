@@ -67,10 +67,11 @@ def _text(data, field, *, required=True):
 
 
 def hca_clients(registry):
-    """Every enabled HCA client, with its household: flagged as an HCA, or named hca-<household>."""
+    """Each household's HCA that answers permission requests: the enabled client named hca-<household>.
+    Other clients of the HCA, such as its general assistant (hca-<household>-assistant), are not listed."""
     return [{'hca': principal.name, 'household': principal.customer} for principal in registry.list()
-            if principal.role is Role.CLIENT and not principal.disabled
-            and (principal.hca or principal.name.startswith('hca-'))]
+            if principal.role is Role.CLIENT and not principal.disabled and principal.customer
+            and principal.name == f'hca-{principal.customer}']
 
 
 class Asker:

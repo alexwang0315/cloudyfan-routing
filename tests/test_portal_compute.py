@@ -1077,6 +1077,18 @@ def test_the_proxy_pays_once_when_the_same_chat_is_handled_twice(tmp_path):
     assert first == second and first.status == 'ok' and len(cloud.calls) == 1
 
 
+def test_the_proxy_has_no_per_question_cap_unless_one_is_given(tmp_path):
+    needs_chat()
+    chat = compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, data_class='care', prefer='local')
+    replies = {}
+    for name, cap in (('default', proxy_compute.DEFAULT_PER_REQUEST_MAX_USD), ('tiny', '0.0001')):
+        proxy = proxy_compute.build_proxy(None, (OSS,), tmp_path / name, spend_cap_usd='1', per_request_max_usd=cap,
+                                          openrouter_key='test-openrouter', transports=ToolCloud().transports())
+        replies[name] = proxy.handle_chat(chat, SimpleNamespace(id='5c' * 16))
+    assert replies['default'].status == 'ok'
+    assert replies['tiny'].status == 'refused' and '超過上限 US$0.0001' in replies['tiny'].reason
+
+
 def test_chat_rules_care_without_a_home_worker_and_no_advisor_route(tmp_path):
     needs_chat()
     service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',

@@ -140,13 +140,20 @@ class KeyStore:
             self._old.mkdir(mode=0o700, exist_ok=True)
             for at, key in kept:
                 _write_private(self._old / f'{at}-{fingerprint(public_bytes(key)).hex()}.key', key)
+        known_pins = self._pins()
         if pins:
-            known = self._pins()
-            self._save_pins({**{peer: key for peer, key in pins.items()}, **known})
+            self._save_pins({**{peer: key for peer, key in pins.items()}, **known_pins})
         if sign_key is not None:   # handed over by pairing: the person's one signing key replaces any made here
             _write_signing(self._sign, sign_key)
         if signers:
-            self._save(self._signers, {**signers, **self._load(self._signers)})
+            taken = {}
+            for peer, value in signers.items():
+                # A signing key goes with the key pinned for the same peer: one this device pinned for itself,
+                # another key, keeps neither the signing key nor its verification.
+                if peer in known_pins and (pins or {}).get(peer) != known_pins[peer]:
+                    continue
+                taken[peer] = value
+            self._save(self._signers, {**taken, **self._load(self._signers)})
 
     def handover(self):
         """What a new device of this client gets besides the current key: retired keys still kept, as
@@ -223,11 +230,17 @@ class KeyStore:
         self._set_signer(peer, sign_public, verified=True)
         self._drop(self._vouched, peer)
 
-    def accept(self, peer, public_key, sign_public, label, *, verified=False):
-        """Take `peer`'s new keys, vouched for by someone this client trusts (see `endorsement`)."""
+    def accept(self, peer, public_key, sign_public, label, *, verified=False, keep_origin=False):
+        """Take `peer`'s new keys, vouched for by someone this client trusts (see `endorsement`). With
+        `keep_origin`, whoever vouched for the signing key before is still named."""
         self._save_pins({**self._pins(), peer: public_key.hex()})
         self._set_signer(peer, sign_public, verified=verified)
-        self._save(self._vouched, {**self._load(self._vouched), peer: {'label': label, 'at': int(self._clock())}})
+        vouched = self._load(self._vouched)
+        if keep_origin and peer in vouched and '先前' not in vouched[peer]['label']:
+            label = f'{label}；這把簽章金鑰先前{vouched[peer]["label"]}'
+        elif keep_origin and peer in vouched:
+            label = f'{label}；{vouched[peer]["label"].split("；", 1)[-1]}'
+        self._save(self._vouched, {**vouched, peer: {'label': label, 'at': int(self._clock())}})
 
     def _set_signer(self, peer, sign_public, *, verified):
         value = {'key': sign_public.hex(), 'verified': True} if verified else sign_public.hex()

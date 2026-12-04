@@ -437,7 +437,7 @@ def cmd_keys(args):
                 both = ''
                 if signer is not None and pinned and len(pinned) == 64:
                     both = (f'｜兩把金鑰 {endorsement_fingerprint(bytes.fromhex(pinned), signer[0])}'
-                            + ('（當面核對過）' if signer[1] else ''))
+                            + ('（當面核對過）' if signer[1] else '（簽章金鑰是第一次聯絡時記下的；當面核對請比對這組）'))
                 print(f'{peer} {fp}{both}' + (f'（{vouched[peer]["label"]}）' if peer in vouched else ''))
         return 0
     if args.action == 'show':

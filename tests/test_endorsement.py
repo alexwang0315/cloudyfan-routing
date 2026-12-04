@@ -242,3 +242,27 @@ def test_an_endorsement_with_values_out_of_range_is_ignored_not_a_crash(portal, 
     portal.registry.keys.endorse(Endorsement.from_json({**record, 'at': 2**70}))
     with pytest.raises(KeyChanged):
         portal.client('小明').send('爸爸', '格式不對')
+
+
+def test_a_self_endorsement_still_names_who_first_vouched_for_the_signing_key(portal, tmp_path):
+    knows(portal, '小明', '媽媽')
+    verify_in_person(portal, '小明', '媽媽')
+    knows(portal, '小明', '爸爸')
+    knows(portal, '媽媽', '爸爸')
+    new = lost_every_device(portal, tmp_path)
+    portal.client('媽媽').endorse('爸爸', new_fingerprint(new))
+    portal.client('小明').send('爸爸', '家人確認')
+    rotate_own(new)
+    portal.client('小明').send('爸爸', '又換了')
+    assert portal.keys('小明').vouched()['爸爸']['label'] == '爸爸 用自己原本的金鑰確認；這把簽章金鑰先前由家人 媽媽 確認'
+
+
+def test_a_verified_signing_key_handed_over_does_not_attach_to_another_key_pinned_here(tmp_path):
+    keys = KeyStore(tmp_path / 'new', '小明')
+    keys.create()
+    other = KeyStore(tmp_path / 'other', '爸爸')
+    other.create()
+    keys.pin('爸爸', other.public_key)   # this device pinned some key for 爸爸 on its own
+    handed = {'爸爸': {'key': (b'\x01' * 32).hex(), 'verified': True}}
+    keys.install(keys.private_key(), [], {'爸爸': (b'\x02' * 32).hex()}, signers=handed)
+    assert keys.signer('爸爸') is None

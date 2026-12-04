@@ -887,7 +887,8 @@ class PortalClient:
                     signer = known[0]
             if signer is not None and endorsement.verify(signer):
                 verified = endorsement.kind == 'self' and keys.signer(peer)[1]
-                keys.accept(peer, box_key, endorsement.sign_key, endorsement.label(), verified=verified)
+                keys.accept(peer, box_key, endorsement.sign_key, endorsement.label(), verified=verified,
+                            keep_origin=endorsement.kind == 'self')
                 self.endorsed[peer] = endorsement.label()
                 log.warning('took the new key of %s: %s', peer, endorsement.label())
                 return endorsement.label()

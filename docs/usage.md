@@ -252,8 +252,10 @@ python3 -m cloudyfami_portal operator --db <平台資料庫> --url http://127.0.
 |---|---|
 | `cloudyfami.hca.permissions.get` | `history`（選填，要帶最近幾筆切換紀錄） |
 | `cloudyfami.hca.permissions.set` | `changes: [{id, enabled, notified_at?, note?}]`、`expires_at`（過了這個時間 HCA 要拒收，回 `expired`）、`by`（選填，設定人姓名） |
-| `cloudyfami.hca.permissions.state`（HCA 用 reply 回） | `household`、`items: [{id, title, data, recipient, enabled, set_by, set_at, notified_at, note}]`、`updated_at`、`history?` |
-| `cloudyfami.hca.permissions.error`（HCA 用 reply 回） | `code`、`error`（白話原因） |
+| `cloudyfami.hca.permissions.state`（HCA 用 reply 回） | `request`（請求的訊息代號）、`household`、`default`（全戶預設 true／false／null，只能在 HCA 那邊用指令改）、`items: [{id, title, data, recipient, enabled, set_by, set_at, notified_at, note, decided_by}]`（`decided_by`：`item` 單獨設定、`household_default`、`catalog_default`）、`updated_at`、`history`（最新的在前；整批設定那一筆 `id` 是 `default`） |
+| `cloudyfami.hca.permissions.error`（HCA 用 reply 回） | `request`、`code`（`not_operator`、`unknown_item`、`bad_request`、`expired`）、`error`（白話原因） |
+
+HCA 那邊的規則（由 HCA 實作）：set 全部檢查通過才一起套用；能查與能改的身分列在 HCA 的 `permissions.json` 的 `permission_operators`（沒設時預設 `["營運台"]`）；收到就處理，不排在家人的提問後面，下一回合生效。
 
 ## 身分與憑證
 

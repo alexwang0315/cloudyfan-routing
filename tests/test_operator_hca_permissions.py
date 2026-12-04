@@ -23,7 +23,7 @@ class FakeHca:
         self.client, self.operators = client, set(operators)
         self.items = {'share-summary': {'id': 'share-summary', 'title': '分享每日摘要給子女', 'data': 'event_summary',
                                         'recipient': '李家', 'enabled': True, 'set_by': None, 'set_at': None,
-                                        'notified_at': None, 'note': None}}
+                                        'notified_at': None, 'note': None, 'decided_by': 'household_default'}}
         self.history, self.seen = [], []
         self.silent = False
         self._stop = threading.Event()
@@ -31,10 +31,10 @@ class FakeHca:
         self._thread.start()
 
     def state(self, history=None):
-        body = {'type': hca_permissions.STATE, 'v': 1, 'household': '王家', 'items': list(self.items.values()),
-                'updated_at': 1_800_000_000}
+        body = {'type': hca_permissions.STATE, 'v': 1, 'household': '王家', 'default': True,
+                'items': list(self.items.values()), 'updated_at': 1_800_000_000}
         if history:
-            body['history'] = self.history[-history:]
+            body['history'] = self.history[::-1][:history]  # newest first
         return body
 
     def _answer(self, envelope):
@@ -53,7 +53,7 @@ class FakeHca:
             by = envelope.sender + (f'／{request["by"]}' if 'by' in request else '')
             for change in request['changes']:
                 entry = {**change, 'set_by': by, 'set_at': 1_800_000_100}
-                self.items[change['id']].update(entry)
+                self.items[change['id']].update(entry, decided_by='item')
                 self.history.append(entry)
             return self.state(50 if self.history_in_set else None)
         if self.fail_get:
@@ -117,7 +117,8 @@ def test_a_change_reaches_the_hca_which_records_who_and_answers_with_the_new_sta
     sender, request = hca.seen[-2]
     assert sender == '營運台' and request.pop('expires_at') - time.time() > 50
     assert request == {'type': hca_permissions.SET, 'v': 1, 'changes': [change], 'by': '王小明'}
-    assert state['history'][-1] == {**change, 'set_by': '營運台／王小明', 'set_at': 1_800_000_100}
+    assert state['history'][0] == {**change, 'set_by': '營運台／王小明', 'set_at': 1_800_000_100}
+    assert state['items'][0]['decided_by'] == 'item' and state['default'] is True
 
 
 def test_the_hcas_refusal_is_shown_in_its_own_words(setup):

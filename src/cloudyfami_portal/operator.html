@@ -223,6 +223,8 @@ async function moveHousehold(person) {
 }
 // HCA permissions: the HCA keeps the list; this page shows it, collects changes and sends them in one go.
 let hcaState = null;
+// Why an item is on or off, as the HCA reports it.
+const DECIDED_BY = { item: '這一戶單獨設定', household_default: '照全戶預設', catalog_default: '照清單預設' };
 const hcaEdits = new Map();
 function dayInput(seconds) {
   if (!seconds) return '';
@@ -252,8 +254,9 @@ function showHca(state) {
   hcaState = state;
   hcaEdits.clear();
   $('#hcaBody').hidden = false;
-  $('#hcaMeta').textContent = `${state.household || ''}：${state.items.length} 項` +
-    (state.updated_at ? `，最後更新 ${when(state.updated_at)}` : '');
+  const fallback = { true: '全戶預設：開', false: '全戶預設：關' }[state.default] || '全戶預設：照清單';
+  $('#hcaMeta').textContent = `${state.household || ''}：${state.items.length} 項，${fallback}` +
+    (state.updated_at ? `，最後更新 ${when(state.updated_at)}` : '') + '（全戶預設只能在 HCA 那邊用指令改）';
   $('#hcaItems').replaceChildren(...state.items.map((item) => {
     const toggle = el('input', { type: 'checkbox', style: 'min-width:0' });
     toggle.checked = item.enabled === true;
@@ -272,8 +275,9 @@ function showHca(state) {
     };
     for (const input of [toggle, notified, memo]) input.addEventListener('input', edited);
     toggle.addEventListener('change', edited);
-    const set = item.set_at ? [el('div', {}, item.set_by || '—'), el('div', { class: 'muted' }, when(item.set_at))]
-      : [el('span', { class: 'muted' }, '—')];
+    const why = DECIDED_BY[item.decided_by];
+    const set = [...(item.set_at ? [el('div', {}, item.set_by || '—'), el('div', { class: 'muted' }, when(item.set_at))]
+      : [el('span', { class: 'muted' }, '—')]), why ? el('div', { class: 'muted' }, why) : null];
     return el('tr', {},
       el('td', {}, el('div', {}, item.title || item.id), el('div', { class: 'mono muted' }, item.id)),
       el('td', {}, el('div', {}, item.data || '—'), el('div', { class: 'muted' }, item.recipient || '')),
@@ -285,7 +289,7 @@ function showHca(state) {
   }));
   const titles = new Map(state.items.map((item) => [item.id, item.title || item.id]));
   $('#hcaHistory').replaceChildren(...(state.history || []).map((entry) => el('tr', {},
-    el('td', {}, entry.set_at ? when(entry.set_at) : '—'), el('td', {}, titles.get(entry.id) || entry.id),
+    el('td', {}, entry.set_at ? when(entry.set_at) : '—'), el('td', {}, entry.id === 'default' ? '全戶預設' : titles.get(entry.id) || entry.id),
     el('td', {}, el('span', { class: `chip ${entry.enabled ? 'ok' : 'bad'}` }, entry.enabled ? '開' : '關')),
     el('td', {}, entry.set_by || '—'), el('td', {}, entry.notified_at ? dayInput(entry.notified_at) : '—'),
     el('td', {}, entry.note || ''))));

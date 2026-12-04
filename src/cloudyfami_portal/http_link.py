@@ -17,8 +17,9 @@ from urllib import error, parse, request
 
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
+from .devices import PAIRING_KEY_BYTES, DeviceError
 from .envelope import Envelope, EnvelopeError, Kind, hca_defect
-from .identity import Action, NotAllowed, RegistryError
+from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import KeyChanged, NoKey, UnknownPeer
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .quota import QuotaExceeded, RateLimiter, check_message_size
@@ -56,7 +57,26 @@ def page_bytes(page):
 _LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?')
 CORS_METHODS = 'GET, POST, PUT, DELETE'
 CORS_HEADERS = 'Authorization, Content-Type'
-OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',))}
+OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)),
+               # ADR 0045: a new device has no token yet. These take a secret, an invite code or nothing but a
+               # pairing key in the body, and each address may call them PAIRING_PER_MINUTE times a minute.
+               ('POST', ('v1', 'pairings')), ('POST', ('v1', 'invites', 'redeem'))}
+PAIRING_PER_MINUTE = 10
+
+
+def _open_route(method, parts):
+    return (method, tuple(parts)) in OPEN_ROUTES or (method == 'POST' and len(parts) == 4 and parts[:2] == [
+        'v1', 'pairings'] and parts[3] == 'result')
+
+
+def _b64(data, field, size=None):
+    try:
+        value = base64.b64decode(data[field], validate=True)
+    except (KeyError, TypeError, binascii.Error) as exc:
+        raise BadRequest(f'{field} must be base64') from exc
+    if size is not None and len(value) != size:
+        raise BadRequest(f'{field} must be {size} bytes')
+    return value
 
 
 class BadRequest(ValueError):
@@ -218,14 +238,19 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
             query = parse.parse_qs(url.query)
             principal = refused = over = None
             self._claimed = None
+            self._device = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
                 self._body = self._read_body()
-                if (method, tuple(parts)) not in OPEN_ROUTES:
-                    principal = registry.authenticate(_bearer(self.headers.get('Authorization')))
-                    if principal is None:
+                if _open_route(method, parts):
+                    if method == 'POST':
+                        rate.take(f'address {_client_address(self)}', PAIRING_PER_MINUTE)
+                else:
+                    found = registry.authenticate_device(_bearer(self.headers.get('Authorization')))
+                    if found is None:
                         raise _Unauthenticated('a valid token is required: Authorization: Bearer <token>')
+                    principal, self._device = found
                 status, payload = self._route(method, parts, query, principal)
             except _Unauthenticated as exc:
                 status, payload = 401, {'error': str(exc), 'code': 'unauthorized'}
@@ -238,6 +263,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 over = exc.code
                 status, payload = exc.status, {'error': str(exc), 'code': exc.code}
                 log.warning('refused over quota (%s): %s', exc.code, exc)
+            except DeviceError as exc:
+                status, payload = 400, {'error': str(exc), 'code': 'device'}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -309,9 +336,42 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     check_message_size(sender, size, quota)
                 rate.take(sender, quota.per_minute)
 
+            def client():
+                if principal.role is not Role.CLIENT:
+                    raise NotAllowed(f'{principal.name} 不是客戶端，沒有裝置與家族')
+                return principal
+
+            devices = registry.devices
             match method, parts:
                 case 'GET', ['health']:
                     return 200, {'ok': True}
+                case 'GET', ['v1', 'me']:
+                    return 200, registry.me(client(), self._device)
+                case 'GET', ['v1', 'family']:
+                    return 200, {'family': client().family, 'members': registry.roster(principal.family)}
+                case 'GET', ['v1', 'devices']:
+                    return 200, {'devices': [item.to_json() for item in devices.list(client().name)],
+                                 'current': self._device.id if self._device else None}
+                case 'DELETE', ['v1', 'devices', device_id]:
+                    devices.remove(client().name, device_id)
+                    return 200, {'removed': device_id}
+                case 'POST', ['v1', 'pairings']:
+                    data = self._json()
+                    pairing_id, code, secret, expires_at = devices.start_pairing(
+                        data.get('label'), _b64(data, 'pairing_key', PAIRING_KEY_BYTES))
+                    return 200, {'id': pairing_id, 'code': code, 'secret': secret, 'expires_at': expires_at}
+                case 'GET', ['v1', 'pairings', code]:
+                    client()
+                    return 200, devices.pairing(code)
+                case 'POST', ['v1', 'pairings', code, 'approve']:
+                    return 200, devices.approve(code, client().name, _b64(self._json(), 'bundle'))
+                case 'POST', ['v1', 'pairings', pairing_id, 'result']:
+                    result = devices.collect(pairing_id, self._json().get('secret'))
+                    return 200, result or {'waiting': True}
+                case 'POST', ['v1', 'invites', 'redeem']:
+                    data = self._json()
+                    device, token = devices.redeem(data.get('code'), data.get('label'))
+                    return 200, {'name': device.principal, 'token': token, 'device': device.to_json()}
                 case 'GET', [''] | ['console']:
                     return 200, _Page(page_bytes(CONSOLE))
                 case 'GET', ['home']:
@@ -522,7 +582,11 @@ class OverQuota(PortalError):
         self.code = code
 
 
-_ERROR_CODES = {'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
+class DeviceRefused(PortalError):
+    """A device, invite or pairing request the portal turned down (ADR 0045); the message says why."""
+
+
+_ERROR_CODES = {'device': DeviceRefused, 'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
                 'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden,
                 'not_found': NotFoundError, 'not_permitted': NotPermitted,
                 'rate_limited': OverQuota, 'too_large': OverQuota, 'over_quota': OverQuota}
@@ -657,6 +721,16 @@ class PortalClient:
         """Every public key in the directory, by client name. Only bases and operators may ask."""
         return {item['name']: base64.b64decode(item['public_key'], validate=True)
                 for item in self._call('GET', '/v1/keys')['keys']}
+
+    def me(self):
+        """Who this device signs in as, its family and its devices (ADR 0045)."""
+        return self._call('GET', '/v1/me')
+
+    def devices(self):
+        return self._call('GET', '/v1/devices')
+
+    def remove_device(self, device_id):
+        return self._retrying('DELETE', f'/v1/devices/{parse.quote(device_id, safe="")}')
 
     def contacts(self):
         """Whom this client may message and why, and the consents waiting on one side (#98)."""
@@ -961,6 +1035,8 @@ class PortalClient:
                 raise NotPermitted(problem.get('error') or detail, problem.get('reason')) from exc
             if kind is OverQuota:
                 raise OverQuota(problem.get('error') or detail, code) from exc
+            if kind is DeviceRefused:
+                raise DeviceRefused(problem.get('error') or detail) from exc
             raise kind(f'{method} {path} failed with {exc.code}: {detail}') from exc
         except (error.URLError, OSError) as exc:
             self.connectivity = self.connectivity.observe(False)

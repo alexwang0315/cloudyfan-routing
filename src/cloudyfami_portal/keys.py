@@ -92,6 +92,20 @@ class KeyStore:
         self._make()
         return True
 
+    def install(self, private_key):
+        """Use `private_key`, handed over from another of this client's devices (ADR 0045). A different key
+        held here before moves to `<name>.old/`, so messages sealed to it still open."""
+        if self.exists:
+            if public_bytes(self._current()) == public_bytes(private_key):
+                return
+            self.rotate()
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_private(self._key, private_key)
+
+    def private_key(self):
+        """The current private key, to hand to another of this client's devices by pairing."""
+        return self._current()
+
     def rotate(self):
         """Replace the key. The old one moves to `<name>.old/`, so messages sealed to it still open."""
         current = self._current()

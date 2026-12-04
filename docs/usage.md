@@ -257,6 +257,48 @@ python3 -m cloudyfami_portal operator --db <平台資料庫> --url http://127.0.
 
 HCA 那邊的規則（由 HCA 實作）：set 全部檢查通過才一起套用；能查與能改的身分列在 HCA 的 `permissions.json` 的 `permission_operators`（沒設時預設 `["營運台"]`）；收到就處理，不排在家人的提問後面，下一回合生效；`expires_at` 用 HCA 自己的時鐘比對，所以 HCA 要等對時完成才處理 set。
 
+## 家族與裝置（ADR 0045 第一批）
+
+一個人可以在幾台裝置上登入：每台有自己的登入碼，但同一個人的裝置共用同一把金鑰。所以通訊對象看到的金鑰不會變，也不用重新核對；手機和電腦也不會再互相蓋掉金鑰。
+
+**營運主控台：**
+- 建立家族，按「家族」把人放進去，並設家人對他的稱呼。HCA 用這個稱呼。
+- 按「裝置」看這個人有哪些裝置、何時加入、最後上線，可以移除某一台。
+- 按「邀請碼」發一組 8 碼邀請碼。當面給是 15 分鐘有效，給家人轉交是 72 小時有效，都只能用一次。
+- 「換登入碼」會讓這個人所有的裝置都要重新登入。
+
+**新裝置加入（網頁版由住戶端頁面實作，下面是命令列版）：**
+
+```bash
+# 新裝置，例如 Scout：開始配對，印出 6 碼配對碼與 4 碼比對碼，等舊裝置同意
+python3 -m cloudyfami_portal pair --url <平台網址> --label Scout
+# 同一個人已登入的舊裝置：核對比對碼一樣，再同意，把金鑰交給新裝置
+python3 -m cloudyfami_portal approve <配對碼>
+# 或者用營運端給的邀請碼
+python3 -m cloudyfami_portal redeem <邀請碼> --url <平台網址> --label 新手機
+# 看或移除自己的裝置
+python3 -m cloudyfami_portal devices list
+python3 -m cloudyfami_portal devices remove <裝置代號>
+```
+
+- 配對碼 10 分鐘內有效、只能用一次。新裝置拿到的登入碼存在 `<狀態資料夾>/tokens/<名稱>.token`，權限 600。
+- 金鑰交接時，舊裝置用新裝置的臨時公鑰把私鑰加密，平台只轉交、解不開。打配對碼的時候，兩邊畫面的 4 位數比對碼要一樣，才按同意，這樣平台換不掉臨時公鑰。格式在 `pairing.py`，固定的測試值在 `tests/test_devices.py` 的 `VECTOR`。
+- 一個人最多 5 台裝置。移除後那台的登入碼立刻失效。移除的那台仍留著私鑰副本，裝置被偷時，之後要換一把新金鑰（下一批做：由家人或營運端替新金鑰背書）。
+- 現有每個客戶端的登入碼，在平台第一次用新版開資料庫時，自動成為它的「原本的裝置」，不用重新登入。
+
+**平台介面（新裝置還沒有登入碼，所以標「不用」的那幾個不需要登入碼；同一個網路位置每分鐘最多 10 次）：**
+
+| 方法與路徑 | 登入碼 | 內容 |
+|---|---|---|
+| `GET /v1/me` | 要 | `name`、`family`、`household`、`title`、`device`（這台的代號）、`devices`、`members`（家族名冊） |
+| `GET /v1/family` | 要 | `family`、`members: [{name, household, title, hca, external}]` |
+| `GET /v1/devices`、`DELETE /v1/devices/<代號>` | 要 | 自己的裝置；只能移除自己的 |
+| `POST /v1/pairings` | 不用 | `{label, pairing_key}`（臨時公鑰，base64）→ `{id, code, secret, expires_at}` |
+| `GET /v1/pairings/<配對碼>` | 要（舊裝置） | `{label, pairing_key, expires_at}` |
+| `POST /v1/pairings/<配對碼>/approve` | 要（舊裝置） | `{bundle}`（base64） |
+| `POST /v1/pairings/<代號>/result` | 不用，帶 `{secret}` | 還沒同意時回 `{waiting: true}`；同意後回 `{name, token, device, bundle}`，只回一次 |
+| `POST /v1/invites/redeem` | 不用 | `{code, label}` → `{name, token, device}` |
+
 ## 身分與憑證
 
 憑證由營運者用 `admin` 管理，直接作用在平台的資料庫檔（`--db` 與 `serve` 用的同一個）。改了之後，平台的下一個請求就照新的規則判斷，不必重開。

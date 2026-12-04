@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib import parse
 
 from . import hca_permissions
+from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
 from .envelope import EnvelopeError
 from .http_link import PortalError
 from .identity import Registry, RegistryError, Role
@@ -44,15 +45,17 @@ class Refused(Exception):
         self.status = status
 
 
-def _person(principal, key):
+def _person(principal, key, devices):
     return {'name': principal.name, 'role': principal.role.value, 'household': principal.customer,
             'service': principal.service, 'disabled': principal.disabled, 'home': principal.home,
+            'family': principal.family, 'title': principal.title, 'devices': devices,
             'key': key.to_json()['fingerprint'] if key else None, 'key_updated_at': key.updated_at if key else None}
 
 
 def people(registry):
     keys = {key.name: key for key in registry.keys.list()}
-    return [_person(principal, keys.get(principal.name)) for principal in registry.list()]
+    return [_person(principal, keys.get(principal.name), len(registry.devices.list(principal.name)))
+            for principal in registry.list()]
 
 
 def _text(data, field, *, required=True):
@@ -139,6 +142,25 @@ def act(registry, method, parts, data, asker=None):
         case 'POST', ['api', 'people', name, 'household']:
             registry.set(name, customer=_text(data, 'household'))
             return 200, {'name': name}
+        # ADR 0045: families, devices and invite codes.
+        case 'GET', ['api', 'families']:
+            return 200, {'families': registry.families()}
+        case 'POST', ['api', 'families']:
+            registry.add_family(_text(data, 'name'))
+            return 200, {'families': registry.families()}
+        case 'POST', ['api', 'people', name, 'family']:
+            family, title = data.get('family') or None, data.get('title')
+            registry.place(name, family=family, title=title if isinstance(title, str) else None)
+            return 200, {'name': name}
+        case 'GET', ['api', 'people', name, 'devices']:
+            return 200, {'devices': [device.to_json() for device in registry.devices.list(name)]}
+        case 'POST', ['api', 'people', name, 'devices', device_id, 'remove']:
+            registry.devices.remove(name, device_id)
+            return 200, {'name': name}
+        case 'POST', ['api', 'people', name, 'invite']:
+            seconds = FAMILY_INVITE_SECONDS if data.get('long') is True else INVITE_SECONDS
+            code, expires_at = registry.devices.invite(name, seconds=seconds)
+            return 200, {'name': name, 'code': code, 'expires_at': expires_at}
     raise Refused(404, '沒有這個功能')
 
 
@@ -196,7 +218,7 @@ class OperatorConsole:
                     status, body = act(registry, method, parts, data, asker)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
-                except (RegistryError, EnvelopeError) as error:
+                except (RegistryError, EnvelopeError, DeviceError) as error:
                     status, body = 400, {'error': _plain(str(error))}
                 self._answer(status, body)
 

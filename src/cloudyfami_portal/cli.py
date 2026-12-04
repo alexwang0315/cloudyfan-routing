@@ -326,6 +326,83 @@ def cmd_mcp(args):
     return 0
 
 
+def _save_token(args, name, token):
+    """Keep a token a new device just got, readable by this account only; returns where."""
+    from urllib import parse
+
+    folder = state_folder(args) / 'tokens'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f'{parse.quote(name, safe="")}.token'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as target:
+        target.write(token + '\n')
+    return path
+
+
+def cmd_devices(args):
+    client = _client(args)
+    if args.action == 'remove':
+        client.remove_device(args.device)
+        print(f'已移除裝置 {args.device}，它的登入碼立刻失效。', file=sys.stderr)
+        return 0
+    listing = client.devices()
+    if args.json:
+        _print(args, listing, '')
+        return 0
+    for device in listing['devices']:
+        mark = '（這台）' if device['id'] == listing['current'] else ''
+        seen = time.strftime('%m-%d %H:%M', time.localtime(device['last_seen'])) if device['last_seen'] else '—'
+        print(f'{device["id"]}  {device["label"]}{mark}  最後上線 {seen}')
+    return 0
+
+
+def cmd_pair(args):
+    """The new device's side: wait until one of the person's devices approves, then keep its keys."""
+    from . import joining
+
+    if not args.url:
+        raise SettingsError('pair needs --url, the platform this device joins')
+    pairing = joining.start(args.url, args.label)
+    print(f'配對碼 {pairing.code}，比對碼 {pairing.check_digits}。請在你已登入的另一台裝置上執行：\n'
+          f'  cloudyfami-portal approve {pairing.code}\n'
+          f'確認那邊顯示的比對碼也是 {pairing.check_digits}，再同意。10 分鐘內有效。', flush=True)
+    name, token, private_key = pairing.wait()
+    KeyStore(state_folder(args), name).install(private_key)
+    path = _save_token(args, name, token)
+    print(f'這台裝置已登入為 {name}，金鑰已交接。登入碼存在 {path}，之後用 --name {name} --token-file {path}。')
+    return 0
+
+
+def cmd_approve(args):
+    """The approving device's side: hand this person's keys to their new device."""
+    from . import joining
+
+    client = _sealing_client(args)
+    label, digits, pairing_key = joining.look_up(client, args.code)
+    print(f'要讓「{label}」成為 {client.name} 的新裝置，並把金鑰交給它。新裝置顯示的比對碼應該是 {digits}。',
+          flush=True)
+    if not args.yes:
+        answer = input('兩邊的比對碼一樣嗎？輸入 y 同意：').strip().lower()
+        if answer != 'y':
+            print('沒有同意，什麼都沒交出去。', file=sys.stderr)
+            return 1
+    joining.approve(client, args.code, pairing_key)
+    print(f'已同意，「{label}」可以用了。', file=sys.stderr)
+    return 0
+
+
+def cmd_redeem(args):
+    from . import joining
+
+    if not args.url:
+        raise SettingsError('redeem needs --url, the platform this device joins')
+    name, token = joining.redeem(args.url, args.code, args.label)
+    path = _save_token(args, name, token)
+    print(f'這台裝置已登入為 {name}。登入碼存在 {path}。如果 {name} 已經在別台裝置上用過，請改用 pair 從那台交接金鑰；'
+          f'第一次用的話，執行 cloudyfami-portal keys init --name {name} --token-file {path}。')
+    return 0
+
+
 def cmd_keys(args):
     url, name, token = client_settings(args, portal=args.action not in ('show', 'peers'))
     keys = KeyStore(state_folder(args), name)
@@ -848,6 +925,24 @@ def build_parser():
                                       'its quarantine, size limit and tools switched off (default: '
                                       'mcp-<name>.toml in the state folder; without one the agent sends nothing)')
 
+    devices = commands.add_parser('devices', help="this person's devices: list them, or remove one (ADR 0045)")
+    _client_options(devices)
+    devices.add_argument('action', choices=('list', 'remove'))
+    devices.add_argument('device', nargs='?', help='the device id to remove (from devices list)')
+    pair = commands.add_parser('pair', help='sign this device in by pairing with one of your other devices')
+    pair.add_argument('--url', help='the platform URL')
+    pair.add_argument('--label', required=True, help='what to call this device, e.g. Scout')
+    pair.add_argument('--state-dir', help=f'where keys and tokens are kept (default: {DEFAULT_STATE_DIR})')
+    approve = commands.add_parser('approve', help="approve a new device's pairing code and hand it your keys")
+    _client_options(approve)
+    approve.add_argument('code', help='the 6-digit code the new device shows')
+    approve.add_argument('--yes', action='store_true', help='skip the question (only after comparing the digits)')
+    redeem = commands.add_parser('redeem', help='sign this device in with an invite code from Cloudyfami')
+    redeem.add_argument('code')
+    redeem.add_argument('--url', help='the platform URL')
+    redeem.add_argument('--label', required=True, help='what to call this device')
+    redeem.add_argument('--state-dir', help=f'where tokens are kept (default: {DEFAULT_STATE_DIR})')
+
     keys = commands.add_parser('keys', help="this client's key: make, show or replace it, and trust a peer's")
     key_actions = keys.add_subparsers(dest='action', required=True)
     for action, text in (('init', 'make this client\'s key if it has none, and publish it'),
@@ -943,7 +1038,8 @@ def build_parser():
 
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'console': cmd_console, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
-            'ask': cmd_ask, 'admin': cmd_admin, 'operator': cmd_operator, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts}
+            'ask': cmd_ask, 'admin': cmd_admin, 'operator': cmd_operator, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts,
+            'devices': cmd_devices, 'pair': cmd_pair, 'approve': cmd_approve, 'redeem': cmd_redeem}
 
 
 def main(argv=None):

@@ -59,9 +59,9 @@ td button { padding: 3px 10px; font-size: 13px; }
       <button id="copy">複製</button>
       <button id="done" class="ghost">我已經交給對方了，收起來</button>
     </div>
-    <p class="muted">這串登入碼只顯示這一次，平台只存它的雜湊值。請只在對方要用的那一台裝置、那一個瀏覽器上貼。
-      同一個名稱在兩台裝置上用，後登入的那台會蓋掉前一台的確認碼，前一台就收不到訊息（#117 做好之前都是這樣）。
-      要讓同一個人在第二台裝置上用，請另外登記一個名稱，例如「家人-電腦」。</p>
+    <p class="muted">這串碼只顯示這一次，平台只存它的雜湊值。請只交給本人（或要轉交的家人），在要用的那一台裝置上輸入。
+      同一個人要在第二台裝置上用，請在新裝置選「用我的另一台裝置登入」，由舊裝置確認，不必另外登記名稱；
+      舊裝置都不在了，再發一組邀請碼。注意：「換登入碼」會讓這個人所有的裝置都要重新登入。</p>
   </section>
 
   <section>
@@ -77,9 +77,29 @@ td button { padding: 3px 10px; font-size: 13px; }
   </section>
 
   <section>
+    <h2>家族</h2>
+    <p class="muted">同一家族的人與各戶的 HCA 之間互相傳訊、使用 HCA 都允許（ADR 0045）。先在這裡建立家族，再在下面名單按「家族」把人放進去。</p>
+    <div class="row">
+      <div><label for="familyName">新家族的名稱</label><input id="familyName" autocomplete="off" placeholder="例如：研究者家族"></div>
+      <button id="addFamily">建立家族</button>
+    </div>
+    <div id="familyNote" class="note"></div>
+  </section>
+
+  <section id="deviceSection" hidden>
+    <h2 id="deviceTitle"></h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>裝置</th><th>怎麼加入的</th><th>加入時間</th><th>最後上線</th><th></th></tr></thead>
+      <tbody id="deviceRows"></tbody>
+    </table></div>
+    <div class="row" style="margin-top:8px"><button id="deviceClose" class="ghost">收起來</button></div>
+    <div id="deviceNote" class="note"></div>
+  </section>
+
+  <section>
     <h2>所有登記的人 <button id="refresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
     <div style="overflow-x:auto"><table>
-      <thead><tr><th>名稱</th><th>身分</th><th>戶</th><th>狀態</th><th>確認碼（最後換的時間）</th><th></th></tr></thead>
+      <thead><tr><th>名稱</th><th>身分</th><th>戶</th><th>家族（稱呼）</th><th>狀態</th><th>確認碼（最後換的時間）</th><th></th></tr></thead>
       <tbody id="people"></tbody>
     </table></div>
     <div id="listNote" class="note"></div>
@@ -177,11 +197,18 @@ async function load() {
         `停用 ${person.name}？停用後它的所有請求都會被拒，直到再啟用。`) }, '停用'));
     if (person.role === 'client' && !person.service) {
       actions.append(el('button', { class: 'ghost', onclick: () => moveHousehold(person) }, '改戶'));
+      actions.append(el('button', { class: 'ghost', onclick: () => placeFamily(person) }, '家族'));
+    }
+    if (person.role === 'client' && !person.home) {
+      actions.append(el('button', { class: 'ghost', onclick: () => showDevices(person.name) }, `裝置（${person.devices}）`));
+      actions.append(el('button', { class: 'ghost', onclick: () => invite(person.name) }, '邀請碼'));
     }
     const household = person.role !== 'client' || person.service ? '—'
       : person.household || el('span', { class: 'chip warn' }, '還沒分戶');
     return el('tr', {}, el('td', {}, person.name), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
       el('td', {}, household),
+      el('td', {}, person.role !== 'client' || person.service ? '—'
+        : person.family ? `${person.family}${person.title ? `（${person.title}）` : ''}` : el('span', { class: 'chip warn' }, '還沒加入')),
       el('td', {}, state), el('td', {}, ...key), el('td', {}, actions));
   }));
 }
@@ -357,6 +384,68 @@ $('#hcaPick').addEventListener('change', () => {
 $('#hcaSave').addEventListener('click', saveHca);
 $('#hcaReset').addEventListener('click', () => { if (hcaState) showHca(hcaState.hca, hcaState); });
 loadHcas();
+// Families, devices and invite codes (ADR 0045).
+let families = [];
+async function loadFamilies() {
+  try { families = (await call('GET', '/api/families')).families; } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+async function addFamily() {
+  const name = $('#familyName').value.trim();
+  if (!name) { note('#familyNote', '請填家族的名稱。', 'bad'); return; }
+  try {
+    families = (await call('POST', '/api/families', { name })).families;
+    $('#familyName').value = '';
+    note('#familyNote', `已建立「${name}」。在下面名單按「家族」把人放進去。`, 'ok');
+  } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+async function placeFamily(person) {
+  await loadFamilies();
+  if (!families.length) { note('#listNote', '還沒有任何家族，請先在上面建立。', 'bad'); return; }
+  const family = prompt(`${person.name} 屬於哪個家族？（${families.join('、')}；留空＝不屬於任何家族）`, person.family || families[0]);
+  if (family === null) return;
+  const title = prompt(`家人怎麼稱呼 ${person.name}？（例如「爸爸」，HCA 用這個稱呼；可留空）`, person.title || '');
+  if (title === null) return;
+  try {
+    await call('POST', `/api/people/${encodeURIComponent(person.name)}/family`, { family: family.trim() || null, title: title.trim() });
+    note('#listNote', `${person.name} 已${family.trim() ? `加入「${family.trim()}」` : '移出家族'}。`, 'ok');
+    await load();
+  } catch (error) { note('#listNote', error.message, 'bad'); }
+}
+const HOW = { migrated: '原本的裝置', operator: '營運端發的登入碼', invite: '邀請碼', paired: '由自己的舊裝置配對' };
+let deviceOwner = null;
+async function showDevices(name) {
+  deviceOwner = name;
+  let data;
+  try { data = await call('GET', `/api/people/${encodeURIComponent(name)}/devices`); }
+  catch (error) { note('#listNote', error.message, 'bad'); return; }
+  $('#deviceTitle').textContent = `${name} 的裝置`;
+  $('#deviceRows').replaceChildren(...(data.devices.length ? data.devices.map((device) => el('tr', {},
+    el('td', {}, device.label), el('td', {}, HOW[device.how] || device.how), el('td', {}, when(device.created_at)),
+    el('td', {}, device.last_seen ? when(device.last_seen) : '—'),
+    el('td', {}, el('button', { class: 'danger', onclick: () => removeDevice(name, device) }, '移除')))) :
+    [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, '沒有裝置。按「邀請碼」發一組給本人。'))]));
+  note('#deviceNote', '');
+  $('#deviceSection').hidden = false;
+  $('#deviceSection').scrollIntoView({ behavior: 'smooth' });
+}
+async function removeDevice(name, device) {
+  if (!confirm(`移除 ${name} 的「${device.label}」？它的登入碼立刻失效。如果是被偷走或遺失，請本人在剩下的裝置上換一把新金鑰。`)) return;
+  try {
+    await call('POST', `/api/people/${encodeURIComponent(name)}/devices/${encodeURIComponent(device.id)}/remove`);
+    await showDevices(name);
+    await load();
+  } catch (error) { note('#deviceNote', error.message, 'bad'); }
+}
+async function invite(name) {
+  const long = confirm(`替 ${name} 發一組邀請碼。\n\n按「確定」：給家人轉交，72 小時有效。\n按「取消」：當面給本人，15 分鐘有效。`);
+  try {
+    const data = await call('POST', `/api/people/${encodeURIComponent(name)}/invite`, { long });
+    showToken(`${name} 的邀請碼（${when(data.expires_at)} 前有效，只能用一次）`, data.code);
+  } catch (error) { note('#listNote', error.message, 'bad'); }
+}
+$('#addFamily').addEventListener('click', addFamily);
+$('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden = true; deviceOwner = null; });
+loadFamilies();
 $('#add').addEventListener('click', add);
 $('#refresh').addEventListener('click', load);
 $('#copy').addEventListener('click', async () => {

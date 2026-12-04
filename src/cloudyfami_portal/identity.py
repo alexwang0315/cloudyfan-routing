@@ -34,6 +34,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
+from .devices import Devices
 from .envelope import check_name
 from .permission import (
     DISABLED,
@@ -66,7 +67,10 @@ CREATE TABLE IF NOT EXISTS principals (
 _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 0',
                       'service': 'INTEGER NOT NULL DEFAULT 0', 'hca': 'INTEGER NOT NULL DEFAULT 0',
                       'research': 'INTEGER NOT NULL DEFAULT 0',
-                      'quota_per_minute': 'INTEGER', 'quota_message_bytes': 'INTEGER', 'quota_spool_bytes': 'INTEGER'}
+                      'quota_per_minute': 'INTEGER', 'quota_message_bytes': 'INTEGER', 'quota_spool_bytes': 'INTEGER',
+                      # ADR 0045: the family a client belongs to, and what its family calls it.
+                      'family': 'TEXT', 'title': 'TEXT'}
+_FAMILIES_SCHEMA = 'CREATE TABLE IF NOT EXISTS families (name TEXT PRIMARY KEY, created_at REAL NOT NULL)'
 _CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0'}
 _CONSENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS consents (
@@ -117,6 +121,8 @@ class Principal:
     service: bool = False
     hca: bool = False
     research: bool = False
+    family: str | None = None
+    title: str | None = None
 
     @property
     def party(self):
@@ -137,7 +143,8 @@ def _digest(token):
 
 def _principal(row):
     return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
-                     bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']))
+                     bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']),
+                     row['family'], row['title'])
 
 
 def _kind(research):
@@ -181,6 +188,12 @@ class Registry:
                 self._db.execute(statement)
             _add_columns(self._db, 'cloud_clients', _CLOUD_CLIENT_COLUMNS)
         self.keys = KeyDirectory(self._db, self._lock, clock)
+        self._db.execute(_FAMILIES_SCHEMA)
+        self.devices = Devices(self._db, self._lock, clock, self._device_owner)
+        # Databases from before ADR 0045: each client's token becomes its first device, once.
+        for row in self._db.execute("SELECT name, token_sha256 FROM principals WHERE role = 'client'"
+                                    ' AND token_sha256 IS NOT NULL').fetchall():
+            self.devices.adopt(row['name'], row['token_sha256'])
 
     def close(self):
         with self._lock:
@@ -239,6 +252,8 @@ class Registry:
                      int(service), int(hca), int(research)))
         except sqlite3.IntegrityError as error:
             raise RegistryError(f'{name} is already registered') from error
+        if token and role is Role.CLIENT:
+            self.devices.adopt(name, _digest(token), label='第一台裝置', how='operator')
         return token
 
     def set(self, name, *, customer=None, external=None, service=None, hca=None, research=None):
@@ -266,6 +281,13 @@ class Registry:
         principal = self._existing(name)
         if principal.home is not None:
             raise RegistryError(f'{name} is homed at {principal.home}, which acts for it; it has no token')
+        if principal.role is Role.CLIENT:
+            # A client's new token replaces every device it had: one new device, signed in with it.
+            _, token = self.devices.replace_all(name, '營運端換發的登入碼', 'operator')
+            with self._lock:
+                self._db.execute('UPDATE principals SET token_sha256 = ?, rotated_at = ? WHERE name = ?',
+                                 (_digest(token), self._clock(), name))
+            return token
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         with self._lock:
             self._db.execute('UPDATE principals SET token_sha256 = ?, rotated_at = ? WHERE name = ?',
@@ -280,12 +302,79 @@ class Registry:
 
     def authenticate(self, token):
         """The enabled principal holding `token`, or None."""
+        found = self.authenticate_device(token)
+        return found[0] if found else None
+
+    def authenticate_device(self, token):
+        """(principal, device) for `token`: a client signs in from one of its devices (ADR 0045); a base
+        or an operator holds a token of its own and has no device (None). None if nothing matches."""
         if not isinstance(token, str) or not token:
             return None
         with self._lock:
             row = self._db.execute('SELECT * FROM principals WHERE token_sha256 = ? AND disabled = 0',
                                    (_digest(token),)).fetchone()
-        return _principal(row) if row else None
+        if row is not None and row['role'] != Role.CLIENT.value:
+            return _principal(row), None
+        device = self.devices.by_token(token)
+        if device is None:
+            return None
+        principal = self.get(device.principal)
+        if principal is None or principal.disabled:
+            return None
+        return principal, device
+
+    def _device_owner(self, name):
+        principal = self.get(name)
+        return principal is not None and principal.role is Role.CLIENT and principal.home is None \
+            and not principal.disabled
+
+    # ----- families (ADR 0045)
+
+    def add_family(self, family):
+        check_name('family', family)
+        try:
+            with self._lock:
+                self._db.execute('INSERT INTO families (name, created_at) VALUES (?, ?)', (family, self._clock()))
+        except sqlite3.IntegrityError as error:
+            raise RegistryError(f'家族「{family}」已經有了') from error
+
+    def families(self):
+        with self._lock:
+            return [row['name'] for row in self._db.execute('SELECT name FROM families ORDER BY name')]
+
+    def place(self, name, *, family=..., title=...):
+        """Put a client in a family (None takes it out) and set what its family calls it."""
+        principal = self._existing(name)
+        if principal.role is not Role.CLIENT:
+            raise RegistryError(f'{name} 不是客戶端，不屬於家族')
+        if family is not ... and family is not None and family not in self.families():
+            raise RegistryError(f'沒有家族「{family}」，請先建立')
+        if principal.service and family not in (..., None):
+            raise RegistryError(f'{name} 是平台服務，不屬於任何家族')
+        if title is not ... and title is not None and (not isinstance(title, str) or len(title) > 20):
+            raise RegistryError('稱呼要在 20 字以內')
+        family = principal.family if family is ... else family
+        title = principal.title if title is ... else (title.strip() or None if title else None)
+        with self._lock:
+            self._db.execute('UPDATE principals SET family = ?, title = ? WHERE name = ?', (family, title, name))
+        return self.get(name)
+
+    def roster(self, family):
+        """Everyone in a family, as its members and agents see it."""
+        if family is None:
+            return []
+        return [{'name': principal.name, 'household': principal.customer, 'title': principal.title,
+                 'hca': principal.hca or principal.name == f'hca-{principal.customer}',
+                 'external': principal.external}
+                for principal in self.list()
+                if principal.role is Role.CLIENT and principal.family == family and not principal.disabled]
+
+    def me(self, principal, device):
+        """What a signed-in device learns about itself: who, which family, its devices and its family."""
+        return {'name': principal.name, 'family': principal.family, 'household': principal.customer,
+                'title': principal.title, 'device': device.id if device else None,
+                'devices': [item.to_json() for item in self.devices.list(principal.name)],
+                'members': self.roster(principal.family)}
 
     def get(self, name):
         with self._lock:

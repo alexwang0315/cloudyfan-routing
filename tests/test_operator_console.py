@@ -104,3 +104,22 @@ def test_the_page_loads_nothing_from_elsewhere(console):
     assert "connect-src 'self'" in policy and "default-src 'none'" in policy
     for where in ('<script src', '<img src', '<link', 'https://'):
         assert where not in page
+
+
+def test_families_devices_and_invites_are_managed_here(console, db):
+    call(console, 'POST', '/api/people', {'name': '爸爸', 'household': '王家'})
+    assert call(console, 'POST', '/api/families', {'name': '王家族'}) == (200, {'families': ['王家族']})
+    assert call(console, 'POST', '/api/people/%E7%88%B8%E7%88%B8/family', {'family': '王家族', 'title': '爸爸'})[0] == 200
+    [person] = call(console, 'GET', '/api/people')[1]['people']
+    assert (person['family'], person['title'], person['devices']) == ('王家族', '爸爸', 1)
+    status, issued = call(console, 'POST', '/api/people/%E7%88%B8%E7%88%B8/invite', {'long': True})
+    assert status == 200 and len(issued['code']) == 8
+    registry = Registry(db)
+    _, token = registry.devices.redeem(issued['code'], '新手機')
+    [first, second] = call(console, 'GET', '/api/people/%E7%88%B8%E7%88%B8/devices')[1]['devices']
+    assert second['label'] == '新手機' and second['how'] == 'invite'
+    assert call(console, 'POST', f'/api/people/%E7%88%B8%E7%88%B8/devices/{first["id"]}/remove')[0] == 200
+    assert registry.authenticate(token).name == '爸爸'
+    status, body = call(console, 'POST', '/api/people/%E7%88%B8%E7%88%B8/family', {'family': '沒有這個家族'})
+    assert status == 400 and '請先建立' in body['error']
+    registry.close()

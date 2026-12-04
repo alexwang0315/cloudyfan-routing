@@ -74,7 +74,8 @@ _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 
                       # ADR 0045: the family a client belongs to, and what its family calls it.
                       'family': 'TEXT', 'title': 'TEXT'}
 _FAMILIES_SCHEMA = 'CREATE TABLE IF NOT EXISTS families (name TEXT PRIMARY KEY, created_at REAL NOT NULL)'
-_CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0'}
+_CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0',
+                         'family': 'TEXT'}
 _CONSENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS consents (
     granter TEXT NOT NULL,
@@ -142,7 +143,7 @@ class Principal:
 
     @property
     def party(self):
-        return Party(self.name, self.customer, self.external, self.service, self.hca, self.research)
+        return Party(self.name, self.customer, self.external, self.service, self.hca, self.research, self.family)
 
 
 class RegistryError(ValueError):
@@ -475,6 +476,8 @@ class Registry:
         if principal is None:
             return _cloud_party(row) if row else None
         party = principal.party
+        if party.family is not None:
+            party = dataclasses.replace(party, bonded=frozenset(self.bonds.bonded(party.family)))
         return dataclasses.replace(party, hca=True) if row and row['hca'] and not party.hca else party
 
     def parties(self):
@@ -500,9 +503,12 @@ class Registry:
         with self._lock:
             return {(row['granter'], row['peer']) for row in self._db.execute('SELECT granter, peer FROM consents')}
 
-    def permission(self, sender, recipient, kind=None):
-        """The Verdict on `sender` messaging `recipient`, with a message of `kind` if given."""
-        parties, mode, open_ = {}, self.research, self.phase_one_open
+    def permission(self, sender, recipient, kind=None, *, phase_one_open=None):
+        """The Verdict on `sender` messaging `recipient`, with a message of `kind` if given. With
+        `phase_one_open=False`, what the phase two rules would say even while phase one is open, to record
+        what they would refuse (ADR 0045)."""
+        parties, mode = {}, self.research
+        open_ = self.phase_one_open if phase_one_open is None else phase_one_open
         for name in (recipient, sender):
             parties[name] = self.party(name)
             if parties[name] is None:
@@ -598,10 +604,10 @@ class Registry:
             try:
                 self._db.execute('DELETE FROM cloud_clients')
                 self._db.execute('DELETE FROM cloud_consents')
-                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service, hca, research)'
-                                     ' VALUES (?, ?, ?, ?, ?, ?)',
+                self._db.executemany('INSERT INTO cloud_clients (name, customer, external, service, hca, research,'
+                                     ' family) VALUES (?, ?, ?, ?, ?, ?, ?)',
                                      [(p.name, p.customer, int(p.external), int(p.service), int(p.hca),
-                                       int(p.research)) for p in parties])
+                                       int(p.research), p.family) for p in parties])
                 self._db.executemany('INSERT INTO cloud_consents (granter, peer) VALUES (?, ?)', sorted(consents))
             except BaseException:
                 self._db.execute('ROLLBACK')
@@ -702,7 +708,7 @@ class KeyDirectory:
 
 def _cloud_party(row):
     return Party(row['name'], row['customer'], bool(row['external']), bool(row['service']), bool(row['hca']),
-                 bool(row['research']))
+                 bool(row['research']), row['family'])
 
 
 def _published(row):

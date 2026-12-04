@@ -24,7 +24,7 @@ from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import FingerprintMismatch, KeyChanged, NoKey, UnknownPeer
 from .member_requests import RequestError
-from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
+from .permission import PHASE_ONE_OPEN, RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .quota import QuotaExceeded, RateLimiter, check_message_size
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, SealError, display_fingerprint, open_chunk, open_sealed, seal, seal_chunk
@@ -249,6 +249,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
             principal = refused = over = None
             self._claimed = None
             self._device = None
+            self._would_refuse = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
@@ -299,6 +300,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     record['not_permitted'] = refused
                 if over:
                     record['quota'] = over
+                if self._would_refuse:
+                    record['would_refuse'] = self._would_refuse
                 access_log.write(record)
             # Messages handed out to a client that is gone are due again at once, not after the ack timeout
             # (12-04: the first question after a restart went to the old process's poll and waited 60 s).
@@ -367,6 +370,11 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 verdict = registry.permission(sender, recipient, kind)
                 if not verdict.allowed:
                     raise Refused(verdict)
+                if verdict.reason == PHASE_ONE_OPEN:
+                    # Recorded, not enforced, while phase one is open (ADR 0045): what phase two would refuse.
+                    shadow = registry.permission(sender, recipient, kind, phase_one_open=False)
+                    if not shadow.allowed:
+                        self._would_refuse = shadow.reason
                 if retry:
                     # The same message or transfer again, after a lost answer: it costs nothing more.
                     return

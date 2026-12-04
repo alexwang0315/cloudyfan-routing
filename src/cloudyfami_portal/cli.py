@@ -274,7 +274,7 @@ def cmd_clients(args):
     return 0
 
 
-REASON_TEXT = {'phase_one_open': '第一階段全開', 'research': '研究模式', 'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
+REASON_TEXT = {'same_family': '同一家族', 'bonded': '紐帶家族', 'phase_one_open': '第一階段全開', 'research': '研究模式', 'same_household': '同一戶', 'service': '平台服務', 'mutual': '雙方都同意'}
 
 
 def cmd_contacts(args):

@@ -323,6 +323,15 @@ def test_keys_from_the_command_line_show_pin_rotate_and_trust(portal, tmp_path):
 
     rotated = json_lines(cli(portal, '甲', 'keys rotate', '--json', *here).stdout)[0]
     assert rotated['fingerprint'] != made['fingerprint']
+    # 甲 vouched for the new key with its own signing key, so 乙 takes it (ADR 0045).
+    assert cli(portal, '乙', 'send', '甲', '自己背書過', '--wait-ack', '0', *here).returncode == 0
+
+    # A key changed with nobody vouching for it still needs the fingerprint compared.
+    from cloudyfami_portal.keys import KeyStore
+    keys = KeyStore(tmp_path, '甲')
+    keys.rotate()
+    portal.registry.keys.put('甲', keys.public_key)
+    rotated = {'fingerprint': keys.fingerprint}
     refused = cli(portal, '乙', 'send', '甲', '金鑰換了嗎', '--wait-ack', '0', *here)
     assert refused.returncode == 2 and 'keys trust 甲' in refused.stderr
     assert cli(portal, '乙', 'keys trust', '甲', *here).returncode == 2

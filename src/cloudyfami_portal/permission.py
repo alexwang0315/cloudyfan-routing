@@ -32,6 +32,8 @@ RESEARCH = 'research'
 RESEARCH_BOUNDARY = 'research_boundary'
 DISABLED = 'disabled'
 PHASE_ONE_OPEN = 'phase_one_open'
+SAME_FAMILY = 'same_family'
+BONDED = 'bonded'
 I_ASKED = 'i_asked'
 ASKED_ME = 'asked_me'
 
@@ -45,10 +47,13 @@ class Party:
     service: bool = False
     hca: bool = False
     research: bool = False
+    family: str | None = None              # ADR 0045
+    bonded: frozenset = frozenset()        # families bonded with this one's family, as the registry knows them
 
     def to_json(self):
-        return {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service,
+        data = {'name': self.name, 'customer': self.customer, 'external': self.external, 'service': self.service,
                 'hca': self.hca, 'research': self.research}
+        return {**data, 'family': self.family} if self.family is not None else data
 
     @classmethod
     def from_json(cls, data):
@@ -61,7 +66,10 @@ class Party:
         research = data.get('research', False)
         if not all(isinstance(value, bool) for value in (data['external'], data['service'], data['hca'], research)):
             raise TypeError('external, service, hca and research must be true or false')
-        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'], research)
+        family = data.get('family')   # a portal from before ADR 0045 sends none
+        if family is not None:
+            check_name('family', family)
+        return cls(data['name'], data['customer'], data['external'], data['service'], data['hca'], research, family)
 
 
 @dataclass(frozen=True)
@@ -108,6 +116,10 @@ def _phase_two(sender, recipient, consents, kind):
     if s.external or r.external:
         agent = s.name if s.external else r.name
         return Verdict(False, EXTERNAL, f'{agent} 是外部代理，目前只能和自己同一戶的成員互傳訊息')
+    if s.family is not None and s.family == r.family:
+        return Verdict(True, SAME_FAMILY, '同一家族，可以互傳')
+    if s.family is not None and r.family is not None and (r.family in s.bonded or s.family in r.bonded):
+        return Verdict(True, BONDED, '兩個家族有紐帶，可以互傳')
     missing = [granter for granter, peer in ((s.name, r.name), (r.name, s.name)) if (granter, peer) not in consents]
     if not missing:
         return Verdict(True, MUTUAL, '雙方都同意了，可以互傳')
@@ -133,6 +145,8 @@ RELATION_TEXT = {
     PHASE_ONE_OPEN: '第一階段全開，可以互傳',
     RESEARCH: '研究模式，彼此全開',
     SAME_HOUSEHOLD: '同一戶，本來就能互傳',
+    SAME_FAMILY: '同一家族，本來就能互傳',
+    BONDED: '兩個家族有紐帶，可以互傳',
     SERVICE: '平台服務，本來就能互傳',
     MUTUAL: '雙方都同意了，可以互傳',
     I_ASKED: '你已同意，等對方也同意後就能互傳',

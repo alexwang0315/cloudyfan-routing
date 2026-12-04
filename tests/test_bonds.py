@@ -82,3 +82,47 @@ def test_the_operator_sees_every_bond_and_can_break_one(portal):
     finally:
         console.shutdown()
     assert api(portal, '王先生', 'GET', '/v1/family')['bonded'] == []
+
+
+def test_with_phase_one_closed_a_family_and_its_bonds_may_message_each_other(portal):
+    portal.registry.set_phase_one_open(False)
+    assert portal.registry.permission('王先生', '王媽媽').reason == 'same_household'
+    portal.token('王阿公', customer='王老家')   # another household of the same family
+    portal.registry.place('王阿公', family='王家族')
+    assert portal.registry.permission('王先生', '王阿公').reason == 'same_family'
+    assert portal.registry.permission('王先生', '林爸爸').reason == 'no_consent'
+    asked = api(portal, '王先生', 'POST', '/v1/bonds', {'with': '林小姐'})
+    api(portal, '林小姐', 'POST', f'/v1/bonds/{asked["id"]}/accept')
+    assert portal.registry.permission('王阿公', '林爸爸').reason == 'bonded'
+    assert portal.registry.permission('王阿公', '陳一').reason == 'no_consent'
+    api(portal, '王先生', 'DELETE', f'/v1/bonds/{asked["id"]}')
+    assert portal.registry.permission('王阿公', '林爸爸').reason == 'no_consent'
+
+
+def test_with_phase_one_open_what_the_family_rules_would_refuse_is_logged_not_blocked(tmp_path):
+    import json
+
+    from cloudyfami_portal.http_link import AccessLog
+
+    db = tmp_path / 'portal.sqlite3'
+    relay, accounts = Relay(db), Accounts(db, state_dir=tmp_path / 'state')
+    log = AccessLog(tmp_path / 'access.log')
+    link = HttpLink(relay, registry=accounts.registry, access_log=log).start()
+    accounts.url = link.url
+    try:
+        accounts.registry.set_phase_one_open(True)
+        accounts.registry.add_family('王家族')
+        for name, household in (('王先生', '王家'), ('王阿公', '王老家')):
+            accounts.token(name, customer=household)
+            accounts.registry.place(name, family='王家族')
+        accounts.token('路人', customer='路人家')
+        accounts.client('王先生').send('王阿公', '同家族')
+        accounts.client('王先生').send('路人', '別家族')
+        rows = [json.loads(line) for line in (tmp_path / 'access.log').read_text(encoding='utf-8').splitlines()]
+        sends = [row for row in rows if row['path'] == '/v1/messages' and row['status'] == 200]
+        assert [row.get('would_refuse') for row in sends[-2:]] == [None, 'no_consent']
+    finally:
+        link.stop()
+        relay.close()
+        log.close()
+        accounts.close()

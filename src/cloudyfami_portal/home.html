@@ -852,10 +852,9 @@ function questionCard(ask, at, entry = null) {
   } else if (open()) note(status, until ? `請在 ${until} 前回答` : '');
   else close('這一題已經過期了，不用回答。');
   cards.set(`ask-${ask.question}`, card);
-  place(card);
+  $('#answers').prepend(card);  // with everything else from HCA; 訊息 is only family talking (2026-12-04)
   if (entry) return kept;
-  bump();
-  banner(`${HCA} 有一題想問你，在「訊息」頁。`, 'ok', 8000);
+  banner(`${HCA} 有一題想問你，在「問問題」頁。`, 'ok', 8000);
   return kept;
 }
 async function lateHca(sender, plainBytes, at, id) {

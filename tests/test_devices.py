@@ -51,6 +51,7 @@ def pair(portal, tmp_path, name='爸爸', label='爸爸的電腦'):
     moved = pairing.step()
     assert moved == ('compare', approval.digits())
     pairing.confirm()
+    approval.confirm()
     approval.approve()
     _, joined_as, token, private_key, retired, pins = pairing.step()
     keys = KeyStore(tmp_path / f'new-{label}', joined_as)
@@ -78,11 +79,12 @@ def test_a_pairing_is_used_once_and_only_by_its_secret(portal, tmp_path):
     approval = joining.Approval.begin(portal.client('爸爸'), pairing.code)
     with pytest.raises(DeviceRefused, match='另一台裝置'):
         joining.Approval.begin(portal.client('爸爸'), pairing.code)
-    with pytest.raises(DeviceRefused, match='還沒完成比對'):
+    with pytest.raises(ValueError, match='還沒經本人確認'):
         approval.approve()
     pairing.step()
     approval.digits()
     pairing.confirm()
+    approval.confirm()
     approval.approve()
     with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
         approval.approve()
@@ -106,6 +108,7 @@ def test_the_new_device_opens_nothing_before_the_person_confirms_the_digits(port
     approval = joining.Approval.begin(portal.client('爸爸'), pairing.code)
     pairing.step()
     approval.digits()
+    approval.confirm()
     approval.approve()   # what a platform could do on its own: send a bundle the person never confirmed
     with pytest.raises(ValueError, match='確認比對碼之前'):
         pairing.step()

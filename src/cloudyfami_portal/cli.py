@@ -394,6 +394,7 @@ def cmd_approve(args):
     if input('新裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower() != 'y':
         print('沒有同意，什麼都沒交出去。數字不一樣時，可能有人從中竄改，請在新裝置上重新開始。', file=sys.stderr)
         return 1
+    approval.confirm()
     approval.approve()
     print(f'已同意，「{approval.label}」可以用了。', file=sys.stderr)
     return 0

@@ -61,13 +61,14 @@ class Pairing:
             if reply.get('approver_key') and self.approver_key is None:
                 # Fix the other device's key and random, and so the digits, before this device's random goes
                 # out: once the platform has seen it, no other key or random may be taken.
-                self.approver_key = _exact(reply['approver_key'], 32)
+                approver_key = _exact(reply['approver_key'], 32)
                 approver_random = _exact(reply['approver_random'], RANDOM_BYTES)
-                self.digits = sas(public(self.private), self.approver_key, self.random, approver_random)
+                self.approver_key = approver_key
+                self.digits = sas(public(self.private), approver_key, self.random, approver_random)
                 try:
                     _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/reveal',
                                                {'secret': self.secret, 'new_random': _b64(self.random)})
-                except PortalError as error:
+                except Exception as error:
                     self.failed = f'配對在比對途中出錯（{error}），這次配對作廢；請重新開始'
                     raise ValueError(self.failed) from error
                 return 'compare', self.digits
@@ -139,6 +140,8 @@ class Approval:
     commitment: bytes
     private: X25519PrivateKey
     random: bytes
+    shown: str | None = None
+    confirmed: bool = False
 
     @classmethod
     def begin(cls, client, code):
@@ -158,12 +161,21 @@ class Approval:
             if info.get('new_random'):
                 new_random = _exact(info['new_random'], RANDOM_BYTES)
                 check_revealed(self.pairing_key, self.commitment, new_random)
-                return sas(self.pairing_key, public(self.private), new_random, self.random)
+                self.shown = sas(self.pairing_key, public(self.private), new_random, self.random)
+                return self.shown
             sleep(poll)
         raise TimeoutError('新裝置沒有回應，請在新裝置上重新開始')
 
+    def confirm(self):
+        """The person said the new device shows the same digits."""
+        if self.shown is None:
+            raise ValueError('there are no digits to confirm yet')
+        self.confirmed = True
+
     def approve(self):
-        """Hand this person's keys to the new device. Only after the person said the digits match."""
+        """Hand this person's keys to the new device, after `confirm`."""
+        if not self.confirmed:
+            raise ValueError('比對碼還沒經本人確認，不能交出金鑰')
         retired, pins = self.client.keys.handover()
         bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, self.client.keys.private_key(),
                              retired=retired, pins=pins)

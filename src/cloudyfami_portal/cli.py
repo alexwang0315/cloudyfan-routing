@@ -374,9 +374,9 @@ def cmd_pair(args):
         print(f'比對碼 {digits}', flush=True)
         return input('另一台裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower() == 'y'
 
-    name, token, private_key, retired, pins = pairing.wait(same)
+    name, token, private_key, retired, pins, sign_key, signers = pairing.wait(same)
     path = _save_token(args, name, token)
-    KeyStore(state_folder(args), name).install(private_key, retired, pins)
+    KeyStore(state_folder(args), name).install(private_key, retired, pins, sign_key=sign_key, signers=signers)
     print(f'這台裝置已登入為 {name}，金鑰已交接。登入碼存在 {path}，之後用 --name {name} --token-file {path}。')
     return 0
 
@@ -397,6 +397,15 @@ def cmd_approve(args):
     approval.confirm()
     approval.approve()
     print(f'已同意，「{approval.label}」可以用了。', file=sys.stderr)
+    return 0
+
+
+def cmd_endorse(args):
+    """Vouch for a family member's new key, after comparing the fingerprint their new device shows."""
+    client = _sealing_client(args)
+    client.endorse(args.name_to_endorse, args.fingerprint)
+    print(f'已替 {args.name_to_endorse} 的新金鑰背書。認得你的人會自動接受它，畫面標示「由家人 {client.name} 確認」。',
+          file=sys.stderr)
     return 0
 
 
@@ -440,7 +449,8 @@ def cmd_keys(args):
     else:
         keys.rotate()
         client.publish_key()
-        done = '換了新金鑰並登記；舊金鑰留著，換之前寄來的訊息照樣打得開'
+        client.endorse(name)   # vouched for with this person's own signing key, so peers take it (ADR 0045)
+        done = '換了新金鑰並登記，用自己原本的簽章金鑰背書；舊金鑰留著，換之前寄來的訊息照樣打得開'
     _print(args, {'name': name, 'fingerprint': keys.fingerprint}, f'{name} {done}。指紋：{keys.fingerprint}')
     return 0
 
@@ -946,6 +956,11 @@ def build_parser():
     approve = commands.add_parser('approve', help="approve a new device's pairing code and hand it your keys")
     _client_options(approve)
     approve.add_argument('code', help='the 6-digit code the new device shows')
+    endorse = commands.add_parser('endorse', help="vouch for a family member's new key after comparing its "
+                                                  'fingerprint in person (ADR 0045)')
+    _client_options(endorse)
+    endorse.add_argument('name_to_endorse', metavar='NAME', help='the family member whose new key this is')
+    endorse.add_argument('--fingerprint', required=True, help='the fingerprint their new device shows (keys show)')
     redeem = commands.add_parser('redeem', help='sign this device in with an invite code from Cloudyfami')
     redeem.add_argument('code')
     redeem.add_argument('--url', help='the platform URL')
@@ -1048,7 +1063,7 @@ def build_parser():
 COMMANDS = {'demo': cmd_demo, 'serve': cmd_serve, 'console': cmd_console, 'send': cmd_send, 'send-file': cmd_send_file,
             'listen': cmd_listen, 'status': cmd_status, 'log': cmd_log, 'clients': cmd_clients, 'mcp': cmd_mcp,
             'ask': cmd_ask, 'admin': cmd_admin, 'operator': cmd_operator, 'home': cmd_home, 'keys': cmd_keys, 'contacts': cmd_contacts,
-            'devices': cmd_devices, 'pair': cmd_pair, 'approve': cmd_approve, 'redeem': cmd_redeem}
+            'devices': cmd_devices, 'pair': cmd_pair, 'endorse': cmd_endorse, 'approve': cmd_approve, 'redeem': cmd_redeem}
 
 
 def main(argv=None):

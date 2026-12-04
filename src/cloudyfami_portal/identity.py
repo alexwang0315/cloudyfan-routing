@@ -27,6 +27,7 @@ The relay knows nothing about them.
 import base64
 import dataclasses
 import hashlib
+import json
 import secrets
 import sqlite3
 import threading
@@ -100,6 +101,19 @@ CREATE TABLE IF NOT EXISTS public_keys (
     name TEXT PRIMARY KEY,
     public_key BLOB NOT NULL,
     updated_at REAL NOT NULL
+)
+'''
+# ADR 0045: each person's signing key, and who vouched for which key.
+_KEY_COLUMNS = {'sign_key': 'BLOB'}
+_ENDORSEMENTS_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS endorsements (
+    subject TEXT NOT NULL,
+    box_key BLOB NOT NULL,
+    kind TEXT NOT NULL,
+    by TEXT NOT NULL,
+    record TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (subject, box_key, kind, by)
 )
 '''
 
@@ -212,6 +226,18 @@ class Registry:
         with self._lock:
             row = self._db.execute("SELECT value FROM settings WHERE key = 'phase_one_open'").fetchone()
         return row is not None and row['value'] == '1'
+
+    @property
+    def operator_sign_key(self):
+        """The operator's signing public key (ADR 0045), or None before the operator console made one."""
+        with self._lock:
+            row = self._db.execute("SELECT value FROM settings WHERE key = 'operator_sign_key'").fetchone()
+        return bytes.fromhex(row['value']) if row else None
+
+    def set_operator_sign_key(self, public_key):
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('operator_sign_key', ?)",
+                             (public_key.hex(),))
 
     def set_phase_one_open(self, on):
         with self._lock:
@@ -578,10 +604,12 @@ class PublishedKey:
     name: str
     public_key: bytes
     updated_at: float
+    sign_key: bytes | None = None
 
     def to_json(self):
         return {'name': self.name, 'public_key': base64.b64encode(self.public_key).decode('ascii'),
-                'fingerprint': display_fingerprint(self.public_key), 'updated_at': self.updated_at}
+                'fingerprint': display_fingerprint(self.public_key), 'updated_at': self.updated_at,
+                'sign_key': base64.b64encode(self.sign_key).decode('ascii') if self.sign_key else None}
 
 
 class KeyDirectory:
@@ -591,17 +619,38 @@ class KeyDirectory:
         self._db, self._lock, self._clock = db, lock, clock
         with lock:
             db.execute(_KEYS_SCHEMA)
+            _add_columns(db, 'public_keys', _KEY_COLUMNS)
+            db.execute(_ENDORSEMENTS_SCHEMA)
 
-    def put(self, name, public_key):
+    def put(self, name, public_key, sign_key=None):
+        """Publish a client's key, and its signing key when given (a client from before ADR 0045 has none)."""
         check_name('name', name)
         if not isinstance(public_key, bytes) or len(public_key) != KEY_BYTES:
             raise RegistryError(f'a public key is {KEY_BYTES} raw bytes')
+        if sign_key is not None and (not isinstance(sign_key, bytes) or len(sign_key) != KEY_BYTES):
+            raise RegistryError(f'a signing key is {KEY_BYTES} raw bytes')
         with self._lock:
             self._db.execute(
                 'INSERT INTO public_keys (name, public_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (name)'
                 ' DO UPDATE SET public_key = excluded.public_key, updated_at = excluded.updated_at'
                 ' WHERE public_key != excluded.public_key', (name, public_key, self._clock()))
+            if sign_key is not None:
+                self._db.execute('UPDATE public_keys SET sign_key = ? WHERE name = ?', (sign_key, name))
         return self.get(name)
+
+    def endorse(self, endorsement):
+        """Keep an endorsement (see `endorsement`); the same one again replaces it."""
+        with self._lock:
+            self._db.execute(
+                'INSERT OR REPLACE INTO endorsements (subject, box_key, kind, by, record, created_at)'
+                ' VALUES (?, ?, ?, ?, ?, ?)', (endorsement.subject, endorsement.box_key, endorsement.kind,
+                                               endorsement.by, json.dumps(endorsement.to_json()), self._clock()))
+
+    def endorsements(self, subject, box_key):
+        with self._lock:
+            rows = self._db.execute('SELECT record FROM endorsements WHERE subject = ? AND box_key = ?'
+                                    ' ORDER BY created_at', (subject, box_key)).fetchall()
+        return [json.loads(row['record']) for row in rows]
 
     def get(self, name):
         with self._lock:
@@ -620,7 +669,8 @@ def _cloud_party(row):
 
 
 def _published(row):
-    return PublishedKey(row['name'], bytes(row['public_key']), row['updated_at'])
+    return PublishedKey(row['name'], bytes(row['public_key']), row['updated_at'],
+                        bytes(row['sign_key']) if row['sign_key'] else None)
 
 
 class Action(Enum):

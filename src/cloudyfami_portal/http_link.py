@@ -18,13 +18,14 @@ from urllib import error, parse, request
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
 from .devices import COMMITMENT_BYTES, PAIRING_KEY_BYTES, RANDOM_BYTES, DeviceError
+from .endorsement import Endorsement, EndorsementError
 from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError, Role
-from .keys import KeyChanged, NoKey, UnknownPeer
+from .keys import FingerprintMismatch, KeyChanged, NoKey, UnknownPeer
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .quota import QuotaExceeded, RateLimiter, check_message_size
 from .relay import Conflict, NotFound, State
-from .sealing import CHUNK, SealError, open_chunk, open_sealed, seal, seal_chunk
+from .sealing import CHUNK, SealError, display_fingerprint, open_chunk, open_sealed, seal, seal_chunk
 from .transfer import (
     DEFAULT_CHUNK,
     SEALED_CHUNK_MAX,
@@ -316,6 +317,30 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     raise
                 self._lost(*claimed)
 
+        def _endorse(self, endorser, subject):
+            """Keep an endorsement of `subject`'s current keys (ADR 0045): by the person themselves, or by a
+            member of their family. The signature is checked against the endorser's published signing key,
+            so a client cannot file one in someone else's name; clients check it again themselves."""
+            try:
+                endorsement = Endorsement.from_json(self._json())
+            except EndorsementError as error:
+                raise BadRequest(str(error)) from error
+            target = registry.get(subject)
+            published = registry.keys.get(subject)
+            if target is None or published is None:
+                raise NotFound(f'{subject} has not published a key here')
+            kind = 'self' if endorser.name == subject else 'member'
+            if kind == 'member' and (endorser.family is None or endorser.family != target.family):
+                raise NotAllowed(f'只有 {subject} 本人或同一家族的成員能替他的新金鑰背書')
+            if (endorsement.subject, endorsement.by, endorsement.kind) != (subject, endorser.name, kind) \
+                    or endorsement.box_key != published.public_key:
+                raise BadRequest('背書的對象、背書人或金鑰和平台上的不符')
+            own = registry.keys.get(endorser.name)
+            if own is None or own.sign_key is None or not endorsement.verify(own.sign_key):
+                raise BadRequest('簽章和背書人登記的簽章金鑰對不上')
+            registry.keys.endorse(endorsement)
+            return {'endorsed': subject, 'kind': kind}
+
         def _own_device(self, recipient):
             """The device id when a client collects its own messages from one of its devices (ADR 0045):
             each device gets its own copy. None when a base collects for a client homed at it."""
@@ -437,14 +462,22 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                                  'transfers': transfers.list() if transfers else []}
                 case 'PUT', ['v1', 'keys', name]:
                     allow(Action.PUBLISH_KEY, name)
-                    return 200, registry.keys.put(name, _public_key(self._json())).to_json()
+                    data = self._json()
+                    sign_key = _b64(data, 'sign_key', 32) if data.get('sign_key') else None
+                    return 200, registry.keys.put(name, _public_key(data), sign_key).to_json()
+                case 'POST', ['v1', 'keys', name, 'endorsements']:
+                    return 200, self._endorse(client(), name)
+                case 'GET', ['v1', 'operator-key']:
+                    key = registry.operator_sign_key
+                    return 200, {'sign_key': base64.b64encode(key).decode('ascii') if key else None}
                 case 'GET', ['v1', 'keys', name]:
                     allow(Action.READ_KEY)
                     published = registry.keys.get(name)
                     if published is None:
                         raise NotFound(f'{name} has not published a key here')
                     party = registry.party(name)
-                    record = {**published.to_json(), 'hca': bool(party and party.hca)}
+                    record = {**published.to_json(), 'hca': bool(party and party.hca),
+                              'endorsements': registry.keys.endorsements(name, published.public_key)}
                     return 200, {**record, 'phase_one_open': True} if registry.phase_one_open else record
                 case 'GET', ['v1', 'keys']:
                     allow(Action.LIST_KEYS)
@@ -618,6 +651,7 @@ _ERROR_CODES = {'device': DeviceRefused, 'storage_full': StorageFullError, 'chun
 
 DEFAULT_RETRY_DELAYS = (0.5, 1.0, 2.0)
 log = logging.getLogger(__name__)
+OPERATOR_SIGNER = '@operator'   # where a client keeps the operator's signing key among its signers
 
 
 def _verified_chunks(info, partial, whole):
@@ -673,6 +707,7 @@ class PortalClient:
         self.keep_receipts = False
         self.refused = deque(maxlen=100)
         self._peer_keys = {}
+        self.endorsed = {}   # peer -> how its new key was vouched for, to show the person (ADR 0045)
         # peer -> (held to the HCA rules, monotonic time looked up), looked up again after
         # hca_recheck_seconds, so a peer flagged later, or phase one open switched (#129), counts
         # without a restart. Only phase one open lets an HCA off the rules.
@@ -737,9 +772,64 @@ class PortalClient:
     def publish_key(self, public_key=None):
         """Put this client's public key in the directory at its home, where others look it up.
 
-        A base passes `public_key` to publish the key a client homed at it published there."""
-        public_key = base64.b64encode(public_key or self._keys().public_key).decode('ascii')
-        self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', {'public_key': public_key})
+        A base passes `public_key` to publish the key a client homed at it published there. A client
+        publishes its signing key with it (ADR 0045)."""
+        payload = {'public_key': base64.b64encode(public_key or self._keys().public_key).decode('ascii')}
+        if public_key is None:
+            payload['sign_key'] = base64.b64encode(self._keys().sign_public).decode('ascii')
+        self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', payload)
+
+    def endorse(self, subject, fingerprint=None):
+        """Vouch for `subject`'s current keys with this client's signing key (ADR 0045). For a family
+        member, `fingerprint` is the one their new device shows, compared in person; for this client's own
+        new key, after `keys rotate`, none is needed."""
+        record = self._directory_record(subject)
+        box_key = base64.b64decode(record['public_key'])
+        if subject != self.name and (fingerprint is None or ''.join(fingerprint.split()).lower()
+                                     != ''.join(display_fingerprint(box_key).split()).lower()):
+            raise FingerprintMismatch(f'平台上 {subject} 的金鑰指紋是 {display_fingerprint(box_key)}，'
+                                      f'和你核對的不一樣；沒有背書')
+        sign_key = base64.b64decode(record['sign_key']) if record.get('sign_key') else None
+        kind = 'self' if subject == self.name else 'member'
+        endorsement = Endorsement.make(self._keys().signing_key, subject, box_key, sign_key, int(time.time()), kind,
+                                       self.name)
+        return self._call('POST', f'/v1/keys/{parse.quote(subject, safe="")}/endorsements', endorsement.to_json())
+
+    def _take_endorsed(self, peer, record):
+        """`peer`'s key changed. Take the new one if someone this client knows by signing key vouched for
+        it; returns how it was vouched for, or None."""
+        box_key = base64.b64decode(record['public_key'])
+        signers = self._keys().signers()
+        for data in record.get('endorsements') or []:
+            try:
+                endorsement = Endorsement.from_json(data)
+            except EndorsementError:
+                continue
+            if endorsement.subject != peer or endorsement.box_key != box_key:
+                continue
+            if endorsement.kind == 'operator':
+                signer = self._operator_key()
+            else:
+                vouching = peer if endorsement.kind == 'self' else endorsement.by
+                signer = bytes.fromhex(signers[vouching]) if vouching in signers else None
+            if signer is not None and endorsement.verify(signer):
+                self._keys().accept(peer, box_key, endorsement.sign_key)
+                self.endorsed[peer] = endorsement.label()
+                log.info('took the new key of %s: %s', peer, endorsement.label())
+                return endorsement.label()
+        return None
+
+    def _operator_key(self):
+        """Cloudyfami's operator signing key, recorded the first time it is fetched (trusting the company)."""
+        known = self._keys().signers().get(OPERATOR_SIGNER)
+        if known:
+            return bytes.fromhex(known)
+        reply = self._call('GET', '/v1/operator-key')
+        if not reply.get('sign_key'):
+            return None
+        key = base64.b64decode(reply['sign_key'])
+        self._keys().pin_signer(OPERATOR_SIGNER, key)
+        return key
 
     def directory(self):
         """Every public key in the directory, by client name. Only bases and operators may ask."""
@@ -790,7 +880,13 @@ class PortalClient:
         if peer not in self._peer_keys:
             record = self._directory_record(peer)
             public_key = base64.b64decode(record['public_key'])
-            self._keys().pin(peer, public_key)
+            try:
+                self._keys().pin(peer, public_key)
+            except KeyChanged:
+                if self._take_endorsed(peer, record) is None:
+                    raise
+            if record.get('sign_key'):
+                self._keys().pin_signer(peer, base64.b64decode(record['sign_key']))
             self._peer_keys[peer] = public_key
             self._peer_is_hca[peer] = (_held_to_hca_rules(record), time.monotonic())
         return self._peer_keys[peer]

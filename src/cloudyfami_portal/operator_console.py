@@ -17,20 +17,25 @@ says the console has no client to ask with.
 """
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import parse
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 from . import hca_permissions
 from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
+from .endorsement import OPERATOR, Endorsement
 from .envelope import EnvelopeError
 from .http_link import PortalError
 from .identity import Registry, RegistryError, Role
 from .keys import KeyStoreError
-from .sealing import SealError
+from .sealing import SealError, display_fingerprint
 
 DEFAULT_PORT = 8792
 PAGE = Path(__file__).with_name('operator.html')
@@ -102,7 +107,21 @@ class Asker:
                 raise Refused(502, f'和 {hca} 往來時出錯：{error}。' + check) from error
 
 
-def act(registry, method, parts, data, asker=None):
+def operator_signing_key(db):
+    """The operator's signing key (ADR 0045), kept next to the database and made the first time; its public
+    half is written to the registry, where clients fetch it."""
+    path = Path(f'{db}.operator-sign-key')
+    try:
+        return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
+    except FileNotFoundError:
+        key = Ed25519PrivateKey.generate()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as target:
+            target.write(key.private_bytes_raw())
+        return key
+
+
+def act(registry, method, parts, data, asker=None, operator_key=None):
     """One request's work on the registry, or with an HCA through `asker`: (status, body)."""
     if parts[:2] == ['api', 'hca'] and len(parts) > 2 and asker is None:
         raise Refused(409, '營運主控台沒有設定自己的收發身分（--name 營運台），問不了 HCA')
@@ -157,6 +176,17 @@ def act(registry, method, parts, data, asker=None):
         case 'POST', ['api', 'people', name, 'devices', device_id, 'remove']:
             registry.devices.remove(name, device_id)
             return 200, {'name': name}
+        case 'POST', ['api', 'people', name, 'endorse'] if operator_key is not None:
+            published = registry.keys.get(name)
+            if published is None:
+                raise Refused(404, f'{name} 還沒有登記金鑰')
+            typed = ''.join(_text(data, 'fingerprint').split()).lower()
+            actual = display_fingerprint(published.public_key)
+            if typed != ''.join(actual.split()).lower():
+                raise Refused(409, f'{name} 現在的金鑰指紋是 {actual}，和本人唸的不一樣；沒有背書')
+            registry.keys.endorse(Endorsement.make(operator_key, name, published.public_key, published.sign_key,
+                                                   int(time.time()), 'operator', OPERATOR))
+            return 200, {'name': name, 'fingerprint': actual}
         case 'POST', ['api', 'people', name, 'invite']:
             seconds = FAMILY_INVITE_SECONDS if data.get('long') is True else INVITE_SECONDS
             code, expires_at = registry.devices.invite(name, seconds=seconds)
@@ -167,6 +197,8 @@ def act(registry, method, parts, data, asker=None):
 class OperatorConsole:
     def __init__(self, db, port=DEFAULT_PORT, client=None):
         registry = Registry(db)
+        operator_key = operator_signing_key(db)
+        registry.set_operator_sign_key(operator_key.public_key().public_bytes_raw())
         asker = self.asker = Asker(client) if client is not None else None
         self.secret = secret = secrets.token_urlsafe(24)
         self.registry = registry
@@ -215,7 +247,7 @@ class OperatorConsole:
                         if not isinstance(data, dict):
                             raise Refused(400, '內容要是 JSON 物件')
                     parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
-                    status, body = act(registry, method, parts, data, asker)
+                    status, body = act(registry, method, parts, data, asker, operator_key)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
                 except (RegistryError, EnvelopeError, DeviceError) as error:

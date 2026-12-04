@@ -3,6 +3,12 @@
     <name>.key          the current private key, 32 raw bytes, readable only by this user
     <name>.old/         private keys retired by `rotate`, kept so messages sealed to them still open
     <name>.peers.json   peer name -> that peer's whole public key (hex), recorded the first time it is used
+    <name>.sign         this person's Ed25519 signing key (ADR 0045), shared by their devices like the key
+    <name>.signers.json peer name -> that peer's signing public key (hex), recorded the first time it is seen
+
+A signing key vouches for a new key (`endorsement`): the person's own when they replace their key, a
+family member's when all their devices are gone. A peer whose key changed is accepted again without a
+fingerprint read aloud when someone this client already knows by signing key vouched for the new one.
 
 Pinning is trust on first use: the first key the directory returns for a peer is believed. If it
 later returns a different one, nothing more is sent to or accepted from that peer until `trust`,
@@ -17,6 +23,7 @@ import time
 from pathlib import Path
 from urllib import parse
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from .sealing import KEY_BYTES, Pair, display_fingerprint, fingerprint, public_bytes
@@ -67,6 +74,14 @@ def _write_private(path, private_key):
     staging.replace(path)
 
 
+def _write_signing(path, key):
+    staging = path.with_name(path.name + '.tmp')
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as target:
+        target.write(key.private_bytes_raw())
+    staging.replace(path)
+
+
 def _read_private(path):
     return X25519PrivateKey.from_private_bytes(path.read_bytes())
 
@@ -79,6 +94,8 @@ class KeyStore:
         self._key = self.folder / f'{stem}.key'
         self._old = self.folder / f'{stem}.old'
         self._peers = self.folder / f'{stem}.peers.json'
+        self._sign = self.folder / f'{stem}.sign'
+        self._signers = self.folder / f'{stem}.signers.json'
         self._clock = clock
 
     @property
@@ -92,7 +109,7 @@ class KeyStore:
         self._make()
         return True
 
-    def install(self, private_key, retired=(), pins=None):
+    def install(self, private_key, retired=(), pins=None, *, sign_key=None, signers=None):
         """Use `private_key`, handed over from another of this client's devices (ADR 0045), with the retired
         keys that still open older messages and the peers' keys that device trusts. A different key held
         here before moves to `<name>.old/`, so messages sealed to it still open. A peer already pinned here
@@ -111,6 +128,10 @@ class KeyStore:
         if pins:
             known = self._pins()
             self._save_pins({**{peer: key for peer, key in pins.items()}, **known})
+        if sign_key is not None:
+            _write_signing(self._sign, sign_key)
+        if signers:
+            self._save(self._signers, {**signers, **self._load(self._signers)})
 
     def handover(self):
         """What a new device of this client gets besides the current key: retired keys still kept, as
@@ -122,6 +143,53 @@ class KeyStore:
                 if at.isdigit() and int(at) + OLD_KEY_SECONDS >= now:
                     retired.append((int(at), _read_private(path)))
         return retired, self._pins()
+
+    # ----- signing (ADR 0045)
+
+    @property
+    def signing_key(self):
+        """This person's signing key, made the first time it is asked for."""
+        try:
+            return Ed25519PrivateKey.from_private_bytes(self._sign.read_bytes())
+        except FileNotFoundError:
+            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key = Ed25519PrivateKey.generate()
+            _write_signing(self._sign, key)
+            return key
+
+    @property
+    def sign_public(self):
+        return self.signing_key.public_key().public_bytes_raw()
+
+    def signers(self):
+        """peer -> signing public key (hex) of every peer known by signing key."""
+        return self._load(self._signers)
+
+    def pin_signer(self, peer, sign_public):
+        """Record `peer`'s signing key the first time it is seen. True if it is the one recorded."""
+        known = self._load(self._signers)
+        if peer not in known:
+            self._save(self._signers, {**known, peer: sign_public.hex()})
+            return True
+        return known[peer] == sign_public.hex()
+
+    def accept(self, peer, public_key, sign_public):
+        """Take `peer`'s new keys, vouched for by someone this client trusts (see `endorsement`)."""
+        self._save_pins({**self._pins(), peer: public_key.hex()})
+        if sign_public is not None:
+            self._save(self._signers, {**self._load(self._signers), peer: sign_public.hex()})
+
+    def _load(self, path):
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return {}
+
+    def _save(self, path, data):
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staging = path.with_name(path.name + '.tmp')
+        staging.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True), encoding='utf-8')
+        staging.replace(path)
 
     def private_key(self):
         """The current private key, to hand to another of this client's devices by pairing."""

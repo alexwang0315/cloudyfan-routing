@@ -55,9 +55,9 @@ def pair(portal, tmp_path, name='爸爸', label='爸爸的電腦'):
     pairing.confirm()
     approval.confirm()
     approval.approve()
-    _, joined_as, token, private_key, retired, pins = pairing.step()
+    _, joined_as, token, private_key, retired, pins, sign_key, signers = pairing.step()
     keys = KeyStore(tmp_path / f'new-{label}', joined_as)
-    keys.install(private_key, retired, pins)
+    keys.install(private_key, retired, pins, sign_key=sign_key, signers=signers)
     return PortalClient(portal.url, joined_as, token=token, keys=keys)
 
 
@@ -310,8 +310,10 @@ def test_the_bundle_opens_only_with_its_pairing_and_matches_the_vector():
     new_random, approver_random = bytes.fromhex(VECTOR['new_random']), bytes.fromhex(VECTOR['approver_random'])
     bundle = seal_bundle(approver_private, public(pairing_private), VECTOR['code'], VECTOR['name'], box,
                          nonce=bytes.fromhex(VECTOR['nonce']))
-    name, opened, retired, pins = open_bundle(pairing_private, public(approver_private), VECTOR['code'], bundle)
-    assert name == '爸爸' and opened.private_bytes_raw() == box.private_bytes_raw() and (retired, pins) == ([], {})
+    name, opened, retired, pins, sign_key, signers = open_bundle(pairing_private, public(approver_private),
+                                                                 VECTOR['code'], bundle)
+    assert name == '爸爸' and opened.private_bytes_raw() == box.private_bytes_raw()
+    assert (retired, pins, sign_key, signers) == ([], {}, None, {})
     assert (commit(public(pairing_private), new_random).hex(),
             sas(public(pairing_private), public(approver_private), new_random, approver_random), bundle.hex()) == (
         VECTOR['commitment'], VECTOR['digits'], VECTOR['bundle'])

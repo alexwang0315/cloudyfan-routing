@@ -20,7 +20,9 @@ that swapped either key gets one try at making the digits match: about one in a 
     bundle   = nonce (12) | AES-256-GCM(key, nonce, plaintext, aad = INFO)
     plaintext = JSON {"name": ..., "box_key": base64 of the raw 32-byte X25519 private key,
                       "retired": [{"at": seconds, "key": base64}]?,   keys still opening older messages
-                      "pins": {peer: hex of the peer's public key}?}   keys this person already trusts
+                      "pins": {peer: hex of the peer's public key}?,   keys this person already trusts
+                      "sign_key": base64 of the Ed25519 signing key?,   (see `endorsement`)
+                      "signers": {peer: hex of the peer's signing key}?}
 
 What each side must do (client.js too), or the platform gets the keys:
 - The approving device checks the revealed random against the commitment (`check_revealed`) before it
@@ -41,6 +43,7 @@ import os
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -95,7 +98,8 @@ def _b64(raw):
     return base64.b64encode(raw).decode('ascii')
 
 
-def seal_bundle(approver_private, pairing_key, code, name, box_private, *, retired=(), pins=None, nonce=None):
+def seal_bundle(approver_private, pairing_key, code, name, box_private, *, retired=(), pins=None, sign_key=None,
+                signers=None, nonce=None):
     """The approving device's side: seal the person's keys to the new device. `retired` holds (time,
     private key) pairs that still open older messages; `pins` the peers' keys this person trusts."""
     if not isinstance(pairing_key, bytes) or len(pairing_key) != KEY_BYTES:
@@ -107,12 +111,17 @@ def seal_bundle(approver_private, pairing_key, code, name, box_private, *, retir
         content['retired'] = [{'at': int(at), 'key': _b64(key.private_bytes_raw())} for at, key in retired]
     if pins:
         content['pins'] = dict(pins)
+    if sign_key is not None:
+        content['sign_key'] = _b64(sign_key.private_bytes_raw())
+    if signers:
+        content['signers'] = dict(signers)
     plaintext = json.dumps(content, ensure_ascii=False).encode('utf-8')
     return nonce + AESGCM(_key(shared, code, public(approver_private), pairing_key)).encrypt(nonce, plaintext, INFO)
 
 
 def open_bundle(pairing_private, approver_key, code, bundle):
-    """The new device's side: returns (name, X25519 private key, retired [(time, key)], pins {peer: hex})."""
+    """The new device's side: returns (name, X25519 private key, retired [(time, key)], pins {peer: hex},
+    Ed25519 signing key or None, signers {peer: hex})."""
     if not isinstance(bundle, bytes) or len(bundle) <= NONCE_BYTES + 16:
         raise PairingError('the bundle is too short')
     shared = _exchange(pairing_private, approver_key)
@@ -124,6 +133,10 @@ def open_bundle(pairing_private, approver_key, code, bundle):
                    for item in data.get('retired', [])]
         pins = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('pins', {}).items()
                 if isinstance(key, str) and len(key) in PIN_LENGTHS}
-        return data['name'], X25519PrivateKey.from_private_bytes(base64.b64decode(data['box_key'])), retired, pins
+        sign_key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(data['sign_key'])) if data.get('sign_key') else None
+        signers = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('signers', {}).items()
+                   if isinstance(key, str) and len(key) == 64}
+        return (data['name'], X25519PrivateKey.from_private_bytes(base64.b64decode(data['box_key'])), retired, pins,
+                sign_key, signers)
     except (InvalidTag, ValueError, KeyError, TypeError, AttributeError) as error:
         raise PairingError('the bundle does not open with this pairing') from error

@@ -213,6 +213,7 @@ async function load() {
     if (person.role === 'client' && !person.home) {
       actions.append(el('button', { class: 'ghost', onclick: () => showDevices(person.name) }, `裝置（${person.devices}）`));
       actions.append(el('button', { class: 'ghost', onclick: () => invite(person.name) }, '邀請碼'));
+      if (person.key) actions.append(el('button', { class: 'ghost', onclick: () => endorse(person) }, '替新金鑰背書'));
     }
     const household = person.role !== 'client' || person.service ? '—'
       : person.household || el('span', { class: 'chip warn' }, '還沒分戶');
@@ -462,6 +463,14 @@ async function removeDevice(name, device) {
     await showDevices(name);
     await load();
   } catch (error) { note('#deviceNote', error.message, 'bad'); }
+}
+async function endorse(person) {
+  const typed = prompt(`${person.name} 的裝置都不在、換了新金鑰時才用（ADR 0045）。\n請本人唸出新裝置上顯示的金鑰指紋（32 個字），輸入在這裡；和平台上的一樣才背書。\n平台上現在是：${person.key}`);
+  if (!typed) return;
+  try {
+    await call('POST', `/api/people/${encodeURIComponent(person.name)}/endorse`, { fingerprint: typed });
+    note('#listNote', `已替 ${person.name} 的新金鑰背書。對方畫面會標示「由 Cloudyfami 營運端確認」。`, 'ok');
+  } catch (error) { note('#listNote', error.message, 'bad'); }
 }
 async function invite(name) {
   const long = confirm(`替 ${name} 發一組邀請碼。\n\n按「確定」：給家人轉交，72 小時有效。\n按「取消」：當面給本人，15 分鐘有效。`);

@@ -49,7 +49,7 @@ class Pairing:
 
     def step(self):
         """Move the pairing on. Returns None while waiting, ('compare', digits) once the digits can be shown,
-        or ('joined', name, token, private key, retired, pins) once approved, which happens once.
+        or ('joined', name, token, private key, retired, pins, signing key, signers) once approved, which happens once.
 
         A bundle is opened only after `confirm`. One that comes before is refused, and the device it brought
         is removed: the approving device cannot have sealed it before this device revealed its random, so
@@ -76,14 +76,14 @@ class Pairing:
         try:
             if not self.confirmed:
                 raise ValueError('金鑰包在你確認比對碼之前就送來了，這不是你的另一台裝置送的；什麼都沒收下，請重新開始')
-            name, private_key, retired, pins = open_bundle(self.private, self.approver_key, self.code,
-                                                           base64.b64decode(reply['bundle']))
+            name, private_key, retired, pins, sign_key, signers = open_bundle(
+                self.private, self.approver_key, self.code, base64.b64decode(reply['bundle']))
             if name != reply['name'] or name != self.name:
                 raise ValueError(f'交來的金鑰是 {name} 的，不是 {self.name} 的；什麼都沒收下')
         except (ValueError, PairingError):
             _forget(self.url, reply)
             raise
-        return 'joined', name, reply['token'], private_key, retired, pins
+        return 'joined', name, reply['token'], private_key, retired, pins, sign_key, signers
 
     def wait(self, on_digits, *, poll=2.0, sleep=time.sleep, clock=time.time):
         """Follow the pairing until it is approved. `on_digits(digits)` shows the digits and returns
@@ -176,7 +176,8 @@ class Approval:
         """Hand this person's keys to the new device, after `confirm`."""
         if not self.confirmed:
             raise ValueError('比對碼還沒經本人確認，不能交出金鑰')
-        retired, pins = self.client.keys.handover()
-        bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, self.client.keys.private_key(),
-                             retired=retired, pins=pins)
+        keys = self.client.keys
+        retired, pins = keys.handover()
+        bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, keys.private_key(),
+                             retired=retired, pins=pins, sign_key=keys.signing_key, signers=keys.signers())
         return self.client._call('POST', f'/v1/pairings/{self.code}/approve', {'bundle': _b64(bundle)})

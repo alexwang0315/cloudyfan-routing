@@ -107,6 +107,16 @@ td button { padding: 3px 10px; font-size: 13px; }
     <div id="requestNote" class="note"></div>
   </section>
 
+  <section>
+    <h2>家族紐帶 <button id="bondsRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">兩個家族各有一位成員（例如一對夫妻）同意後，兩家互相聯絡、使用彼此的 HCA。建立的兩人隨時能斷開；這裡也能斷開，例如其中一人已經不在、或家庭提出要求。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>兩個家族</th><th>提出／同意</th><th>狀態</th><th>紀錄</th><th></th></tr></thead>
+      <tbody id="bondRows"></tbody>
+    </table></div>
+    <div id="bondNote" class="note"></div>
+  </section>
+
   <section id="deviceSection" hidden>
     <h2 id="deviceTitle"></h2>
     <div style="overflow-x:auto"><table>
@@ -518,6 +528,26 @@ async function rejectRequest(item) {
     await loadRequests();
   } catch (error) { note('#requestNote', error.message, 'bad'); }
 }
+const BOND_STATE = { asked: '等對方同意', bonded: '已連上', declined: '對方拒絕', broken: '已斷開' };
+const BOND_EVENT = { asked: '提出', accepted: '同意', declined: '拒絕', broken: '斷開' };
+async function loadBonds() {
+  let data;
+  try { data = await call('GET', '/api/bonds'); } catch (error) { note('#bondNote', error.message, 'bad'); return; }
+  $('#bondRows').replaceChildren(...(data.bonds.length ? data.bonds.map((bond) => el('tr', {},
+    el('td', {}, bond.families.join(' ⇄ ')), el('td', {}, `${bond.asked_by} → ${bond.invited}`),
+    el('td', {}, el('span', { class: `chip ${bond.state === 'bonded' ? 'ok' : bond.state === 'asked' ? 'warn' : ''}` }, BOND_STATE[bond.state] || bond.state)),
+    el('td', {}, ...bond.log.map((entry) => el('div', { class: 'muted' }, `${when(entry.at)} ${entry.by} ${BOND_EVENT[entry.event] || entry.event}`))),
+    el('td', {}, ['asked', 'bonded'].includes(bond.state)
+      ? el('button', { class: 'danger', onclick: () => breakBond(bond) }, '斷開') : null))) :
+    [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, '還沒有家族紐帶'))]));
+}
+async function breakBond(bond) {
+  if (!confirm(`斷開 ${bond.families.join(' 和 ')} 的紐帶？兩家立刻不能再靠這條紐帶互相聯絡或使用對方的 HCA。`)) return;
+  try { await call('POST', `/api/bonds/${encodeURIComponent(bond.id)}/break`); await loadBonds(); }
+  catch (error) { note('#bondNote', error.message, 'bad'); }
+}
+$('#bondsRefresh').addEventListener('click', loadBonds);
+loadBonds();
 $('#requestsRefresh').addEventListener('click', loadRequests);
 loadRequests();
 $('#addFamily').addEventListener('click', addFamily);

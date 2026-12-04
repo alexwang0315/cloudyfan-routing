@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib import error, parse, request
 
 from .acked import AckedIds
+from .bonds import BondError
 from .connectivity import Connectivity, Mode
 from .devices import COMMITMENT_BYTES, PAIRING_KEY_BYTES, RANDOM_BYTES, DeviceError
 from .endorsement import Endorsement, EndorsementError
@@ -272,7 +273,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 over = exc.code
                 status, payload = exc.status, {'error': str(exc), 'code': exc.code}
                 log.warning('refused over quota (%s): %s', exc.code, exc)
-            except (DeviceError, RequestError) as exc:
+            except (DeviceError, RequestError, BondError) as exc:
                 status, payload = 400, {'error': str(exc), 'code': 'device'}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
@@ -386,7 +387,22 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 case 'GET', ['v1', 'me']:
                     return 200, registry.me(client(), self._device)
                 case 'GET', ['v1', 'family']:
-                    return 200, {'family': client().family, 'members': registry.roster(principal.family)}
+                    return 200, {'family': client().family, 'members': registry.roster(principal.family),
+                                 'bonded': registry.bonded_rosters(principal.family)}
+                case 'POST', ['v1', 'bonds']:
+                    invited = registry.get(str(self._json().get('with') or ''))
+                    if invited is None or invited.role is not Role.CLIENT or invited.service:
+                        raise BondError('找不到這位成員，請輸入對方在 Cloudyfami 的名稱')
+                    return 200, registry.bonds.ask(client().name, principal.family, invited.name,
+                                                   invited.family).to_json()
+                case 'GET', ['v1', 'bonds']:
+                    family = client().family
+                    return 200, {'bonds': [{**bond.to_json(), 'log': registry.bonds.log(bond.id)}
+                                           for bond in (registry.bonds.of_family(family) if family else [])]}
+                case 'POST', ['v1', 'bonds', bond_id, ('accept' | 'decline') as answer]:
+                    return 200, registry.bonds.answer(bond_id, client().name, answer == 'accept').to_json()
+                case 'DELETE', ['v1', 'bonds', bond_id]:
+                    return 200, registry.bonds.end(bond_id, client().name).to_json()
                 case 'GET', ['v1', 'devices']:
                     return 200, {'devices': [item.to_json() for item in devices.list(client().name)],
                                  'current': self._device.id if self._device else None}

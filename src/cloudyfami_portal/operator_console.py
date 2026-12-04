@@ -29,6 +29,7 @@ from urllib import parse
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from . import hca_permissions
+from .bonds import BondError
 from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
 from .endorsement import OPERATOR, Endorsement
 from .envelope import EnvelopeError
@@ -188,6 +189,11 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
             registry.keys.endorse(Endorsement.make(operator_key, name, published.public_key, published.sign_key,
                                                    int(time.time()), 'operator', OPERATOR))
             return 200, {'name': name, 'fingerprint': actual}
+        case 'GET', ['api', 'bonds']:
+            return 200, {'bonds': [{**bond.to_json(), 'log': registry.bonds.log(bond.id)}
+                                   for bond in registry.bonds.everything()]}
+        case 'POST', ['api', 'bonds', bond_id, 'break']:
+            return 200, registry.bonds.end(bond_id, '營運端', operator=True).to_json()
         case 'GET', ['api', 'member-requests']:
             return 200, {'pending': [item.to_json() for item in registry.requests.pending()],
                          'recent': [item.to_json() for item in registry.requests.recent()]}
@@ -260,7 +266,7 @@ class OperatorConsole:
                     status, body = act(registry, method, parts, data, asker, operator_key)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
-                except (RegistryError, EnvelopeError, DeviceError, RequestError) as error:
+                except (RegistryError, EnvelopeError, DeviceError, RequestError, BondError) as error:
                     status, body = 400, {'error': _plain(str(error))}
                 self._answer(status, body)
 

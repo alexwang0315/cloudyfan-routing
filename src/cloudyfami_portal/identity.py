@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
+from .bonds import Bonds
 from .devices import FAMILY_INVITE_SECONDS, Devices
 from .envelope import check_name
 from .member_requests import APPROVED, REJECTED, MemberRequests, RequestError
@@ -206,6 +207,7 @@ class Registry:
         self._db.execute(_FAMILIES_SCHEMA)
         self.devices = Devices(self._db, self._lock, clock, self._device_owner)
         self.requests = MemberRequests(self._db, self._lock, clock)
+        self.bonds = Bonds(self._db, self._lock, clock)
         # Databases from before ADR 0045: each client's token becomes its first device, once.
         for row in self._db.execute("SELECT name, token_sha256 FROM principals WHERE role = 'client'"
                                     ' AND token_sha256 IS NOT NULL').fetchall():
@@ -426,12 +428,16 @@ class Registry:
                 for principal in self.list()
                 if principal.role is Role.CLIENT and principal.family == family and not principal.disabled]
 
+    def bonded_rosters(self, family):
+        """The families bonded with `family`, each with its members (ADR 0045)."""
+        return [{'family': other, 'members': self.roster(other)} for other in sorted(self.bonds.bonded(family))]
+
     def me(self, principal, device):
         """What a signed-in device learns about itself: who, which family, its devices and its family."""
         return {'name': principal.name, 'family': principal.family, 'household': principal.customer,
                 'title': principal.title, 'device': device.id if device else None,
                 'devices': [item.to_json() for item in self.devices.list(principal.name)],
-                'members': self.roster(principal.family)}
+                'members': self.roster(principal.family), 'bonded': self.bonded_rosters(principal.family)}
 
     def get(self, name):
         with self._lock:

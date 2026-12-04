@@ -87,6 +87,7 @@ def main(argv=None):
                         openrouter_key=key_from_args(args, OPENROUTER), anthropic_key=key_from_args(args, ANTHROPIC),
                         quality_rules=load_quality_rules(args.config))
     logging.basicConfig(level=logging.INFO, format='%(asctime)s proxy-compute: %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)  # 改由 _log_call 照實際廠商記錄
     proxy.admins = tuple(args.admin or DEFAULT_ADMINS)
     proxy.settings_path = root / 'settings.json'
     proxy.load()

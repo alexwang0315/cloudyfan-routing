@@ -32,7 +32,7 @@
 ``cloudyfami_portal`` 不是 MRC 的套件相依；用到時才匯入，請把 ``cloudyfami-portal/src`` 放進 ``PYTHONPATH``。
 """
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -304,6 +304,7 @@ class ComputeService:
     updated_by: str | None = None
     catalog: tuple = ()
     route: str = 'open_first'
+    answer_note: str = ''
     quality: QualityRegistry | None = None
     quality_rules: QualityRules = QualityRules()
     clock: object = time.time
@@ -527,6 +528,8 @@ class ComputeService:
     def handle(self, request, envelope):
         compute = portal()
         reply = lambda status, **fields: compute.ComputeReply(envelope.id, status, **fields)  # noqa: E731
+        if self.answer_note:  # 單題才加；對話請求由提問端（agent）自己帶系統提示
+            request = _with_note(request, self.answer_note)
         home_only = request.data_class == 'care' or request.prefer == 'local'
         why_home = ('照護資料只能交給在家裡跑的模型（ADR 0003）' if request.data_class == 'care'
                     else '提問者指定只用本機模型')
@@ -663,6 +666,7 @@ class ComputeService:
                 continue
             attempted = True
             status, fields = self._judge_chat(model, ceiling, record)
+            _log_call(_call_id(request_id, model), model, status, fields, self.clock() - started)
             if not record.get('not_dispatched'):
                 self.quality.record(model.address, status == 'ok', self.clock() - started,
                                     '' if status == 'ok' else fields['reason'])
@@ -969,6 +973,7 @@ class ComputeService:
             return None
         seconds = self.clock() - started
         status, fields = self._judge_cloud(model, ceiling, record)
+        _log_call(call_id, model, status, fields, seconds)
         if record.get('not_dispatched'):
             return status, fields
         reason = fields['reason'] if status != 'ok' else self._flaw(fields['text'], seconds,
@@ -1043,6 +1048,21 @@ class ComputeService:
 def _plain_head(text):
     text = ' '.join((text or '').split())
     return '「' + (text[:40] + '…' if len(text) > 40 else text) + '」'
+
+
+def _log_call(call_id, model, status, fields, seconds):
+    """照實際廠商記一行（#130 後續）：MRC 內部的呼叫都寫成 OpenRouter 的網址再由 ``VendorTransport`` 轉給
+    實際廠商，httpx 自己的記錄會因此多一行假的 openrouter.ai，所以那一層不記，改記這行。"""
+    log.info('呼叫 %s：%s（%s）%s，US$%s，%.1f 秒', call_id, model.address, ROLE_LABELS.get(model.role, model.role),
+             status, fields.get('cost_usd'), seconds)
+
+
+def _with_note(request, note):
+    """在題目的系統提示前面加上 MRC 自己的作答須知；請求是 dataclass 就照原型別複製。"""
+    system = note + ('\n\n' + request.system if request.system else '')
+    if is_dataclass(request):
+        return replace(request, system=system)
+    return SimpleNamespace(**{**vars(request), 'system': system})
 
 
 def _worker_cost_note(model, answer):
@@ -1213,6 +1233,7 @@ class Config:
     cloud: tuple = ()
     catalog: tuple = ()
     route: str = 'open_first'
+    answer_note: str = ''
 
 
 def _cloud_model(item, role):
@@ -1228,7 +1249,7 @@ def load_config(path):
                              bool(item.get('care_only', False))) for item in data.get('local', []))
     cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
     catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
-    return Config(local, cloud, catalog, data.get('route', 'open_first'))
+    return Config(local, cloud, catalog, data.get('route', 'open_first'), str(data.get('answer_note', '')))
 
 
 def load_quality_rules(path):
@@ -1238,7 +1259,7 @@ def load_quality_rules(path):
 
 def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrouter_key=None, anthropic_key=None,
                   anthropic_workspace_id=None, transports=None, catalog=(), route='open_first', quality_rules=None,
-                  clock=time.time):
+                  clock=time.time, answer_note=''):
     """組出 ``ComputeService``。``transports`` 給測試替換對外通道：``{'openrouter': ..., 'anthropic': ...}``。"""
     transports = transports or {}
     vendors = {}
@@ -1259,7 +1280,8 @@ def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrou
         http = httpx.Client(transport=VendorTransport(openrouter, vendors))
         client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
     service = ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
-                             route=route, quality_rules=quality_rules or QualityRules(), clock=clock)
+                             route=route, quality_rules=quality_rules or QualityRules(), clock=clock,
+                             answer_note=answer_note)
     if client is not None:
         client.bounded_unknown = lambda intent: service.intent_ceiling(intent) is not None
     return service
@@ -1301,8 +1323,9 @@ def main(argv=None):
                             anthropic_key=key_from_args(args, ANTHROPIC),
                             anthropic_workspace_id=args.anthropic_workspace_id,
                             catalog=config.catalog, route=config.route,
-                            quality_rules=load_quality_rules(args.config))
+                            quality_rules=load_quality_rules(args.config), answer_note=config.answer_note)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)  # 改由 _log_call 照實際廠商記錄
     service.admins = tuple(args.admin or DEFAULT_ADMINS)
     service.settings_path = root / 'settings.json'
     service.load()

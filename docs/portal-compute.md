@@ -96,6 +96,15 @@ PYTHONPATH=<平台>/src .venv/bin/python -m cloudyfan_jev.proxy_compute --portal
 
 MRC 設定檔的 `local` 加一筆 `{"address": "proxy:anthropic/claude-haiku-5-5", "worker": "proxy-compute", "timeout": 120, "care_only": true}`。`care_only` 讓它只接照護題與指定只用本機的題；沒有這個選項時，一般題在 `prefer=auto` 也會先問本機算力端，花的是代測算力端的額度。2026-12-03 使用者決定代測算力端背後先用 Anthropic Haiku 5.5（總額度 US$10、每題 US$0.05）。
 
+## 作答須知與記錄（2026-12-04）
+
+- 設定檔可選 `"answer_note": "<文字>"`：單題請求（`cloudyfami.compute.request`）送給模型前，加在系統提示最前面，例如告訴模型
+  「你沒有上網能力，需要即時資料（天氣、新聞、時刻表）的題目明說查不到，建議改問會上網的一般助理」。對話請求不加，
+  由提問端（agent）自己帶系統提示。轉給本機算力端的單題也帶著它。
+- 記錄：MRC 內部的呼叫都寫成 OpenRouter 的網址，再由 `VendorTransport` 轉給實際廠商，所以 httpx 自己的記錄會多一行
+  `openrouter.ai`（其實沒有連過去）。現在關掉 httpx 的記錄，改記「呼叫 <代號>：<廠商:模型>（<角色>）<狀態>，US$…」，
+  照實際廠商。要確認有沒有真的連 OpenRouter，看收據（`--root/calls/*/intent.json` 的 `payload.model`）最準。
+
 ## 派工規則
 
 | 情況 | MRC 怎麼做 |

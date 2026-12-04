@@ -1107,3 +1107,37 @@ def test_a_care_only_worker_is_skipped_for_general_requests(link, run, tmp_path)
     assert general.status == 'ok' and general.model == HAIKU.address and cloud.calls == [HAIKU.address]
     care = ask(link, data_class='care')
     assert care.status == 'ok' and care.model == 'scout:qwen3:4b'
+
+
+# ---- 作答須知與照實際廠商記錄（12-04） ----
+
+NOTE = '你沒有上網能力；需要即時資料的題目，明說查不到，建議改問會上網的一般助理。'
+
+
+def test_the_answer_note_reaches_single_questions_and_the_log_names_the_real_vendor(tmp_path, caplog):
+    seen = []
+
+    def anthropic(request):
+        body = json.loads(request.read())
+        seen.append(body.get('system', ''))
+        return httpx.Response(200, json={'type': 'message', 'id': 'msg_n', 'model': body['model'], 'stop_reason': 'end_turn',
+                                         'content': [{'type': 'text', 'text': '查不到即時天氣'}],
+                                         'usage': {'input_tokens': 10, 'output_tokens': 5}})
+
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', answer_note=NOTE,
+                            transports={'anthropic': httpx.MockTransport(anthropic),
+                                        'openrouter': httpx.MockTransport(lambda r: pytest.fail('不該連 OpenRouter'))})
+    caplog.set_level('INFO', logger='cloudyfan_jev.portal_compute')
+    reply = service.handle(routed(None, prompt='今天汐止會下雨嗎', max_cost_usd=1.0), SimpleNamespace(id='61' * 16))
+    assert reply.status == 'ok' and seen == [NOTE]
+    assert any('anthropic:claude-haiku-5-5（低池）ok' in record.message for record in caplog.records)
+
+
+def test_chat_requests_keep_the_askers_own_system_prompt(tmp_path):
+    needs_chat()
+    cloud = ToolCloud()
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            openrouter_key='test-openrouter', answer_note=NOTE, transports=cloud.transports())
+    reply = service.handle_chat(compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, max_cost_usd=1.0), SimpleNamespace(id='62' * 16))
+    assert reply.status == 'ok' and cloud.calls == [HAIKU.address]

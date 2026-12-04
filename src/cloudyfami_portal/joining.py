@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .http_link import OverQuota, PortalClient
-from .pairing import RANDOM_BYTES, check_revealed, commit, open_bundle, public, sas, seal_bundle
+from .http_link import OverQuota, PortalClient, PortalError
+from .pairing import RANDOM_BYTES, PairingError, check_revealed, commit, open_bundle, public, sas, seal_bundle
 
 
 def _anonymous(url):
@@ -38,29 +38,47 @@ class Pairing:
     random: bytes
     approver_key: bytes | None = None
     digits: str | None = field(default=None)
+    confirmed: bool = False
+
+    def confirm(self):
+        """The person said the digits on the other device are the same. Only then is a bundle opened."""
+        if self.digits is None:
+            raise ValueError('there are no digits to confirm yet')
+        self.confirmed = True
 
     def step(self):
-        """Move the pairing on. Returns None while waiting, ('compare', digits) once both screens can show
-        the digits, or ('joined', name, token, private key) once approved, which happens once."""
+        """Move the pairing on. Returns None while waiting, ('compare', digits) once the digits can be shown,
+        or ('joined', name, token, private key, retired, pins) once approved, which happens once.
+
+        A bundle is opened only after `confirm`. One that comes before is refused, and the device it brought
+        is removed: the approving device cannot have sealed it before this device revealed its random, so
+        it came from somewhere else."""
         reply = _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/follow', {'secret': self.secret})
         if reply.get('waiting'):
             if reply.get('approver_key') and self.approver_key is None:
-                self.approver_key = base64.b64decode(reply['approver_key'])
-                approver_random = base64.b64decode(reply['approver_random'])
+                approver_key = _exact(reply['approver_key'], 32)
+                approver_random = _exact(reply['approver_random'], RANDOM_BYTES)
                 _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/reveal',
                                            {'secret': self.secret, 'new_random': _b64(self.random)})
-                self.digits = sas(public(self.private), self.approver_key, self.random, approver_random)
+                self.approver_key = approver_key
+                self.digits = sas(public(self.private), approver_key, self.random, approver_random)
                 return 'compare', self.digits
             return None
-        if self.approver_key is None:
-            raise ValueError('the pairing was approved before the digits were compared; start again')
-        name, private_key = open_bundle(self.private, self.approver_key, self.code, base64.b64decode(reply['bundle']))
-        if name != reply['name'] or name != self.name:
-            raise ValueError(f'the keys handed over are for {name}, not {self.name}; nothing was kept')
-        return 'joined', name, reply['token'], private_key
+        try:
+            if not self.confirmed:
+                raise ValueError('金鑰包在你確認比對碼之前就送來了，這不是你的另一台裝置送的；什麼都沒收下，請重新開始')
+            name, private_key, retired, pins = open_bundle(self.private, self.approver_key, self.code,
+                                                           base64.b64decode(reply['bundle']))
+            if name != reply['name'] or name != self.name:
+                raise ValueError(f'交來的金鑰是 {name} 的，不是 {self.name} 的；什麼都沒收下')
+        except (ValueError, PairingError):
+            _forget(self.url, reply)
+            raise
+        return 'joined', name, reply['token'], private_key, retired, pins
 
     def wait(self, on_digits, *, poll=2.0, sleep=time.sleep, clock=time.time):
-        """Follow the pairing until it is approved; `on_digits(digits)` is called once, to show them."""
+        """Follow the pairing until it is approved. `on_digits(digits)` shows the digits and returns
+        whether the person says the other device shows the same; False ends the pairing."""
         while clock() < self.expires_at + 60:
             try:
                 moved = self.step()
@@ -68,11 +86,28 @@ class Pairing:
                 sleep(poll * 5)
                 continue
             if moved and moved[0] == 'compare':
-                on_digits(moved[1])
+                if not on_digits(moved[1]):
+                    raise ValueError('比對碼不一樣，這次配對作廢；請重新開始')
+                self.confirm()
             elif moved and moved[0] == 'joined':
                 return moved[1:]
             sleep(poll)
         raise TimeoutError('沒有裝置在 10 分鐘內核准這次配對')
+
+
+def _exact(value, size):
+    raw = base64.b64decode(value, validate=True)
+    if len(raw) != size:
+        raise ValueError('配對資料長度不對')
+    return raw
+
+
+def _forget(url, reply):
+    """Remove the device a refused pairing brought, with its own token, so it does not take a place."""
+    try:
+        PortalClient(url, reply['name'], token=reply['token']).remove_device(reply['device']['id'])
+    except (PortalError, KeyError, TypeError):
+        pass
 
 
 def start(url, name, label):
@@ -102,8 +137,8 @@ class Approval:
         private, random = X25519PrivateKey.generate(), os.urandom(RANDOM_BYTES)
         client._call('POST', f'/v1/pairings/{code}/join',
                      {'approver_key': _b64(public(private)), 'approver_random': _b64(random)})
-        return cls(client, code, info['label'], base64.b64decode(info['pairing_key']),
-                   base64.b64decode(info['commitment']), private, random)
+        return cls(client, code, info['label'], _exact(info['pairing_key'], 32), _exact(info['commitment'], 32),
+                   private, random)
 
     def digits(self, *, timeout=120.0, poll=2.0, sleep=time.sleep, clock=time.monotonic):
         """The digits to compare, once the new device revealed its random; checks its commitment first."""
@@ -111,7 +146,7 @@ class Approval:
         while clock() < deadline:
             info = self.client._call('GET', f'/v1/pairings/{self.code}')
             if info.get('new_random'):
-                new_random = base64.b64decode(info['new_random'])
+                new_random = _exact(info['new_random'], RANDOM_BYTES)
                 check_revealed(self.pairing_key, self.commitment, new_random)
                 return sas(self.pairing_key, public(self.private), new_random, self.random)
             sleep(poll)
@@ -119,5 +154,7 @@ class Approval:
 
     def approve(self):
         """Hand this person's keys to the new device. Only after the person said the digits match."""
-        bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, self.client.keys.private_key())
+        retired, pins = self.client.keys.handover()
+        bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, self.client.keys.private_key(),
+                             retired=retired, pins=pins)
         return self.client._call('POST', f'/v1/pairings/{self.code}/approve', {'bundle': _b64(bundle)})

@@ -21,6 +21,7 @@ values themselves.
 import base64
 import hashlib
 import secrets
+import unicodedata
 from dataclasses import dataclass
 
 TOKEN_PREFIX = 'cfp_'
@@ -32,7 +33,7 @@ PAIRING_SECONDS = 10 * 60
 PAIRING_KEY_BYTES = 32
 RANDOM_BYTES = 16
 COMMITMENT_BYTES = 32
-MAX_BUNDLE_BYTES = 4096
+MAX_BUNDLE_BYTES = 256 * 1024
 MAX_DEVICES = 5
 MAX_LABEL = 40
 
@@ -76,6 +77,8 @@ CREATE TABLE IF NOT EXISTS pairings (
 )
 ''')
 LAST_SEEN_STEP = 60.0
+# Characters that reorder text on screen, so a device name could show something else than it says.
+_BIDI_CONTROLS = {'LRE', 'RLE', 'LRO', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI'}
 
 
 class DeviceError(ValueError):
@@ -109,7 +112,8 @@ def check_label(label):
     if not isinstance(label, str) or not label.strip():
         raise DeviceError('請替這台裝置取個名字，例如「爸爸的 iPhone」')
     label = label.strip()
-    if len(label) > MAX_LABEL or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in label):
+    if len(label) > MAX_LABEL or any(ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.bidirectional(ch) in _BIDI_CONTROLS
+                                     for ch in label):
         raise DeviceError(f'裝置名字要在 {MAX_LABEL} 字以內，不能有控制字元')
     return label
 
@@ -241,7 +245,12 @@ class Devices:
                                        (now, digest(code))).rowcount
         if not claimed:
             raise DeviceError('邀請碼不對、已經用過或已過期，請向 Cloudyfami 再要一組')
-        device, token = self.add(row['principal'], label, 'invite')
+        try:
+            device, token = self.add(row['principal'], label, 'invite')
+        except DeviceError:   # filled up meanwhile: the invite stays usable
+            with self._lock:
+                self._db.execute('UPDATE invites SET used_at = NULL WHERE code_sha256 = ?', (digest(code),))
+            raise
         with self._lock:
             self._db.execute('UPDATE invites SET device = ? WHERE code_sha256 = ?', (device.id, digest(code)))
         return device, token
@@ -254,8 +263,10 @@ class Devices:
         if not isinstance(pairing_key, bytes) or len(pairing_key) != PAIRING_KEY_BYTES \
                 or not isinstance(commitment, bytes) or len(commitment) != COMMITMENT_BYTES:
             raise DeviceError('配對資料不完整')
-        if not isinstance(principal, str) or not self._clients(principal):
-            raise DeviceError('找不到這個名稱；請輸入你在 Cloudyfami 的名稱，例如「爸爸」')
+        # A name nobody has is accepted too, so this does not tell who is registered: no device can find
+        # that pairing, and it expires.
+        if not isinstance(principal, str) or not principal.strip() or len(principal) > 64:
+            raise DeviceError('請輸入你在 Cloudyfami 的名稱，例如「爸爸」')
         now = self._clock()
         pairing_id, secret = secrets.token_hex(8), secrets.token_urlsafe(24)
         with self._lock:

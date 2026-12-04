@@ -46,12 +46,14 @@ class RateLimiter:
         self._clock = clock
         self._lock = threading.Lock()
         self._recent = {}
+        self._pruned = float('-inf')
 
     def take(self, sender, per_minute):
         """Count one submission by `sender`, or raise QuotaExceeded if it already made `per_minute`."""
         now = self._clock()
         with self._lock:
-            if len(self._recent) > 10000:   # keys nobody used for a minute, e.g. many addresses
+            if len(self._recent) > 10000 and now - self._pruned >= WINDOW:   # e.g. many addresses
+                self._pruned = now
                 for key in [key for key, times in self._recent.items() if not times or times[-1] <= now - WINDOW]:
                     del self._recent[key]
             recent = self._recent.setdefault(sender, deque())

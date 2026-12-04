@@ -92,15 +92,32 @@ class KeyStore:
         self._make()
         return True
 
-    def install(self, private_key):
-        """Use `private_key`, handed over from another of this client's devices (ADR 0045). A different key
-        held here before moves to `<name>.old/`, so messages sealed to it still open."""
-        if self.exists:
-            if public_bytes(self._current()) == public_bytes(private_key):
-                return
+    def install(self, private_key, retired=(), pins=None):
+        """Use `private_key`, handed over from another of this client's devices (ADR 0045), with the retired
+        keys that still open older messages and the peers' keys that device trusts. A different key held
+        here before moves to `<name>.old/`, so messages sealed to it still open. A peer already pinned here
+        keeps its pin."""
+        if self.exists and public_bytes(self._current()) != public_bytes(private_key):
             self.rotate()
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_private(self._key, private_key)
+        if not self.exists or public_bytes(self._current()) != public_bytes(private_key):
+            _write_private(self._key, private_key)
+        if retired:
+            self._old.mkdir(mode=0o700, exist_ok=True)
+            for at, key in retired:
+                _write_private(self._old / f'{int(at)}-{fingerprint(public_bytes(key)).hex()}.key', key)
+        if pins:
+            known = self._pins()
+            self._save_pins({**{peer: key for peer, key in pins.items()}, **known})
+
+    def handover(self):
+        """What a new device of this client gets besides the current key: retired keys still kept, as
+        (time, key), and the peers' keys pinned here."""
+        retired = []
+        if self._old.exists():
+            for path in sorted(self._old.glob('*.key')):
+                retired.append((int(path.name.split('-')[0]), _read_private(path)))
+        return retired, self._pins()
 
     def private_key(self):
         """The current private key, to hand to another of this client's devices by pairing."""

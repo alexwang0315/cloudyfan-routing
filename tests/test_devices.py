@@ -50,10 +50,11 @@ def pair(portal, tmp_path, name='爸爸', label='爸爸的電腦'):
     assert approval.label == label
     moved = pairing.step()
     assert moved == ('compare', approval.digits())
+    pairing.confirm()
     approval.approve()
-    _, joined_as, token, private_key = pairing.step()
+    _, joined_as, token, private_key, retired, pins = pairing.step()
     keys = KeyStore(tmp_path / f'new-{label}', joined_as)
-    keys.install(private_key)
+    keys.install(private_key, retired, pins)
     return PortalClient(portal.url, joined_as, token=token, keys=keys)
 
 
@@ -81,6 +82,7 @@ def test_a_pairing_is_used_once_and_only_by_its_secret(portal, tmp_path):
         approval.approve()
     pairing.step()
     approval.digits()
+    pairing.confirm()
     approval.approve()
     with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
         approval.approve()
@@ -93,8 +95,33 @@ def test_only_the_named_persons_devices_can_find_or_approve_a_pairing(portal):
     pairing = joining.start(portal.url, '爸爸', '爸爸的新手機')
     with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
         joining.Approval.begin(portal.client('媽媽'), pairing.code)
-    with pytest.raises(DeviceRefused, match='找不到這個名稱'):
-        joining.start(portal.url, '沒有這個人', '手機')
+    nobody = joining.start(portal.url, '沒有這個人', '手機')   # accepted, so it does not tell who is registered
+    with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
+        joining.Approval.begin(portal.client('爸爸'), nobody.code)
+
+
+def test_the_new_device_opens_nothing_before_the_person_confirms_the_digits(portal):
+    pairing = joining.start(portal.url, '爸爸', '新手機')
+    pairing.step()
+    approval = joining.Approval.begin(portal.client('爸爸'), pairing.code)
+    pairing.step()
+    approval.digits()
+    approval.approve()   # what a platform could do on its own: send a bundle the person never confirmed
+    with pytest.raises(ValueError, match='確認比對碼之前'):
+        pairing.step()
+    assert [device.label for device in portal.registry.devices.list('爸爸')] == ['第一台裝置'], \
+        'the device it brought is removed'
+
+
+def test_a_new_device_gets_the_peers_and_retired_keys_its_person_already_has(portal, tmp_path):
+    dad = portal.client('爸爸')
+    portal.client('媽媽').send('爸爸', '先認得我的金鑰')
+    dad.receive(wait=2)
+    old_message = portal.client('媽媽').send('爸爸', '換鑰前寄的')
+    portal.keys('爸爸').rotate()
+    computer = pair(portal, tmp_path)
+    assert computer.keys.peers() == portal.keys('爸爸').peers() and '媽媽' in computer.keys.peers()
+    assert [envelope.id for envelope in computer.receive(wait=2)] == [old_message.id]
 
 
 def test_a_key_swapped_in_the_middle_shows_different_digits_or_fails_the_commitment():
@@ -277,8 +304,8 @@ def test_the_bundle_opens_only_with_its_pairing_and_matches_the_vector():
     new_random, approver_random = bytes.fromhex(VECTOR['new_random']), bytes.fromhex(VECTOR['approver_random'])
     bundle = seal_bundle(approver_private, public(pairing_private), VECTOR['code'], VECTOR['name'], box,
                          nonce=bytes.fromhex(VECTOR['nonce']))
-    name, opened = open_bundle(pairing_private, public(approver_private), VECTOR['code'], bundle)
-    assert name == '爸爸' and opened.private_bytes_raw() == box.private_bytes_raw()
+    name, opened, retired, pins = open_bundle(pairing_private, public(approver_private), VECTOR['code'], bundle)
+    assert name == '爸爸' and opened.private_bytes_raw() == box.private_bytes_raw() and (retired, pins) == ([], {})
     assert (commit(public(pairing_private), new_random).hex(),
             sas(public(pairing_private), public(approver_private), new_random, approver_random), bundle.hex()) == (
         VECTOR['commitment'], VECTOR['digits'], VECTOR['bundle'])
@@ -307,9 +334,11 @@ def test_the_command_line_pairs_a_new_device_and_lists_and_removes_devices(tmp_p
         new_state = tmp_path / 'new'
         joining_process = subprocess.Popen(
             [sys.executable, '-B', '-m', 'cloudyfami_portal', 'pair', '--url', accounts.url, '--name', '爸爸',
-             '--label', 'Scout', '--state-dir', str(new_state)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, env=clean_env())
+             '--label', 'Scout', '--state-dir', str(new_state)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=clean_env())
         code = joining_process.stdout.readline().split('配對碼 ')[1].split('。')[0]
+        joining_process.stdin.write('y\n')
+        joining_process.stdin.flush()
         base = [sys.executable, '-B', '-m', 'cloudyfami_portal']
         env = clean_env(CLOUDYFAMI_PORTAL_TOKEN=accounts.token('爸爸'))
         approved = subprocess.run([*base, 'approve', code, '--url', accounts.url, '--name', '爸爸', '--state-dir',

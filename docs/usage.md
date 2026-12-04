@@ -285,10 +285,18 @@ python3 -m cloudyfami_portal devices remove <裝置代號>
 - 新裝置要說明加入誰，只有那個人自己的裝置查得到這個配對碼、能同意。
 - 金鑰交接時，舊裝置用新裝置的臨時公鑰把私鑰加密，平台只轉交、解不開。
   - 兩邊畫面各顯示一組 6 位數比對碼，由兩台裝置各出的亂數算出；新裝置先承諾自己的亂數，看到舊裝置的亂數後才揭露。
-  - 平台若從中換掉任何一把臨時公鑰，兩邊的數字會不同，平台只有約百萬分之一的機會湊對。所以一定要兩邊一樣才按同意。
+  - 平台若從中換掉任何一把臨時公鑰，兩邊的數字會不同，平台只有約百萬分之一的機會湊對。所以**兩台都要由本人確認數字一樣**：舊裝置確認後才交出金鑰，新裝置確認後才收下金鑰。新裝置在確認之前收到的金鑰包一律拒收，那一定不是自己的舊裝置送的。
+  - 命令列兩邊都會問「一樣嗎」。用腳本時以 `--expect 六位數` 代替回答，數字對得上才繼續。
+  - 新裝置必須就在本人手上。有人打電話請你同意配對，不要同意。
+  - 金鑰包裡還有舊裝置已確認過的通訊對象金鑰，以及保留期內的舊私鑰，所以新裝置打得開換鑰前寄來的訊息，對方的金鑰也不用重新相信一次。
   - 格式在 `pairing.py`，固定的測試值在 `tests/test_devices.py` 的 `VECTOR`。
 - 一個人最多 5 台裝置。移除後那台的登入碼立刻失效。移除的那台仍留著私鑰副本，裝置被偷時，之後要換一把新金鑰（下一批做：由家人或營運端替新金鑰背書）。
 - 現有每個客戶端的登入碼，在平台第一次用新版開資料庫時，自動成為它的「原本的裝置」，不用重新登入。
+
+**網頁版要做到的檢查（`pairing.py` 開頭有完整說明）：**
+- 舊裝置先用承諾核對新裝置揭露的亂數，才顯示數字。
+- 兩邊都由本人確認數字一樣：舊裝置確認後才封金鑰包，新裝置確認後才打開金鑰包，確認前收到的一律拒收。
+- 每把金鑰 32 位元組、每個亂數 16 位元組。
 
 **平台介面（新裝置還沒有登入碼，所以標「不用」的那幾個不需要登入碼。開始配對與兌換邀請碼，同一個網路位置每分鐘最多 10 次；網路位置只在連線來自本機的通道時才看 `CF-Connecting-IP`）：**
 
@@ -297,7 +305,7 @@ python3 -m cloudyfami_portal devices remove <裝置代號>
 | `GET /v1/me` | 要 | `name`、`family`、`household`、`title`、`device`（這台的代號）、`devices`、`members`（家族名冊） |
 | `GET /v1/family` | 要 | `family`、`members: [{name, household, title, hca, external}]` |
 | `GET /v1/devices`、`DELETE /v1/devices/<代號>` | 要 | 自己的裝置；只能移除自己的 |
-| `POST /v1/pairings` | 不用 | `{name, label, pairing_key, commitment}`（base64）→ `{id, code, secret, expires_at}` |
+| `POST /v1/pairings` | 不用 | `{name, label, pairing_key, commitment}`（base64）→ `{id, code, secret, expires_at}`。不存在的名稱也會接受（不透露誰有登記），只是沒有裝置找得到 |
 | `GET /v1/pairings/<配對碼>` | 要，只限 `name` 本人（每分鐘 60 次） | `{label, pairing_key, commitment, approver_key, new_random, expires_at}`，後兩項還沒有時是 null |
 | `POST /v1/pairings/<配對碼>/join` | 要，只限本人 | `{approver_key, approver_random}`，只能一次 |
 | `POST /v1/pairings/<代號>/follow` | 不用，帶 `{secret}`，不限次數 | 還沒同意：`{waiting: true, name, approver_key, approver_random}`（舊裝置還沒加入時後兩項是 null）；同意後：`{name, token, device, bundle}`，只回一次 |

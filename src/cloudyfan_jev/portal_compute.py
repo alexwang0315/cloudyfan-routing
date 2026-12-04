@@ -85,7 +85,7 @@ BLOCKED = 'blocked'  # _ask_cloud：額度預扣不過，沒有送出
 # max_load_per_cpu 時一次只做一題，避免把 Mac 拖垮（12-03 負載 310 事故）。
 DEFAULT_MAX_CONCURRENT = 3
 MAX_CONCURRENT_LIMIT = 8
-DEFAULT_MAX_LOAD_PER_CPU = 1.5
+DEFAULT_MAX_LOAD_PER_CPU = 4.0  # 這台 Mac 平常 4 核心負載 5～10；12-03 事故是 310
 log = logging.getLogger(__name__)
 
 
@@ -1268,7 +1268,7 @@ def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0, backoff=(0
     ``service.slots()``（設定的 ``max_concurrent``，機器負載高時降成 1）；設定訊息在主迴圈直接回覆。
 
     算力請求看不懂回 ``error``；處理途中出錯就不回條，平台逾時後再交一次，回覆代號不變。處理中的題目
-    被平台重交時不重做；超過可同時處理數量的題目先不收（不回條），平台稍後再交。品質探測也在池裡跑，
+    被平台重交時不重做；超過可同時處理數量的題目排進 MRC 自己的佇列（還沒回條），前一題做完就接著做。品質探測也在池裡跑，
     一次一輪，不擋住收訊。"""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1277,8 +1277,19 @@ def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0, backoff=(0
     own_client, service.portal_client = service.portal_client, shared
     stop = stop or threading.Event()
     pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_LIMIT + 1, thread_name_prefix='mrc')
-    in_flight, guard = set(), threading.Lock()
+    in_flight, queued, guard = set(), [], threading.Lock()  # queued：收下但還沒開始做的題（依到達順序）
     probing, next_probe = threading.Event(), time.monotonic() + probe_every
+
+    def start_queued():
+        """有空位就從佇列取題開始做；做完一題時、收到新題時都會呼叫。"""
+        with guard:
+            ready = []
+            while queued and len(in_flight) < service.slots():
+                envelope = queued.pop(0)
+                in_flight.add(envelope.id)
+                ready.append(envelope)
+        for envelope in ready:
+            pool.submit(work, envelope)
 
     def work(envelope):
         try:
@@ -1286,6 +1297,8 @@ def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0, backoff=(0
         finally:
             with guard:
                 in_flight.discard(envelope.id)
+            if not stop.is_set():
+                start_queued()
 
     def answer(envelope):
         try:
@@ -1341,10 +1354,10 @@ def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0, backoff=(0
                     getattr(compute, 'is_chat', None) is not None and compute.is_chat(envelope))
                 if is_work:
                     with guard:
-                        if envelope.id in in_flight or len(in_flight) >= service.slots():
-                            continue  # 處理中或滿了：不回條，平台稍後再交
-                        in_flight.add(envelope.id)
-                    pool.submit(work, envelope)
+                        # 處理中或已排隊的題被平台重交時不重做；滿了就排隊，前一題做完立刻接著做
+                        if envelope.id not in in_flight and all(item.id != envelope.id for item in queued):
+                            queued.append(envelope)
+                    start_queued()
                     continue
                 data = _settings_data(envelope)
                 if data is not None:

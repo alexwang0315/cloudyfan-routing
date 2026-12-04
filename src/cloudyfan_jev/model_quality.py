@@ -15,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
 import unicodedata
 
@@ -93,11 +94,21 @@ class ModelQuality:
     probes_sent: int = 0
 
 
+def _locked(method):
+    """平台算力服務會同時處理好幾題（#130 後續）：同一份品質紀錄一次只讓一個執行緒讀寫。"""
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    wrapper.__name__, wrapper.__doc__ = method.__name__, method.__doc__
+    return wrapper
+
+
 class QualityRegistry:
     """全部模型的品質紀錄。``clock`` 回傳 epoch 秒，測試可注入。``path`` 給了就在每次變動後原子存檔。"""
 
     def __init__(self, addresses, rules=None, *, clock=time.time, path=None):
         self.rules, self.clock, self.path = rules or QualityRules(), clock, path
+        self._lock = threading.RLock()
         now = clock()
         self.models = {a: ModelQuality(a, since=now) for a in addresses}
         self.probe_day, self.probe_spent = self._day(), Decimal(0)
@@ -105,10 +116,12 @@ class QualityRegistry:
     def _day(self):
         return datetime.fromtimestamp(self.clock()).date().isoformat()
 
+    @_locked
     def blocked(self, address):
         model = self.models.get(address)
         return model.reason or '沒有說明' if model and model.state == BLOCKED else None
 
+    @_locked
     def view(self, address):
         model = self.models.get(address)
         if model is None:
@@ -116,6 +129,7 @@ class QualityRegistry:
         return {'state': model.state, 'reason': model.reason,
                 'since': datetime.fromtimestamp(model.since).astimezone().isoformat(timespec='seconds')}
 
+    @_locked
     def record(self, address, ok, seconds, reason='', probe=False):
         model = self.models.get(address)
         if model is None:
@@ -142,6 +156,7 @@ class QualityRegistry:
                 log.warning('quality %s 解除封鎖：連續 %d 次探測通過', address, self.rules.recover_probes)
         self.save()
 
+    @_locked
     def due_probes(self, addresses=None):
         """該探測的模型位址（可限定在 ``addresses``，例如只看啟用中的）。沒有任何結果的模型以登錄時間起算。"""
         now = self.clock()
@@ -154,6 +169,7 @@ class QualityRegistry:
                 due.append(address)
         return due
 
+    @_locked
     def next_probe(self, address):
         """取下一題並把輪替計數加一（輪流用三題）。"""
         model = self.models[address]
@@ -161,16 +177,19 @@ class QualityRegistry:
         model.probes_sent += 1
         return probe
 
+    @_locked
     def probe_room(self, ceiling):
         """今天的探測花費（最壞花費累計）再加這一題是否還在上限內；跨日歸零。"""
         if self._day() != self.probe_day:
             self.probe_day, self.probe_spent = self._day(), Decimal(0)
         return self.probe_spent + Decimal(ceiling) <= self.rules.daily_probe_cap_usd
 
+    @_locked
     def add_probe_spend(self, ceiling):
         self.probe_spent += Decimal(ceiling)
         self.save()
 
+    @_locked
     def save(self):
         if self.path is None:
             return
@@ -183,6 +202,7 @@ class QualityRegistry:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
         os.replace(temporary, path)
 
+    @_locked
     def load(self):
         """讀回存檔；檔案不存在就寫一份。設定檔已移除的模型略過。"""
         if self.path is None:

@@ -80,6 +80,12 @@ SETTINGS_REPLY = 'cloudyfami.mrc.settings'
 SETTINGS_VERSION = 1
 DEFAULT_ADMINS = ('營運', '家人')
 HOME_COST_BASIS = 'home_compute_no_charge'
+BLOCKED = 'blocked'  # _ask_cloud：額度預扣不過，沒有送出
+# 同時處理的題數（#130 後續）：主控台可改 1～MAX_CONCURRENT_LIMIT；機器負載（1 分鐘平均 ÷ CPU 數）超過
+# max_load_per_cpu 時一次只做一題，避免把 Mac 拖垮（12-03 負載 310 事故）。
+DEFAULT_MAX_CONCURRENT = 3
+MAX_CONCURRENT_LIMIT = 8
+DEFAULT_MAX_LOAD_PER_CPU = 1.5
 log = logging.getLogger(__name__)
 
 
@@ -307,6 +313,8 @@ class ComputeService:
     answer_note: str = ''
     # 已下架模型的牌價（{位址: 牌價}）：只用來替帳本裡它的舊收據算最壞花費，不能派工、也不需要金鑰。
     ledger_prices: dict = None
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT
+    max_load_per_cpu: float = DEFAULT_MAX_LOAD_PER_CPU
     quality: QualityRegistry | None = None
     quality_rules: QualityRules = QualityRules()
     clock: object = time.time
@@ -326,6 +334,7 @@ class ComputeService:
             raise ValueError('cloud models need a Client')
         self.disabled, self.admins = frozenset(self.disabled), tuple(self.admins)
         self.ledger_prices = dict(self.ledger_prices or {})
+        self._budget_lock, self._reserved = threading.Lock(), Decimal(0)
         if self.quality is None:
             addresses = {m.address for m in (*self.local, *self.cloud, *self.catalog)}
             self.quality = QualityRegistry(sorted(addresses), self.quality_rules, clock=self.clock)
@@ -369,7 +378,8 @@ class ComputeService:
         timeout = self.local_timeout_s if self.local_timeout_s is not None else (
             self.local[0].timeout if self.local else None)
         return {'spend_cap_usd': float(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
-                'local_timeout_s': timeout, 'route': self.route, 'route_label': ROUTE_LABELS[self.route],
+                'local_timeout_s': timeout, 'max_concurrent': self.max_concurrent,
+                'route': self.route, 'route_label': ROUTE_LABELS[self.route],
                 'routes': [{'route': r, 'label': ROUTE_LABELS[r]} for r in ROUTES],
                 'roles': roles, 'catalog': sorted(self._known()), 'models': models}
 
@@ -377,7 +387,8 @@ class ComputeService:
         """先全部驗證、再一次套用；任何一項不合就整筆不改。"""
         if not isinstance(changes, dict) or not changes:
             raise SettingsError('changes 要是有內容的物件')
-        unknown = set(changes) - {'spend_cap_usd', 'cloud_enabled', 'local_timeout_s', 'models', 'roles', 'route'}
+        unknown = set(changes) - {'spend_cap_usd', 'cloud_enabled', 'local_timeout_s', 'models', 'roles', 'route',
+                                  'max_concurrent'}
         if unknown:
             raise SettingsError('不認得的設定：' + '、'.join(sorted(unknown)))
         new = {}
@@ -395,6 +406,11 @@ class ComputeService:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 5 <= value <= 900:
                 raise SettingsError('local_timeout_s 要在 5～900 秒之間')
             new['local_timeout_s'] = float(value)
+        if 'max_concurrent' in changes:
+            value = changes['max_concurrent']
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_CONCURRENT_LIMIT:
+                raise SettingsError(f'max_concurrent 要是 1～{MAX_CONCURRENT_LIMIT} 的整數')
+            new['max_concurrent'] = value
         if 'route' in changes:
             if changes['route'] not in ROUTES:
                 raise SettingsError('route 要是 ' + ' 或 '.join(ROUTES))
@@ -456,7 +472,7 @@ class ComputeService:
         if self.settings_path is None:
             return
         data = {'v': SETTINGS_VERSION, 'spend_cap_usd': str(self.spend_cap_usd), 'cloud_enabled': self.cloud_enabled,
-                'local_timeout_s': self.local_timeout_s, 'route': self.route,
+                'local_timeout_s': self.local_timeout_s, 'route': self.route, 'max_concurrent': self.max_concurrent,
                 'roles': {m.role: m.address for m in self.cloud}, 'disabled': sorted(self.disabled),
                 'updated_at': self.updated_at, 'updated_by': self.updated_by}
         path = Path(self.settings_path)
@@ -479,6 +495,8 @@ class ComputeService:
         self.local_timeout_s = data.get('local_timeout_s')
         if data.get('route') in ROUTES:
             self.route = data['route']
+        if isinstance(data.get('max_concurrent'), int) and 1 <= data['max_concurrent'] <= MAX_CONCURRENT_LIMIT:
+            self.max_concurrent = data['max_concurrent']
         known = self._known()
         for role, address in (data.get('roles') or {}).items():
             if role in ROLES and address in known:
@@ -660,6 +678,10 @@ class ComputeService:
             if blocked:
                 notes.append(blocked)
                 continue
+            blocked = self._reserve(ceiling)
+            if blocked:
+                notes.append(blocked)
+                continue
             started = self.clock()
             try:
                 record = self.client.call(_call_id(request_id, model), CHAT,
@@ -667,6 +689,8 @@ class ComputeService:
             except UnresolvedCallsError:
                 notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
+            finally:
+                self._release(ceiling)
             attempted = True
             status, fields = self._judge_chat(model, ceiling, record)
             _log_call(_call_id(request_id, model), model, status, fields, self.clock() - started)
@@ -806,6 +830,9 @@ class ComputeService:
             if outcome is None:
                 notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
+            if outcome[0] == BLOCKED:
+                notes.append(outcome[1]['reason'])
+                continue
             attempted = True
             status, fields = outcome
             if status == 'ok' or ceiling > 0:  # 付費呼叫送出後不換下一個付費模型
@@ -844,6 +871,9 @@ class ComputeService:
         if outcome is None:
             notes.append(f'{advisor.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
             return None
+        if outcome[0] == BLOCKED:
+            notes.append(outcome[1]['reason'])
+            return None
         status, fields = outcome
         spent = Decimal(str(fields['cost_usd']))
         decision = (parse_decision(_unfenced(fields['text']), {role: {'tier': role} for role in pools})
@@ -875,6 +905,9 @@ class ComputeService:
             if answer is None:
                 notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
+            if answer[0] == BLOCKED:
+                notes.append(answer[1]['reason'])
+                continue
             a_status, a_fields = answer
             if a_status != 'ok' and ceiling == 0:
                 notes.append(a_fields['reason'])
@@ -895,11 +928,36 @@ class ComputeService:
         spent, unknown, pending = self._spent()
         if pending is None:
             return 'MRC 帳本有費用不明、也算不出上限的呼叫，暫停付費派工直到核帳'
+        spent += self._reserved
         if spent + ceiling > self.spend_cap_usd:
             counted = f'（含 {unknown} 筆費用不明、以上限計 US${pending}）' if unknown else ''
             return (f'MRC 付費額度不夠：已花 US${spent}{counted}，這題最多 US${ceiling:.6f}，'
                     f'總額度 US${self.spend_cap_usd}')
         return None
+
+    def slots(self):
+        """現在可同時處理幾題：設定的 ``max_concurrent``；機器負載高時只做一題。"""
+        try:
+            load = os.getloadavg()[0] / (os.cpu_count() or 1)
+        except OSError:
+            load = 0.0
+        return 1 if load > self.max_load_per_cpu else self.max_concurrent
+
+    def _reserve(self, ceiling):
+        """同時處理多題時，送出前在同一把鎖裡「檢查並預扣」這一筆的最壞花費；不夠就回傳原因。"""
+        if ceiling <= 0:
+            return None
+        with self._budget_lock:
+            blocked = self._spend_blocked(ceiling)
+            if blocked is None:
+                self._reserved += ceiling
+            return blocked
+
+    def _release(self, ceiling):
+        """送完（不論成敗）放開預扣；之後帳本裡的實際花費或上限接手計入。"""
+        if ceiling > 0:
+            with self._budget_lock:
+                self._reserved -= ceiling
 
     def _unknown_worst(self):
         """設定回覆用：費用不明的呼叫以上限計的金額（字串）；算不出上限時回 None。"""
@@ -970,12 +1028,18 @@ class ComputeService:
 
     def _ask_cloud(self, model, ceiling, request, call_id, *, probe=None):
         """送一次雲端呼叫並記一筆品質結果。回傳（狀態, 回覆欄位）；被 Client 的未結呼叫防線擋下（沒送出）時回傳
-        None。沒送出的呼叫（``not_dispatched``）沒碰到模型，不算品質結果。"""
+        None；額度在預扣時不夠（別的題同時在花）回傳（``BLOCKED``, 原因）。沒送出的呼叫（``not_dispatched``）
+        沒碰到模型，不算品質結果。"""
+        blocked = self._reserve(ceiling)
+        if blocked:
+            return BLOCKED, {'model': model.address, 'cost_usd': 0.0, 'reason': blocked}
         started = self.clock()
         try:
             record = self.client.call(call_id, CHAT, model.payload(request))
         except UnresolvedCallsError:
             return None
+        finally:
+            self._release(ceiling)
         seconds = self.clock() - started
         status, fields = self._judge_cloud(model, ceiling, record)
         _log_call(call_id, model, status, fields, seconds)
@@ -1046,6 +1110,9 @@ class ComputeService:
         outcome = self._ask_cloud(model, ceiling, request, f'probe-{stamp}-{digest}', probe=probe)
         if outcome is None:
             log.warning('quality 探測 %s 被帳本的未結呼叫防線擋下', model.address)
+            return False
+        if outcome[0] == BLOCKED:
+            log.info('quality 不探測 %s：%s', model.address, outcome[1]['reason'])
             return False
         return True
 
@@ -1126,48 +1193,169 @@ def _settings_data(envelope):
     return data if isinstance(data, dict) and data.get('type') == SETTINGS_REQUEST else None
 
 
-def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0):
-    """以平台客戶端 ``client`` 持續收訊：算力請求交給 ``service.handle``、設定訊息交給
-    ``service.settings_reply``，都用 ``client.reply`` 回覆。其他訊息回條略過（例如逾時後才到的本機回覆）。
+class _SharedClient:
+    """同時處理多題時，各執行緒共用的平台客戶端（#130 後續）。
 
-    算力請求的處理與 ``cloudyfami_portal.compute.serve`` 相同：看不懂回 ``error``；處理途中出錯就不回條，
-    平台逾時後再交一次，回覆代號不變。"""
+    只有主迴圈向平台收訊；執行緒等的回覆（例如問本機算力端的 ``compute.ask``）由主迴圈轉交過來，
+    不會被主迴圈當成其他訊息處理掉。送出、回覆、回條都經同一把鎖，避免同時寫客戶端的狀態檔。"""
+
+    def __init__(self, client):
+        self._client, self._lock = client, threading.Lock()
+        self._mail = threading.Condition()
+        self._waiting, self._delivered, self._unclaimed = set(), {}, {}
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    @property
+    def name(self):
+        return self._client.name
+
+    def send(self, *args, **kwargs):
+        with self._lock:
+            return self._client.send(*args, **kwargs)
+
+    def reply(self, *args, **kwargs):
+        with self._lock:
+            return self._client.reply(*args, **kwargs)
+
+    def ack(self, envelope):
+        with self._lock:
+            return self._client.ack(envelope)
+
+    def receive(self, *, wait=0.0, limit=10, only=None):
+        """執行緒等特定代號（``only``）的訊息；由主迴圈 ``offer`` 轉交。沒有 ``only`` 不支援。"""
+        if not only:
+            raise RuntimeError('shared client: only the main loop receives without `only`')
+        wanted = set(only)
+        deadline = time.monotonic() + max(0.0, wait)
+        with self._mail:
+            self._waiting |= wanted
+            for envelope_id in wanted & set(self._unclaimed):
+                self._delivered[envelope_id] = self._unclaimed.pop(envelope_id)[0]
+            try:
+                while not wanted & set(self._delivered):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return []
+                    self._mail.wait(remaining)
+                return [self._delivered.pop(envelope_id) for envelope_id in wanted & set(self._delivered)][:limit]
+            finally:
+                self._waiting -= wanted
+
+    def offer(self, envelope):
+        """主迴圈收到的訊息若是某個執行緒在等的，轉交並回傳 True。"""
+        with self._mail:
+            if envelope.id in self._waiting:
+                self._delivered[envelope.id] = envelope
+                self._mail.notify_all()
+                return True
+            return False
+
+    def hold(self, envelope, now, keep_s=180.0):
+        """沒人在等的訊息先留一會兒（回覆可能比等待的執行緒早到）；過了 ``keep_s`` 秒仍沒人領就回條丟棄。"""
+        with self._mail:
+            self._unclaimed.setdefault(envelope.id, (envelope, now))
+            expired = [item for item, (_, since) in self._unclaimed.items() if now - since > keep_s]
+            dropped = [self._unclaimed.pop(item)[0] for item in expired]
+        for old in dropped:
+            log.info('ignoring %s from %s: not a compute or settings request', old.id, old.sender)
+            self.ack(old)
+
+
+def serve(client, service, *, stop=None, wait=20.0, probe_every=30.0, backoff=(0.5, 1.0, 2.0, 5.0, 10.0)):
+    """以平台客戶端 ``client`` 持續收訊：算力請求（單題與對話）交給執行緒池，同時處理的數量是
+    ``service.slots()``（設定的 ``max_concurrent``，機器負載高時降成 1）；設定訊息在主迴圈直接回覆。
+
+    算力請求看不懂回 ``error``；處理途中出錯就不回條，平台逾時後再交一次，回覆代號不變。處理中的題目
+    被平台重交時不重做；超過可同時處理數量的題目先不收（不回條），平台稍後再交。品質探測也在池裡跑，
+    一次一輪，不擋住收訊。"""
+    from concurrent.futures import ThreadPoolExecutor
+
     compute = portal()
-
-    def on_message(envelope):
-        if getattr(compute, 'is_chat', None) is not None and compute.is_chat(envelope):
-            try:
-                chat = compute.ChatRequest.from_body(envelope.body)
-            except compute.ComputeError as error:
-                reply = compute.ChatReply(envelope.id, 'error', reason=str(error))
-            else:
-                reply = service.handle_chat(chat, envelope)
-            client.reply(envelope, envelope.sender, reply.to_body())
-            return
-        if compute.is_request(envelope):
-            try:
-                request = compute.ComputeRequest.from_body(envelope.body)
-            except compute.ComputeError as error:
-                reply = compute.ComputeReply(envelope.id, 'error', reason=str(error))
-            else:
-                reply = service.handle(request, envelope)
-            client.reply(envelope, envelope.sender, reply.to_body())
-            return
-        data = _settings_data(envelope)
-        if data is not None:
-            body = json.dumps(service.settings_reply(data, envelope), ensure_ascii=False).encode('utf-8')
-            client.reply(envelope, envelope.sender, body)
-            return
-        log.info('ignoring %s from %s: not a compute or settings request', envelope.id, envelope.sender)
-
+    shared = _SharedClient(client)
+    own_client, service.portal_client = service.portal_client, shared
     stop = stop or threading.Event()
-    while not stop.is_set():
-        client.listen(on_message, stop=stop, until=time.monotonic() + probe_every, wait=wait)
-        if not stop.is_set():
+    pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_LIMIT + 1, thread_name_prefix='mrc')
+    in_flight, guard = set(), threading.Lock()
+    probing, next_probe = threading.Event(), time.monotonic() + probe_every
+
+    def work(envelope):
+        try:
+            answer(envelope)
+        finally:
+            with guard:
+                in_flight.discard(envelope.id)
+
+    def answer(envelope):
+        try:
+            if getattr(compute, 'is_chat', None) is not None and compute.is_chat(envelope):
+                try:
+                    reply = service.handle_chat(compute.ChatRequest.from_body(envelope.body), envelope)
+                except compute.ComputeError as error:
+                    reply = compute.ChatReply(envelope.id, 'error', reason=str(error))
+            else:
+                try:
+                    reply = service.handle(compute.ComputeRequest.from_body(envelope.body), envelope)
+                except compute.ComputeError as error:
+                    reply = compute.ComputeReply(envelope.id, 'error', reason=str(error))
+            shared.reply(envelope, envelope.sender, reply.to_body())
+        except Exception:
+            log.exception('handler failed for message %s; it will be handed out again', envelope.id)
+            return
+        try:
+            shared.ack(envelope)
+        except Exception as error:  # 回覆已送出；回條沒成功時平台會再交一次，回覆代號相同、收據讀回不重付
+            log.warning('receipt for %s not delivered: %s', envelope.id, error)
+
+    def probe():
+        try:
+            service.run_due_probes()
+        except Exception:
+            log.exception('quality probes failed; will try again next round')
+        finally:
+            probing.clear()
+
+    failures = 0
+    try:
+        while not stop.is_set():
+            if time.monotonic() >= next_probe and not probing.is_set():
+                probing.set()
+                pool.submit(probe)
+                next_probe = time.monotonic() + probe_every
             try:
-                service.run_due_probes()
-            except Exception:
-                log.exception('quality probes failed; will try again next round')
+                batch = client.receive(wait=min(wait, probe_every), limit=20)
+                failures = 0
+            except Exception as error:
+                delay = backoff[min(failures, len(backoff) - 1)]
+                log.warning('portal unreachable, retrying in %.1fs: %s', delay, error)
+                stop.wait(delay)
+                failures += 1
+                continue
+            for envelope in batch:
+                if stop.is_set():
+                    break
+                if shared.offer(envelope):
+                    continue
+                is_work = compute.is_request(envelope) or (
+                    getattr(compute, 'is_chat', None) is not None and compute.is_chat(envelope))
+                if is_work:
+                    with guard:
+                        if envelope.id in in_flight or len(in_flight) >= service.slots():
+                            continue  # 處理中或滿了：不回條，平台稍後再交
+                        in_flight.add(envelope.id)
+                    pool.submit(work, envelope)
+                    continue
+                data = _settings_data(envelope)
+                if data is not None:
+                    body = json.dumps(service.settings_reply(data, envelope), ensure_ascii=False).encode('utf-8')
+                    shared.reply(envelope, envelope.sender, body)
+                    shared.ack(envelope)
+                    continue
+                shared.hold(envelope, time.monotonic())
+    finally:
+        pool.shutdown(wait=False)
+        service.portal_client = own_client
 
 
 class PortalWorkerVendor:
@@ -1240,6 +1428,7 @@ class Config:
     route: str = 'open_first'
     answer_note: str = ''
     ledger_prices: dict = None
+    max_load_per_cpu: float = DEFAULT_MAX_LOAD_PER_CPU
 
 
 def _cloud_model(item, role):
@@ -1256,7 +1445,8 @@ def load_config(path):
     cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
     catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
     return Config(local, cloud, catalog, data.get('route', 'open_first'), str(data.get('answer_note', '')),
-                  dict(data.get('ledger_prices') or {}))
+                  dict(data.get('ledger_prices') or {}),
+                  float(data.get('max_load_per_cpu', DEFAULT_MAX_LOAD_PER_CPU)))
 
 
 def load_quality_rules(path):
@@ -1266,7 +1456,7 @@ def load_quality_rules(path):
 
 def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrouter_key=None, anthropic_key=None,
                   anthropic_workspace_id=None, transports=None, catalog=(), route='open_first', quality_rules=None,
-                  clock=time.time, answer_note='', ledger_prices=None):
+                  clock=time.time, answer_note='', ledger_prices=None, max_load_per_cpu=DEFAULT_MAX_LOAD_PER_CPU):
     """組出 ``ComputeService``。``transports`` 給測試替換對外通道：``{'openrouter': ..., 'anthropic': ...}``。"""
     transports = transports or {}
     vendors = {}
@@ -1285,10 +1475,11 @@ def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrou
     if every:
         openrouter = transports.get(OPENROUTER) or (httpx.HTTPTransport() if openrouter_key else _NoOpenRouter())
         http = httpx.Client(transport=VendorTransport(openrouter, vendors))
-        client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
+        client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root), concurrent=True)
     service = ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
                              route=route, quality_rules=quality_rules or QualityRules(), clock=clock,
-                             answer_note=answer_note, ledger_prices=ledger_prices)
+                             answer_note=answer_note, ledger_prices=ledger_prices,
+                             max_load_per_cpu=max_load_per_cpu)
     if client is not None:
         client.bounded_unknown = lambda intent: service.intent_ceiling(intent) is not None
     return service
@@ -1331,7 +1522,7 @@ def main(argv=None):
                             anthropic_workspace_id=args.anthropic_workspace_id,
                             catalog=config.catalog, route=config.route,
                             quality_rules=load_quality_rules(args.config), answer_note=config.answer_note,
-                            ledger_prices=config.ledger_prices)
+                            ledger_prices=config.ledger_prices, max_load_per_cpu=config.max_load_per_cpu)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
     logging.getLogger('httpx').setLevel(logging.WARNING)  # 改由 _log_call 照實際廠商記錄
     service.admins = tuple(args.admin or DEFAULT_ADMINS)

@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import threading
 from time import perf_counter
 
 from .receipt_store import ReceiptStore
@@ -157,7 +158,7 @@ def rate_limit_rejection(record, requested_model, accepted_models, provider_name
 
 class Client(ReceiptStore):
     def __init__(self, http, key, root: Path, *, rejection_fee_policy=None, chat_timeout_s=180,
-                 bounded_unknown=None):
+                 bounded_unknown=None, concurrent=False):
         if not isinstance(key, str) or not key:
             raise ValueError("A nonempty credential must be supplied without logging it")
         super().__init__(root)
@@ -166,6 +167,11 @@ class Client(ReceiptStore):
         # 呼叫端（平台算力服務，#112）可放行費用不明、但已有回應且呼叫端能算出上限的呼叫：
         # ``bounded_unknown(intent)`` 回傳 True 時不擋新的付費呼叫，金額由呼叫端以上限計入。預設 None＝照舊全擋。
         self.bounded_unknown = bounded_unknown
+        # 同時呼叫（平台算力服務，#130 後續）：檔案鎖只在寫意向與寫結果時握，送出期間放開；「有未完成的
+        # 呼叫就擋新付費」跳過本程序正在進行的呼叫（_inflight）。上一個程序當掉留下的未完成呼叫照樣擋。
+        # 預設 False＝照舊一次一筆、整段握鎖。只支援沒有 before_post／dispatch 的呼叫。
+        self.concurrent = concurrent
+        self._inflight, self._inflight_lock = set(), threading.Lock()
         # 單次生成請求的等待上限；高推理強度的長答可調高（盲測用 600 秒），避免送出後才逾時留下未知費用。
         self.chat_timeout_s = chat_timeout_s
 
@@ -206,8 +212,10 @@ class Client(ReceiptStore):
 
     def _assert_resolved(self):
         seen = set()
+        with self._inflight_lock:
+            inflight = set(self._inflight)
         for directory in sorted((self.root / "calls").iterdir()):
-            if not directory.is_dir():
+            if not directory.is_dir() or directory.name in inflight:
                 continue
             if not (directory / "intent.json").exists() or not (directory / "response.json").exists():
                 raise UnresolvedCallsError("Incomplete call evidence blocks a new paid request: " + directory.name)
@@ -234,6 +242,8 @@ class Client(ReceiptStore):
             raise ValueError("Unexpected paid endpoint")
         directory = self._directory(cid)
         request_hash = hashlib.sha256(_encoded({"url": url, "payload": payload})).hexdigest()
+        if self.concurrent and before_post is None and dispatch is None:
+            return self._call_concurrently(cid, url, payload, directory, request_hash)
         with self._lock():
             intent = directory / "intent.json"
             if intent.exists():
@@ -315,6 +325,56 @@ class Client(ReceiptStore):
             if dispatch is not None:
                 dispatch.complete(record)
             return record
+
+    def _call_concurrently(self, cid, url, payload, directory, request_hash):
+        """同時呼叫：握鎖寫意向 → 放鎖送出 → 握鎖寫結果。意向與結果的寫法與 ``call`` 相同。"""
+        with self._lock():
+            intent = directory / "intent.json"
+            if intent.exists():
+                if _read(intent)["request_sha256"] != request_hash:
+                    raise ValueError("Resume payload or endpoint changed")
+                if (directory / "response.json").exists():
+                    return self._load(directory)
+                raise UnresolvedCallsError("Unresolved existing intent; paid request will not be resent")
+            self._assert_resolved()
+            directory.mkdir(exist_ok=True, mode=0o700)
+            _fsync_dir(directory.parent)
+            _immutable(intent, {"call_id": cid, "url": url, "payload": payload,
+                                "request_sha256": request_hash, "started_at": _now()})
+            with self._inflight_lock:
+                self._inflight.add(cid)
+        try:
+            started = perf_counter()
+            try:
+                response = self.http.post(url, json=payload,
+                                          headers={"Authorization": "Bearer " + self.key,
+                                                   "X-OpenRouter-Metadata": "enabled"},
+                                          timeout=self.chat_timeout_s, follow_redirects=False)
+                record = {"call_id": cid, "request_sha256": request_hash,
+                          "http_status": response.status_code, "elapsed_ms": (perf_counter() - started) * 1000,
+                          "raw": response.text.replace(self.key, "[REDACTED]"),
+                          "headers": {k.lower(): v for k, v in response.headers.items()
+                                      if k.lower() in {"x-generation-id", "x-request-id"} and self.key not in v},
+                          "finished_at": _now()}
+            except Exception as error:
+                record = {"call_id": cid, "request_sha256": request_hash, "http_status": None,
+                          "elapsed_ms": (perf_counter() - started) * 1000, "raw": None,
+                          "transport_error": type(error).__name__, "finished_at": _now()}
+                if _failed_before_request(self.http, url, error):
+                    record.update(not_dispatched=True, error="connect_failed_before_request")
+                else:
+                    record.update(interrupted=True, error="transport_failure")
+            with self._lock():
+                _immutable(directory / "response.json", record)
+                gid = usage(record)["generation_id"]
+                if gid and any(usage(self._load(p.parent))["generation_id"] == gid
+                               for p in (self.root / "calls").glob("*/response.json") if p.parent != directory):
+                    _immutable(directory / "duplicate-generation.json", {"generation_id": gid})
+                    record["duplicate_generation_id"] = True
+            return record
+        finally:
+            with self._inflight_lock:
+                self._inflight.discard(cid)
 
     def reconcile(self, cid):
         """GET existing generation only; returns the original record plus receipt.

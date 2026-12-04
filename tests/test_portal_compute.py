@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1159,3 +1160,111 @@ def test_a_retired_models_ledger_price_keeps_its_old_unknown_receipt_bounded(tmp
     reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0), SimpleNamespace(id='63' * 16))
     assert reply.status == 'ok' and cloud.calls == [HAIKU.address]
     assert service._spent()[1] == 1 and service._spent()[2] > 0
+
+
+# ---- 同時處理多題（#130 後續，12-04） ----
+
+class SlowCloud(Cloud):
+    """每次呼叫先等 ``delay`` 秒；記下同時在進行的最多呼叫數。"""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay, self.now, self.peak, self.lock = delay, 0, 0, threading.Lock()
+
+    def anthropic(self, request):
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+        try:
+            time.sleep(self.delay)
+            return super().anthropic(request)
+        finally:
+            with self.lock:
+                self.now -= 1
+
+
+def ask_together(link, names, **fields):
+    results, threads = {}, []
+    for name in names:
+        def one(name=name):
+            request = compute.ComputeRequest(f'{name} 問：一加一', prefer='cloud', max_cost_usd=1.0, **fields)
+            results[name] = compute.ask(link.client(name), 'mrc', request, timeout=30, poll=1)
+        threads.append(threading.Thread(target=one))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=40)
+    return results
+
+
+@pytest.fixture
+def calm_machine(monkeypatch):
+    """負載保護會在機器忙時降成一次一題；這幾項測試把負載固定為低。"""
+    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (0.1, 0.1, 0.1))
+
+
+def test_several_questions_are_answered_at_the_same_time(link, mrc_serving, calm_machine):
+    cloud = SlowCloud(0.6)  # 測試平台的重交時限是 1 秒
+    service = mrc_serving(cloud, local=(), models=(HAIKU,))
+    service.max_concurrent = 3
+    results = ask_together(link, ['甲', '乙', '丙'])
+    assert [reply.status for reply in results.values()] == ['ok'] * 3
+    assert cloud.peak >= 2
+
+
+def test_one_at_a_time_when_set_to_one(link, mrc_serving, calm_machine):
+    cloud = SlowCloud(0.3)
+    service = mrc_serving(cloud, local=(), models=(HAIKU,))
+    service.max_concurrent = 1
+    results = ask_together(link, ['甲', '乙'])
+    assert [reply.status for reply in results.values()] == ['ok'] * 2 and cloud.peak == 1
+
+
+def test_simultaneous_questions_cannot_spend_past_the_cap_together(tmp_path, calm_machine):
+    cloud = SlowCloud(1.0)
+    request = compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0)
+    ceiling = HAIKU.ceiling(request)
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd=ceiling * Decimal('1.5'),
+                            anthropic_key='test-anthropic', transports=cloud.transports())
+    replies = []
+    threads = [threading.Thread(target=lambda number=number: replies.append(
+        service.handle(request, SimpleNamespace(id=f'{70 + number:02d}' * 16)))) for number in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert sorted(reply.status for reply in replies) == ['ok', 'refused'] and len(cloud.calls) == 1
+    assert 'MRC 付費額度不夠' in next(reply for reply in replies if reply.status == 'refused').reason
+
+
+def test_high_machine_load_drops_to_one_question_at_a_time(tmp_path, monkeypatch):
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            transports=Cloud().transports())
+    service.max_concurrent = 4
+    monkeypatch.setattr(portal_compute.os, 'cpu_count', lambda: 4)
+    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (3.0, 0, 0))
+    assert service.slots() == 4
+    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (40.0, 0, 0))
+    assert service.slots() == 1
+
+
+def test_max_concurrent_is_a_checked_setting_that_survives_a_restart(tmp_path):
+    first = roles_service(tmp_path, Cloud())
+    for bad in (0, 9, 2.5, True, '3'):
+        with pytest.raises(portal_compute.SettingsError):
+            first.apply({'max_concurrent': bad}, '營運')
+    first.apply({'max_concurrent': 5}, '營運')
+    second = roles_service(tmp_path, Cloud())
+    second.load()
+    assert second.max_concurrent == 5 and second.settings()['max_concurrent'] == 5
+
+
+def test_a_crashed_runs_unfinished_call_still_blocks_new_paid_calls(tmp_path):
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            transports=Cloud().transports())
+    leftover = tmp_path / 'mrc' / 'calls' / 'leftover'
+    leftover.mkdir(parents=True)
+    (leftover / 'intent.json').write_text(json.dumps({'call_id': 'leftover', 'url': 'x', 'payload': {
+        'model': HAIKU.address, 'max_tokens': 16, 'messages': [{'role': 'user', 'content': 'x'}]}}))
+    reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0), SimpleNamespace(id='79' * 16))
+    assert reply.status == 'refused' and '結果不明' in reply.reason

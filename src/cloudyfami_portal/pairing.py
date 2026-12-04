@@ -1,19 +1,26 @@
-"""Handing a person's keys to their new device (ADR 0045). The platform passes the bundle on and cannot
-open it.
+"""Handing a person's keys to their new device (ADR 0045). The platform passes everything on and can
+neither open the bundle nor swap a key without the person seeing different digits on the two screens.
 
-The new device makes an X25519 key for this one pairing and shows its public half (in a QR code, with a
-6-digit code to type instead). The approving device seals the person's keys to it:
+Both screens show six digits that depend on a random value from each device, and the new device commits
+to its value before it sees the other one (as Bluetooth numeric comparison does). A platform in the middle
+that swapped either key gets one try at making the digits match: about one in a million.
 
-    e        = a fresh X25519 key of the approving device
-    key      = HKDF-SHA256(ikm = X25519(e, pairing key), salt = pairing code (ASCII),
-                           info = b'cloudyfami-pairing/v1' + e public + pairing key)
-    bundle   = e public (32) | nonce (12) | AES-256-GCM(key, nonce, plaintext, aad = b'cloudyfami-pairing/v1')
+    New device                                   Approving device (one of the person's own)
+    P = pairing key (X25519), n = 16 random bytes
+    sends P and commit(P, n) ─────────────────►  looks the pairing up by its 6-digit code
+                                                  E = its own X25519 key for this pairing, m = 16 random bytes
+                             ◄─────────────────  sends E and m
+    reveals n ───────────────────────────────►  checks commit(P, n); both show sas(P, E, n, m)
+                                                  after the person says the digits match:
+                             ◄─────────────────  bundle = seal(E, P, the person's private key)
+
+    commit(P, n) = sha256(b'cloudyfami-pairing-commit/v1' | P | n)
+    sas(P, E, n, m) = six digits of sha256(b'cloudyfami-pairing-sas/v1' | P | E | n | m)
+    key      = HKDF-SHA256(ikm = X25519(E, P), salt = the 6-digit code (ASCII), info = INFO | E | P)
+    bundle   = nonce (12) | AES-256-GCM(key, nonce, plaintext, aad = INFO)
     plaintext = JSON {"name": ..., "box_key": base64 of the raw 32-byte X25519 private key}
 
-Both screens show `check_digits(pairing key)`: four digits from its sha256. When the code was typed
-rather than scanned, the person compares them, so a platform that swapped the pairing key for its own
-is caught before the keys leave the old device. client.js implements the same layout; tests pin both
-to the vector in tests/test_pairing.py.
+client.js has to implement the same layout; tests/test_devices.py pins it with VECTOR.
 """
 import base64
 import hashlib
@@ -29,46 +36,65 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 INFO = b'cloudyfami-pairing/v1'
 KEY_BYTES = 32
 NONCE_BYTES = 12
+RANDOM_BYTES = 16
 
 
 class PairingError(ValueError):
     pass
 
 
-def check_digits(pairing_key):
-    """The four digits both screens show for a pairing key."""
-    return f'{int.from_bytes(hashlib.sha256(pairing_key).digest()[:4], "big") % 10000:04d}'
+def public(private_key):
+    return private_key.public_key().public_bytes_raw()
 
 
-def _key(shared, code, ephemeral_public, pairing_key):
+def commit(pairing_key, new_random):
+    return hashlib.sha256(b'cloudyfami-pairing-commit/v1' + pairing_key + new_random).digest()
+
+
+def sas(pairing_key, approver_key, new_random, approver_random):
+    """The six digits both screens show."""
+    digest = hashlib.sha256(b'cloudyfami-pairing-sas/v1' + pairing_key + approver_key + new_random
+                            + approver_random).digest()
+    return f'{int.from_bytes(digest[:8], "big") % 10**6:06d}'
+
+
+def check_revealed(pairing_key, commitment, new_random):
+    if not isinstance(new_random, bytes) or len(new_random) != RANDOM_BYTES \
+            or commit(pairing_key, new_random) != commitment:
+        raise PairingError('新裝置揭露的亂數和它先前的承諾不符，這次配對可能被人從中竄改；請重新開始')
+
+
+def _key(shared, code, approver_key, pairing_key):
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=code.encode('ascii'),
-                info=INFO + ephemeral_public + pairing_key).derive(shared)
+                info=INFO + approver_key + pairing_key).derive(shared)
 
 
-def seal_bundle(pairing_key, code, name, box_private, *, ephemeral=None, nonce=None):
-    """The approving device's side: `box_private` is the person's X25519 private key."""
+def _exchange(private_key, peer_public):
+    try:
+        return private_key.exchange(X25519PublicKey.from_public_bytes(peer_public))
+    except ValueError as error:   # a low-order or malformed key
+        raise PairingError('配對用的金鑰不對') from error
+
+
+def seal_bundle(approver_private, pairing_key, code, name, box_private, *, nonce=None):
+    """The approving device's side: seal the person's X25519 private key to the new device."""
     if not isinstance(pairing_key, bytes) or len(pairing_key) != KEY_BYTES:
         raise PairingError('a pairing key is 32 raw bytes')
-    ephemeral = ephemeral or X25519PrivateKey.generate()
-    ephemeral_public = ephemeral.public_key().public_bytes_raw()
-    shared = ephemeral.exchange(X25519PublicKey.from_public_bytes(pairing_key))
+    shared = _exchange(approver_private, pairing_key)
     nonce = nonce or os.urandom(NONCE_BYTES)
     plaintext = json.dumps({'name': name, 'box_key': base64.b64encode(box_private.private_bytes_raw()).decode('ascii')},
                            ensure_ascii=False).encode('utf-8')
-    sealed = AESGCM(_key(shared, code, ephemeral_public, pairing_key)).encrypt(nonce, plaintext, INFO)
-    return ephemeral_public + nonce + sealed
+    return nonce + AESGCM(_key(shared, code, public(approver_private), pairing_key)).encrypt(nonce, plaintext, INFO)
 
 
-def open_bundle(pairing_private, code, bundle):
+def open_bundle(pairing_private, approver_key, code, bundle):
     """The new device's side: returns (name, X25519 private key)."""
-    if not isinstance(bundle, bytes) or len(bundle) <= KEY_BYTES + NONCE_BYTES + 16:
+    if not isinstance(bundle, bytes) or len(bundle) <= NONCE_BYTES + 16:
         raise PairingError('the bundle is too short')
-    ephemeral_public, nonce, sealed = bundle[:KEY_BYTES], bundle[KEY_BYTES:KEY_BYTES + NONCE_BYTES], \
-        bundle[KEY_BYTES + NONCE_BYTES:]
-    pairing_key = pairing_private.public_key().public_bytes_raw()
-    shared = pairing_private.exchange(X25519PublicKey.from_public_bytes(ephemeral_public))
+    shared = _exchange(pairing_private, approver_key)
     try:
-        plaintext = AESGCM(_key(shared, code, ephemeral_public, pairing_key)).decrypt(nonce, sealed, INFO)
+        plaintext = AESGCM(_key(shared, code, approver_key, public(pairing_private))).decrypt(
+            bundle[:NONCE_BYTES], bundle[NONCE_BYTES:], INFO)
         data = json.loads(plaintext)
         return data['name'], X25519PrivateKey.from_private_bytes(base64.b64decode(data['box_key']))
     except (InvalidTag, ValueError, KeyError, TypeError) as error:

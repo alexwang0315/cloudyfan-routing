@@ -270,9 +270,9 @@ HCA 那邊的規則（由 HCA 實作）：set 全部檢查通過才一起套用�
 **新裝置加入（網頁版由住戶端頁面實作，下面是命令列版）：**
 
 ```bash
-# 新裝置，例如 Scout：開始配對，印出 6 碼配對碼與 4 碼比對碼，等舊裝置同意
-python3 -m cloudyfami_portal pair --url <平台網址> --label Scout
-# 同一個人已登入的舊裝置：核對比對碼一樣，再同意，把金鑰交給新裝置
+# 新裝置，例如 Scout：說要加入誰，印出 6 碼配對碼，之後再印出 6 位數比對碼，等舊裝置同意
+python3 -m cloudyfami_portal pair --url <平台網址> --name 爸爸 --label Scout
+# 同一個人已登入的舊裝置：兩邊的比對碼一樣，再同意，把金鑰交給新裝置
 python3 -m cloudyfami_portal approve <配對碼>
 # 或者用營運端給的邀請碼
 python3 -m cloudyfami_portal redeem <邀請碼> --url <平台網址> --label 新手機
@@ -282,21 +282,27 @@ python3 -m cloudyfami_portal devices remove <裝置代號>
 ```
 
 - 配對碼 10 分鐘內有效、只能用一次。新裝置拿到的登入碼存在 `<狀態資料夾>/tokens/<名稱>.token`，權限 600。
-- 金鑰交接時，舊裝置用新裝置的臨時公鑰把私鑰加密，平台只轉交、解不開。打配對碼的時候，兩邊畫面的 4 位數比對碼要一樣，才按同意，這樣平台換不掉臨時公鑰。格式在 `pairing.py`，固定的測試值在 `tests/test_devices.py` 的 `VECTOR`。
+- 新裝置要說明加入誰，只有那個人自己的裝置查得到這個配對碼、能同意。
+- 金鑰交接時，舊裝置用新裝置的臨時公鑰把私鑰加密，平台只轉交、解不開。
+  - 兩邊畫面各顯示一組 6 位數比對碼，由兩台裝置各出的亂數算出；新裝置先承諾自己的亂數，看到舊裝置的亂數後才揭露。
+  - 平台若從中換掉任何一把臨時公鑰，兩邊的數字會不同，平台只有約百萬分之一的機會湊對。所以一定要兩邊一樣才按同意。
+  - 格式在 `pairing.py`，固定的測試值在 `tests/test_devices.py` 的 `VECTOR`。
 - 一個人最多 5 台裝置。移除後那台的登入碼立刻失效。移除的那台仍留著私鑰副本，裝置被偷時，之後要換一把新金鑰（下一批做：由家人或營運端替新金鑰背書）。
 - 現有每個客戶端的登入碼，在平台第一次用新版開資料庫時，自動成為它的「原本的裝置」，不用重新登入。
 
-**平台介面（新裝置還沒有登入碼，所以標「不用」的那幾個不需要登入碼；同一個網路位置每分鐘最多 10 次）：**
+**平台介面（新裝置還沒有登入碼，所以標「不用」的那幾個不需要登入碼。開始配對與兌換邀請碼，同一個網路位置每分鐘最多 10 次；網路位置只在連線來自本機的通道時才看 `CF-Connecting-IP`）：**
 
 | 方法與路徑 | 登入碼 | 內容 |
 |---|---|---|
 | `GET /v1/me` | 要 | `name`、`family`、`household`、`title`、`device`（這台的代號）、`devices`、`members`（家族名冊） |
 | `GET /v1/family` | 要 | `family`、`members: [{name, household, title, hca, external}]` |
 | `GET /v1/devices`、`DELETE /v1/devices/<代號>` | 要 | 自己的裝置；只能移除自己的 |
-| `POST /v1/pairings` | 不用 | `{label, pairing_key}`（臨時公鑰，base64）→ `{id, code, secret, expires_at}` |
-| `GET /v1/pairings/<配對碼>` | 要（舊裝置） | `{label, pairing_key, expires_at}` |
-| `POST /v1/pairings/<配對碼>/approve` | 要（舊裝置） | `{bundle}`（base64） |
-| `POST /v1/pairings/<代號>/result` | 不用，帶 `{secret}` | 還沒同意時回 `{waiting: true}`；同意後回 `{name, token, device, bundle}`，只回一次 |
+| `POST /v1/pairings` | 不用 | `{name, label, pairing_key, commitment}`（base64）→ `{id, code, secret, expires_at}` |
+| `GET /v1/pairings/<配對碼>` | 要，只限 `name` 本人（每分鐘 60 次） | `{label, pairing_key, commitment, approver_key, new_random, expires_at}`，後兩項還沒有時是 null |
+| `POST /v1/pairings/<配對碼>/join` | 要，只限本人 | `{approver_key, approver_random}`，只能一次 |
+| `POST /v1/pairings/<代號>/follow` | 不用，帶 `{secret}`，不限次數 | 還沒同意：`{waiting: true, name, approver_key, approver_random}`（舊裝置還沒加入時後兩項是 null）；同意後：`{name, token, device, bundle}`，只回一次 |
+| `POST /v1/pairings/<代號>/reveal` | 不用，帶 `{secret, new_random}` | 舊裝置加入後，新裝置揭露自己的亂數，只能一次 |
+| `POST /v1/pairings/<配對碼>/approve` | 要，只限本人 | `{bundle}`（base64），新裝置揭露後才能送 |
 | `POST /v1/invites/redeem` | 不用 | `{code, label}` → `{name, token, device}` |
 
 ## 身分與憑證

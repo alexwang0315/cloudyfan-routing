@@ -9,12 +9,11 @@ A new device gets its token one of two ways, neither of which puts anything in t
 - An invite code from the operator's console: 8 characters, one use, 15 minutes (72 hours for a new
   member a family asked for). Redeeming it gives the device a token; the device then makes or receives
   the person's keys.
-- Pairing with one of the person's own devices. The new device starts a pairing with a key made for this
-  one pairing and gets a 6-digit code; the person's other device looks the pairing up by that code,
-  checks that both screens show the same 4 digits (from that key), and approves it with a bundle: the
-  person's private keys, sealed to that key (`pairing.seal_bundle`). The platform passes the bundle on
-  and cannot open it. The new device collects its token and the bundle once, with a secret only it
-  holds. A pairing lasts 10 minutes and is used once.
+- Pairing with one of the person's own devices, which hands the keys over (see `pairing` for the
+  steps). The new device names whom it is joining; only that person's devices may look the pairing up
+  by its 6-digit code and approve it. The platform relays the keys, randoms and bundle and can open
+  nothing; both screens show six digits a swapped key would change. The new device follows the
+  pairing and collects its token with a secret only it holds. A pairing lasts 10 minutes and is used once.
 
 The platform keeps the sha256 of every token and of every invite code and pairing secret, never the
 values themselves.
@@ -22,7 +21,6 @@ values themselves.
 import base64
 import hashlib
 import secrets
-import sqlite3
 from dataclasses import dataclass
 
 TOKEN_PREFIX = 'cfp_'
@@ -32,6 +30,8 @@ INVITE_SECONDS = 15 * 60
 FAMILY_INVITE_SECONDS = 72 * 3600
 PAIRING_SECONDS = 10 * 60
 PAIRING_KEY_BYTES = 32
+RANDOM_BYTES = 16
+COMMITMENT_BYTES = 32
 MAX_BUNDLE_BYTES = 4096
 MAX_DEVICES = 5
 MAX_LABEL = 40
@@ -61,13 +61,17 @@ CREATE TABLE IF NOT EXISTS pairings (
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL,
     secret_sha256 TEXT NOT NULL,
+    principal TEXT NOT NULL,
     label TEXT NOT NULL,
     pairing_key BLOB NOT NULL,
+    commitment BLOB NOT NULL,
+    approver_key BLOB,
+    approver_random BLOB,
+    new_random BLOB,
+    bundle BLOB,
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL,
-    principal TEXT,
-    bundle BLOB,
-    approved_by TEXT,
+    approved_at REAL,
     collected_at REAL
 )
 ''')
@@ -147,23 +151,28 @@ class Devices:
                                  (secrets.token_hex(8), principal, label, token_sha256, how, self._clock()))
 
     def add(self, principal, label, how):
-        """A new device for `principal`; returns (Device, token)."""
+        """A new device for `principal`; returns (Device, token). Counting and adding happen under one lock,
+        so two devices joining at once cannot pass the limit together."""
         label = check_label(label)
-        if len(self.list(principal)) >= MAX_DEVICES:
-            raise DeviceError(f'{principal} 已經有 {MAX_DEVICES} 台裝置，請先移除一台不用的')
-        token = new_token()
-        device_id = secrets.token_hex(8)
+        token, device_id = new_token(), secrets.token_hex(8)
         with self._lock:
+            count = self._db.execute('SELECT COUNT(*) FROM devices WHERE principal = ? AND removed_at IS NULL',
+                                     (principal,)).fetchone()[0]
+            if count >= MAX_DEVICES:
+                raise DeviceError(f'{principal} 已經有 {MAX_DEVICES} 台裝置，請先移除一台不用的')
             self._db.execute('INSERT INTO devices (id, principal, label, token_sha256, how, created_at)'
                              ' VALUES (?, ?, ?, ?, ?, ?)', (device_id, principal, label, digest(token), how, self._clock()))
         return self.get(device_id), token
 
+    def _room(self, principal):
+        if not self._clients(principal):
+            raise DeviceError(f'{principal} 已經停用，不能再加裝置')
+        if len(self.list(principal)) >= MAX_DEVICES:
+            raise DeviceError(f'{principal} 已經有 {MAX_DEVICES} 台裝置，請先移除一台不用的')
+
     def replace_all(self, principal, label, how):
         """Remove every device of `principal` and give it one new one: the operator's new token."""
-        now = self._clock()
-        with self._lock:
-            self._db.execute('UPDATE devices SET removed_at = ? WHERE principal = ? AND removed_at IS NULL',
-                             (now, principal))
+        self.forget(principal)
         return self.add(principal, label, how)
 
     def by_token(self, token):
@@ -224,89 +233,130 @@ class Devices:
         now = self._clock()
         with self._lock:
             row = self._db.execute('SELECT * FROM invites WHERE code_sha256 = ?', (digest(code),)).fetchone()
-            if row is None or row['used_at'] is not None or row['expires_at'] < now:
-                raise DeviceError('邀請碼不對、已經用過或已過期，請向 Cloudyfami 再要一組')
+        if row is None or row['used_at'] is not None or row['expires_at'] < now:
+            raise DeviceError('邀請碼不對、已經用過或已過期，請向 Cloudyfami 再要一組')
+        self._room(row['principal'])   # before using the invite up, so a full or disabled account keeps it
+        with self._lock:
             claimed = self._db.execute('UPDATE invites SET used_at = ? WHERE code_sha256 = ? AND used_at IS NULL',
                                        (now, digest(code))).rowcount
         if not claimed:
             raise DeviceError('邀請碼不對、已經用過或已過期，請向 Cloudyfami 再要一組')
-        if not self._clients(row['principal']):
-            raise DeviceError('這組邀請碼的對象已經停用')
         device, token = self.add(row['principal'], label, 'invite')
         with self._lock:
             self._db.execute('UPDATE invites SET device = ? WHERE code_sha256 = ?', (device.id, digest(code)))
         return device, token
 
-    # ----- pairing
+    # ----- pairing (see `pairing` for the steps and the cryptography)
 
-    def start_pairing(self, label, pairing_key):
-        """A new device asks to join someone's devices. Returns (pairing id, 6-digit code, secret, expiry)."""
+    def start_pairing(self, principal, label, pairing_key, commitment):
+        """A new device asks to join `principal`'s devices. Returns (pairing id, 6-digit code, secret, expiry)."""
         label = check_label(label)
-        if not isinstance(pairing_key, bytes) or len(pairing_key) != PAIRING_KEY_BYTES:
-            raise DeviceError(f'配對用的金鑰要是 {PAIRING_KEY_BYTES} 位元組')
+        if not isinstance(pairing_key, bytes) or len(pairing_key) != PAIRING_KEY_BYTES \
+                or not isinstance(commitment, bytes) or len(commitment) != COMMITMENT_BYTES:
+            raise DeviceError('配對資料不完整')
+        if not isinstance(principal, str) or not self._clients(principal):
+            raise DeviceError('找不到這個名稱；請輸入你在 Cloudyfami 的名稱，例如「爸爸」')
         now = self._clock()
         pairing_id, secret = secrets.token_hex(8), secrets.token_urlsafe(24)
         with self._lock:
             self._db.execute('DELETE FROM pairings WHERE expires_at < ?', (now - 3600,))
-            live = {row['code'] for row in self._db.execute('SELECT code FROM pairings WHERE expires_at >= ?', (now,))}
-            code = next(code for code in (f'{secrets.randbelow(10**6):06d}' for _ in range(100)) if code not in live)
-            self._db.execute('INSERT INTO pairings (id, code, secret_sha256, label, pairing_key, created_at, expires_at)'
-                             ' VALUES (?, ?, ?, ?, ?, ?, ?)',
-                             (pairing_id, code, digest(secret), label, pairing_key, now, now + PAIRING_SECONDS))
+            for _ in range(20):
+                code = f'{secrets.randbelow(10**6):06d}'
+                if self._db.execute('SELECT 1 FROM pairings WHERE code = ? AND expires_at >= ?', (code, now)).fetchone() is None:
+                    break
+            else:
+                raise DeviceError('現在配對的人太多，請過幾分鐘再試')
+            self._db.execute('INSERT INTO pairings (id, code, secret_sha256, principal, label, pairing_key, commitment,'
+                             ' created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                             (pairing_id, code, digest(secret), principal, label, pairing_key, commitment, now,
+                              now + PAIRING_SECONDS))
         return pairing_id, code, secret, now + PAIRING_SECONDS
 
-    def _waiting(self, code):
+    def _live(self, code, principal):
+        """The pairing `principal` may act on, by its code."""
         if not isinstance(code, str) or not code.isdigit() or len(code) != 6:
             raise DeviceError('配對碼是 6 位數字')
         with self._lock:
-            row = self._db.execute('SELECT * FROM pairings WHERE code = ? AND expires_at >= ? AND principal IS NULL',
-                                   (code, self._clock())).fetchone()
+            row = self._db.execute('SELECT * FROM pairings WHERE code = ? AND principal = ? AND expires_at >= ?'
+                                   ' AND approved_at IS NULL', (code, principal, self._clock())).fetchone()
         if row is None:
             raise DeviceError('找不到這個配對碼，或它已經過期、已經用過；請在新裝置上重新開始')
         return row
 
-    def pairing(self, code):
-        """What the approving device shows: the new device's name and the key it will seal to."""
-        row = self._waiting(code)
-        return {'label': row['label'], 'pairing_key': base64.b64encode(row['pairing_key']).decode('ascii'),
+    def pairing(self, code, principal):
+        """What the approving device sees: the new device's name and key, and once both randoms are in, the
+        new device's random so it can check the commitment and show the digits."""
+        row = self._live(code, principal)
+        return {'label': row['label'], 'pairing_key': _b64(row['pairing_key']), 'commitment': _b64(row['commitment']),
+                'approver_key': _b64(row['approver_key']), 'new_random': _b64(row['new_random']),
                 'expires_at': row['expires_at']}
 
+    def join(self, code, principal, approver_key, approver_random):
+        """The approving device sends its key and random, once, before it learns the new device's random."""
+        if not isinstance(approver_key, bytes) or len(approver_key) != PAIRING_KEY_BYTES \
+                or not isinstance(approver_random, bytes) or len(approver_random) != RANDOM_BYTES:
+            raise DeviceError('配對資料不完整')
+        row = self._live(code, principal)
+        with self._lock:
+            done = self._db.execute('UPDATE pairings SET approver_key = ?, approver_random = ? WHERE id = ?'
+                                    ' AND approver_key IS NULL', (approver_key, approver_random, row['id'])).rowcount
+        if not done:
+            raise DeviceError('這個配對已經有另一台裝置在處理了')
+
+    def reveal(self, pairing_id, secret, new_random):
+        """The new device reveals its random, once, after the approving device sent its own."""
+        row = self._own(pairing_id, secret)
+        if not isinstance(new_random, bytes) or len(new_random) != RANDOM_BYTES:
+            raise DeviceError('配對資料不完整')
+        with self._lock:
+            done = self._db.execute('UPDATE pairings SET new_random = ? WHERE id = ? AND approver_key IS NOT NULL'
+                                    ' AND new_random IS NULL', (new_random, row['id'])).rowcount
+        if not done:
+            raise DeviceError('現在還不能揭露，或已經揭露過了')
+
     def approve(self, code, principal, bundle):
-        """One of `principal`'s devices approves the pairing, handing over its keys sealed to the new device."""
+        """The approving device hands over the person's keys sealed to the new device, after the person
+        compared the digits."""
         if not isinstance(bundle, bytes) or not 0 < len(bundle) <= MAX_BUNDLE_BYTES:
             raise DeviceError('交接的金鑰包不對')
-        if len(self.list(principal)) >= MAX_DEVICES:
-            raise DeviceError(f'已經有 {MAX_DEVICES} 台裝置，請先移除一台不用的')
-        row = self._waiting(code)
+        row = self._live(code, principal)
+        if row['new_random'] is None:
+            raise DeviceError('新裝置還沒完成比對，請稍候')
+        self._room(principal)
         with self._lock:
-            done = self._db.execute('UPDATE pairings SET principal = ?, bundle = ?, approved_by = ? WHERE id = ?'
-                                    ' AND principal IS NULL', (principal, bundle, principal, row['id'])).rowcount
+            done = self._db.execute('UPDATE pairings SET bundle = ?, approved_at = ? WHERE id = ? AND approved_at IS NULL',
+                                    (bundle, self._clock(), row['id'])).rowcount
         if not done:
             raise DeviceError('這個配對碼已經用過了')
         return {'label': row['label']}
 
-    def collect(self, pairing_id, secret):
-        """The new device collects its token and the bundle, once. None while no device approved yet."""
+    def _own(self, pairing_id, secret):
         with self._lock:
             row = self._db.execute('SELECT * FROM pairings WHERE id = ?', (pairing_id,)).fetchone()
         if row is None or not isinstance(secret, str) or not secrets.compare_digest(row['secret_sha256'], digest(secret)):
             raise DeviceError('找不到這次配對')
         if row['collected_at'] is not None:
             raise DeviceError('這次配對已經完成，不能再領一次')
-        if row['principal'] is None:
-            if row['expires_at'] < self._clock():
-                raise DeviceError('配對已經過期，請重新開始')
-            return None
+        if row['approved_at'] is None and row['expires_at'] < self._clock():
+            raise DeviceError('配對已經過期，請重新開始')
+        return row
+
+    def follow(self, pairing_id, secret):
+        """Where the new device's pairing stands. Once approved: its token and the bundle, once."""
+        row = self._own(pairing_id, secret)
+        if row['approved_at'] is None:
+            return {'name': row['principal'], 'approver_key': _b64(row['approver_key']),
+                    'approver_random': _b64(row['approver_random']), 'waiting': True}
+        self._room(row['principal'])
+        device, token = self.add(row['principal'], row['label'], 'paired')
         with self._lock:
             claimed = self._db.execute('UPDATE pairings SET collected_at = ?, bundle = NULL WHERE id = ?'
                                        ' AND collected_at IS NULL', (self._clock(), pairing_id)).rowcount
-        if not claimed:
+        if not claimed:   # another request collected it in between: the device just added is not theirs
+            self.remove(row['principal'], device.id)
             raise DeviceError('這次配對已經完成，不能再領一次')
-        if not self._clients(row['principal']):
-            raise DeviceError('核准的人已經停用')
-        try:
-            device, token = self.add(row['principal'], row['label'], 'paired')
-        except sqlite3.IntegrityError as error:  # pragma: no cover - a token collision
-            raise DeviceError('請重新開始配對') from error
-        return {'name': row['principal'], 'token': token, 'device': device.to_json(),
-                'bundle': base64.b64encode(bytes(row['bundle'])).decode('ascii')}
+        return {'name': row['principal'], 'token': token, 'device': device.to_json(), 'bundle': _b64(row['bundle'])}
+
+
+def _b64(value):
+    return None if value is None else base64.b64encode(bytes(value)).decode('ascii')

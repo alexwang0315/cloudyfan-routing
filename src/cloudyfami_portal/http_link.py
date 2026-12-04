@@ -17,7 +17,7 @@ from urllib import error, parse, request
 
 from .acked import AckedIds
 from .connectivity import Connectivity, Mode
-from .devices import PAIRING_KEY_BYTES, DeviceError
+from .devices import COMMITMENT_BYTES, PAIRING_KEY_BYTES, RANDOM_BYTES, DeviceError
 from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import KeyChanged, NoKey, UnknownPeer
@@ -58,15 +58,19 @@ _LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1
 CORS_METHODS = 'GET, POST, PUT, DELETE'
 CORS_HEADERS = 'Authorization, Content-Type'
 OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)),
-               # ADR 0045: a new device has no token yet. These take a secret, an invite code or nothing but a
-               # pairing key in the body, and each address may call them PAIRING_PER_MINUTE times a minute.
+               # ADR 0045: a new device has no token yet. Starting a pairing and redeeming an invite are limited
+               # to PAIRING_PER_MINUTE a minute for each address; following a pairing takes its secret instead.
                ('POST', ('v1', 'pairings')), ('POST', ('v1', 'invites', 'redeem'))}
 PAIRING_PER_MINUTE = 10
+LOOKUPS_PER_MINUTE = 60
 
 
 def _open_route(method, parts):
-    return (method, tuple(parts)) in OPEN_ROUTES or (method == 'POST' and len(parts) == 4 and parts[:2] == [
-        'v1', 'pairings'] and parts[3] == 'result')
+    return (method, tuple(parts)) in OPEN_ROUTES or _follows_pairing(method, parts)
+
+
+def _follows_pairing(method, parts):
+    return method == 'POST' and len(parts) == 4 and parts[:2] == ['v1', 'pairings'] and parts[3] in ('follow', 'reveal')
 
 
 def _b64(data, field, size=None):
@@ -153,12 +157,15 @@ def _bearer(header):
 
 
 def _client_address(handler):
-    """The caller's address. Behind a tunnel or proxy, the address it reports."""
-    for header in ('CF-Connecting-IP', 'X-Forwarded-For'):
-        value = handler.headers.get(header)
-        if value:
-            return value.split(',')[0].strip()
-    return handler.client_address[0]
+    """The caller's address. A tunnel or proxy on this computer reports the real one in a header; a caller
+    that reaches the platform directly could write any header, so its own address counts."""
+    peer = handler.client_address[0]
+    if peer in ('127.0.0.1', '::1'):
+        for header in ('CF-Connecting-IP', 'X-Forwarded-For'):
+            value = handler.headers.get(header)
+            if value:
+                return value.split(',')[0].strip()
+    return peer
 
 
 class AccessLog:
@@ -244,7 +251,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
                 self._body = self._read_body()
                 if _open_route(method, parts):
-                    if method == 'POST':
+                    if method == 'POST' and not _follows_pairing(method, parts):
                         rate.take(f'address {_client_address(self)}', PAIRING_PER_MINUTE)
                 else:
                     found = registry.authenticate_device(_bearer(self.headers.get('Authorization')))
@@ -358,16 +365,25 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 case 'POST', ['v1', 'pairings']:
                     data = self._json()
                     pairing_id, code, secret, expires_at = devices.start_pairing(
-                        data.get('label'), _b64(data, 'pairing_key', PAIRING_KEY_BYTES))
+                        data.get('name'), data.get('label'), _b64(data, 'pairing_key', PAIRING_KEY_BYTES),
+                        _b64(data, 'commitment', COMMITMENT_BYTES))
                     return 200, {'id': pairing_id, 'code': code, 'secret': secret, 'expires_at': expires_at}
                 case 'GET', ['v1', 'pairings', code]:
-                    client()
-                    return 200, devices.pairing(code)
+                    rate.take(f'pairing lookups {client().name}', LOOKUPS_PER_MINUTE)
+                    return 200, devices.pairing(code, principal.name)
+                case 'POST', ['v1', 'pairings', code, 'join']:
+                    data = self._json()
+                    devices.join(code, client().name, _b64(data, 'approver_key', PAIRING_KEY_BYTES),
+                                 _b64(data, 'approver_random', RANDOM_BYTES))
+                    return 200, {'joined': True}
                 case 'POST', ['v1', 'pairings', code, 'approve']:
                     return 200, devices.approve(code, client().name, _b64(self._json(), 'bundle'))
-                case 'POST', ['v1', 'pairings', pairing_id, 'result']:
-                    result = devices.collect(pairing_id, self._json().get('secret'))
-                    return 200, result or {'waiting': True}
+                case 'POST', ['v1', 'pairings', pairing_id, 'follow']:
+                    return 200, devices.follow(pairing_id, self._json().get('secret'))
+                case 'POST', ['v1', 'pairings', pairing_id, 'reveal']:
+                    data = self._json()
+                    devices.reveal(pairing_id, data.get('secret'), _b64(data, 'new_random', RANDOM_BYTES))
+                    return 200, {'revealed': True}
                 case 'POST', ['v1', 'invites', 'redeem']:
                     data = self._json()
                     device, token = devices.redeem(data.get('code'), data.get('label'))
@@ -730,7 +746,7 @@ class PortalClient:
         return self._call('GET', '/v1/devices')
 
     def remove_device(self, device_id):
-        return self._retrying('DELETE', f'/v1/devices/{parse.quote(device_id, safe="")}')
+        return self._call('DELETE', f'/v1/devices/{parse.quote(device_id, safe="")}')
 
     def contacts(self):
         """Whom this client may message and why, and the consents waiting on one side (#98)."""

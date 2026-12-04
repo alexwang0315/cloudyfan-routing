@@ -51,6 +51,9 @@ class RateLimiter:
         """Count one submission by `sender`, or raise QuotaExceeded if it already made `per_minute`."""
         now = self._clock()
         with self._lock:
+            if len(self._recent) > 10000:   # keys nobody used for a minute, e.g. many addresses
+                for key in [key for key, times in self._recent.items() if not times or times[-1] <= now - WINDOW]:
+                    del self._recent[key]
             recent = self._recent.setdefault(sender, deque())
             while recent and recent[0] <= now - WINDOW:
                 recent.popleft()

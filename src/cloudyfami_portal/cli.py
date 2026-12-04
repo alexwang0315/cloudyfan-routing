@@ -332,8 +332,10 @@ def _save_token(args, name, token):
 
     folder = state_folder(args) / 'tokens'
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.chmod(0o700)
     path = folder / f'{parse.quote(name, safe="")}.token'
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as target:
         target.write(token + '\n')
     return path
@@ -342,6 +344,8 @@ def _save_token(args, name, token):
 def cmd_devices(args):
     client = _client(args)
     if args.action == 'remove':
+        if not args.device:
+            raise SettingsError('devices remove needs the device id (see devices list)')
         client.remove_device(args.device)
         print(f'已移除裝置 {args.device}，它的登入碼立刻失效。', file=sys.stderr)
         return 0
@@ -362,13 +366,16 @@ def cmd_pair(args):
 
     if not args.url:
         raise SettingsError('pair needs --url, the platform this device joins')
-    pairing = joining.start(args.url, args.label)
-    print(f'配對碼 {pairing.code}，比對碼 {pairing.check_digits}。請在你已登入的另一台裝置上執行：\n'
-          f'  cloudyfami-portal approve {pairing.code}\n'
-          f'確認那邊顯示的比對碼也是 {pairing.check_digits}，再同意。10 分鐘內有效。', flush=True)
-    name, token, private_key = pairing.wait()
-    KeyStore(state_folder(args), name).install(private_key)
+    pairing = joining.start(args.url, args.name, args.label)
+    print(f'配對碼 {pairing.code}。請在 {args.name} 已登入的另一台裝置上執行：\n'
+          f'  cloudyfami-portal approve {pairing.code}\n10 分鐘內有效。', flush=True)
+
+    def show(digits):
+        print(f'比對碼 {digits}：另一台裝置上顯示的 6 位數字一樣，才在那台按同意。', flush=True)
+
+    name, token, private_key = pairing.wait(show)
     path = _save_token(args, name, token)
+    KeyStore(state_folder(args), name).install(private_key)
     print(f'這台裝置已登入為 {name}，金鑰已交接。登入碼存在 {path}，之後用 --name {name} --token-file {path}。')
     return 0
 
@@ -378,16 +385,17 @@ def cmd_approve(args):
     from . import joining
 
     client = _sealing_client(args)
-    label, digits, pairing_key = joining.look_up(client, args.code)
-    print(f'要讓「{label}」成為 {client.name} 的新裝置，並把金鑰交給它。新裝置顯示的比對碼應該是 {digits}。',
-          flush=True)
+    approval = joining.Approval.begin(client, args.code)
+    print(f'「{approval.label}」要成為 {client.name} 的新裝置。等它顯示比對碼…', flush=True)
+    digits = approval.digits()
+    print(f'這邊的比對碼是 {digits}。', flush=True)
     if not args.yes:
-        answer = input('兩邊的比對碼一樣嗎？輸入 y 同意：').strip().lower()
+        answer = input('新裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower()
         if answer != 'y':
-            print('沒有同意，什麼都沒交出去。', file=sys.stderr)
+            print('沒有同意，什麼都沒交出去。數字不一樣時，可能有人從中竄改，請在新裝置上重新開始。', file=sys.stderr)
             return 1
-    joining.approve(client, args.code, pairing_key)
-    print(f'已同意，「{label}」可以用了。', file=sys.stderr)
+    approval.approve()
+    print(f'已同意，「{approval.label}」可以用了。', file=sys.stderr)
     return 0
 
 
@@ -931,6 +939,7 @@ def build_parser():
     devices.add_argument('device', nargs='?', help='the device id to remove (from devices list)')
     pair = commands.add_parser('pair', help='sign this device in by pairing with one of your other devices')
     pair.add_argument('--url', help='the platform URL')
+    pair.add_argument('--name', required=True, help='your name on the platform, the person this device joins')
     pair.add_argument('--label', required=True, help='what to call this device, e.g. Scout')
     pair.add_argument('--state-dir', help=f'where keys and tokens are kept (default: {DEFAULT_STATE_DIR})')
     approve = commands.add_parser('approve', help="approve a new device's pairing code and hand it your keys")

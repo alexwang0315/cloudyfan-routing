@@ -13,7 +13,15 @@ from cloudyfami_portal.devices import MAX_DEVICES, DeviceError
 from cloudyfami_portal.http_link import DeviceRefused, HttpLink, PortalClient, Unauthorized
 from cloudyfami_portal.identity import Registry, Role
 from cloudyfami_portal.keys import KeyStore
-from cloudyfami_portal.pairing import PairingError, check_digits, open_bundle, seal_bundle
+from cloudyfami_portal.pairing import (
+    PairingError,
+    check_revealed,
+    commit,
+    open_bundle,
+    public,
+    sas,
+    seal_bundle,
+)
 
 
 @pytest.fixture
@@ -36,12 +44,14 @@ def device_client(portal, name, token, state_dir):
 
 def pair(portal, tmp_path, name='爸爸', label='爸爸的電腦'):
     """A new device pairs with `name`'s existing device; returns the new device's client."""
-    pairing = joining.start(portal.url, label)
-    old = portal.client(name)
-    shown, digits, pairing_key = joining.look_up(old, pairing.code)
-    assert (shown, digits) == (label, pairing.check_digits)
-    joining.approve(old, pairing.code, pairing_key)
-    joined_as, token, private_key = pairing.collect()
+    pairing = joining.start(portal.url, name, label)
+    assert pairing.step() is None
+    approval = joining.Approval.begin(portal.client(name), pairing.code)
+    assert approval.label == label
+    moved = pairing.step()
+    assert moved == ('compare', approval.digits())
+    approval.approve()
+    _, joined_as, token, private_key = pairing.step()
     keys = KeyStore(tmp_path / f'new-{label}', joined_as)
     keys.install(private_key)
     return PortalClient(portal.url, joined_as, token=token, keys=keys)
@@ -59,32 +69,65 @@ def test_a_paired_device_signs_in_as_the_same_person_with_the_same_key(portal, t
 
 
 def test_a_pairing_is_used_once_and_only_by_its_secret(portal, tmp_path):
-    pairing = joining.start(portal.url, '新手機')
-    assert pairing.collect() is None
-    wrong = joining.Pairing(pairing.url, pairing.id, pairing.code, 'not-the-secret', pairing.expires_at,
-                            pairing.private)
+    pairing = joining.start(portal.url, '爸爸', '新手機')
+    wrong = joining.Pairing(pairing.url, '爸爸', pairing.id, pairing.code, 'not-the-secret', pairing.expires_at,
+                            pairing.private, pairing.random)
     with pytest.raises(DeviceRefused, match='找不到這次配對'):
-        wrong.collect()
-    old = portal.client('爸爸')
-    _, _, key = joining.look_up(old, pairing.code)
-    joining.approve(old, pairing.code, key)
-    with pytest.raises(DeviceRefused, match='用過'):
-        joining.approve(portal.client('媽媽'), pairing.code, key)
-    assert pairing.collect()[0] == '爸爸'
+        wrong.step()
+    approval = joining.Approval.begin(portal.client('爸爸'), pairing.code)
+    with pytest.raises(DeviceRefused, match='另一台裝置'):
+        joining.Approval.begin(portal.client('爸爸'), pairing.code)
+    with pytest.raises(DeviceRefused, match='還沒完成比對'):
+        approval.approve()
+    pairing.step()
+    approval.digits()
+    approval.approve()
+    with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
+        approval.approve()
+    assert pairing.step()[1] == '爸爸'
     with pytest.raises(DeviceRefused, match='不能再領一次'):
-        pairing.collect()
+        pairing.step()
 
 
-def test_a_pairing_expires(portal, tmp_path):
+def test_only_the_named_persons_devices_can_find_or_approve_a_pairing(portal):
+    pairing = joining.start(portal.url, '爸爸', '爸爸的新手機')
+    with pytest.raises(DeviceRefused, match='找不到這個配對碼'):
+        joining.Approval.begin(portal.client('媽媽'), pairing.code)
+    with pytest.raises(DeviceRefused, match='找不到這個名稱'):
+        joining.start(portal.url, '沒有這個人', '手機')
+
+
+def test_a_key_swapped_in_the_middle_shows_different_digits_or_fails_the_commitment():
+    """What a platform in the middle could try: swap the new device's pairing key for its own."""
+    new, new_random = X25519PrivateKey.generate(), bytes(16)
+    approver, approver_random = X25519PrivateKey.generate(), bytes([1]) * 16
+    honest = sas(public(new), public(approver), new_random, approver_random)
+    forged = X25519PrivateKey.generate()
+    # It must commit before the approving device sends its random, so revealing the real random fails...
+    with pytest.raises(PairingError, match='承諾不符'):
+        check_revealed(public(forged), commit(public(new), new_random), new_random)
+    # ...and committing to its own key and random gives the approving device other digits.
+    forged_random = bytes([2]) * 16
+    check_revealed(public(forged), commit(public(forged), forged_random), forged_random)
+    assert sas(public(forged), public(approver), forged_random, approver_random) != honest
+
+
+def test_following_a_pairing_is_not_limited_like_starting_one(portal):
+    pairing = joining.start(portal.url, '爸爸', '新手機')
+    for _ in range(30):
+        assert pairing.step() is None
+
+
+def test_a_pairing_expires(tmp_path):
     clock = [1_800_000_000.0]
     registry = Registry(tmp_path / 'other.sqlite3', clock=lambda: clock[0])
     registry.add('爸爸', Role.CLIENT, customer='王家')
-    pairing_id, code, secret, _ = registry.devices.start_pairing('新手機', bytes(32))
+    pairing_id, code, secret, _ = registry.devices.start_pairing('爸爸', '新手機', bytes(32), bytes(32))
     clock[0] += 11 * 60
     with pytest.raises(DeviceError, match='過期'):
-        registry.devices.approve(code, '爸爸', b'x')
+        registry.devices.join(code, '爸爸', bytes(32), bytes(16))
     with pytest.raises(DeviceError, match='過期'):
-        registry.devices.collect(pairing_id, secret)
+        registry.devices.follow(pairing_id, secret)
     registry.close()
 
 
@@ -131,6 +174,11 @@ def test_a_person_has_at_most_five_devices(portal, tmp_path):
         portal.registry.devices.add('爸爸', f'裝置 {number}', 'operator')
     with pytest.raises(DeviceRefused, match=str(MAX_DEVICES)):
         pair(portal, tmp_path)
+    code, _ = portal.registry.devices.invite('爸爸')
+    with pytest.raises(DeviceRefused, match=str(MAX_DEVICES)):
+        joining.redeem(portal.url, code, '第六台')
+    portal.registry.devices.remove('爸爸', portal.registry.devices.list('爸爸')[-1].id)
+    assert joining.redeem(portal.url, code, '第五台')[0] == '爸爸', 'a refused redeem keeps the invite'
 
 
 def test_a_new_token_from_the_operator_replaces_every_device(portal, tmp_path):
@@ -183,7 +231,8 @@ def test_the_family_roster_lists_its_members_and_agents(portal):
 
 
 def test_device_routes_without_a_token_are_limited_per_address(portal):
-    body = json.dumps({'label': '試', 'pairing_key': base64.b64encode(bytes(32)).decode()}).encode()
+    body = json.dumps({'name': '爸爸', 'label': '試', 'pairing_key': base64.b64encode(bytes(32)).decode(),
+                       'commitment': base64.b64encode(bytes(32)).decode()}).encode()
     statuses = []
     for _ in range(11):
         req = request.Request(portal.url + '/v1/pairings', data=body, method='POST',
@@ -203,37 +252,42 @@ def test_other_routes_still_need_a_token(portal):
     assert refused.value.code == 401
 
 
-# One fixed bundle, so client.js can be checked against the same bytes.
+# One fixed pairing, so client.js can be checked against the same bytes.
 VECTOR = {
     'pairing_private': '58' * 32,
-    'ephemeral_private': '68' * 32,
+    'approver_private': '68' * 32,
     'box_private': '78' * 32,
+    'new_random': '11' * 16,
+    'approver_random': '22' * 16,
     'nonce': '01' * 12,
     'code': '123456',
     'name': '爸爸',
-    'pairing_key': '4c851fc5046a9493c0698d9ab7da0376bbb9deb6dbfcedc4dc887b5ffa279a6b',
-    'check_digits': '5915',
-    'bundle': 'da785d9aa3cdc88c2401760535ad5f436dc83a542e294faaf07fb2253b009416010101010101010101010101551c2ebb73568f6b'
-              '9fdc78e661c5eb81054506edf28f3ecd92163dab8ccca076f72f5c10e3179ebd9ced71c0b3957a2922bddbfafb9aa1c8853099'
-              'cb1c046aa5d0c5956eca2a5b68eb8512523d65a1a96cca8c83fc9a205c91b180a28f',
+    'commitment': 'e5e6c1c5705acf00c380c379010f59891f33511bbbc779f22fad33f7d8749962',
+    'digits': '878949',
+    'bundle': '010101010101010101010101551c2ebb73568f6b9fdc78e661c5eb81054506edf28f3ecd92163dab8ccca076f72f5c10e3179ebd'
+              '9ced71c0b3957a2922bddbfafb9aa1c8853099cb1c046aa5d0c5956eca2a5b68eb8512523d65a1a96cca8c83fc9a205c91b180a'
+              '28f',
 }
 
 
 def test_the_bundle_opens_only_with_its_pairing_and_matches_the_vector():
     pairing_private = X25519PrivateKey.from_private_bytes(bytes.fromhex(VECTOR['pairing_private']))
-    pairing_key = pairing_private.public_key().public_bytes_raw()
+    approver_private = X25519PrivateKey.from_private_bytes(bytes.fromhex(VECTOR['approver_private']))
     box = X25519PrivateKey.from_private_bytes(bytes.fromhex(VECTOR['box_private']))
-    bundle = seal_bundle(pairing_key, VECTOR['code'], VECTOR['name'], box,
-                         ephemeral=X25519PrivateKey.from_private_bytes(bytes.fromhex(VECTOR['ephemeral_private'])),
+    new_random, approver_random = bytes.fromhex(VECTOR['new_random']), bytes.fromhex(VECTOR['approver_random'])
+    bundle = seal_bundle(approver_private, public(pairing_private), VECTOR['code'], VECTOR['name'], box,
                          nonce=bytes.fromhex(VECTOR['nonce']))
-    name, opened = open_bundle(pairing_private, VECTOR['code'], bundle)
+    name, opened = open_bundle(pairing_private, public(approver_private), VECTOR['code'], bundle)
     assert name == '爸爸' and opened.private_bytes_raw() == box.private_bytes_raw()
-    assert (pairing_key.hex(), check_digits(pairing_key), bundle.hex()) == (
-        VECTOR['pairing_key'], VECTOR['check_digits'], VECTOR['bundle'])
+    assert (commit(public(pairing_private), new_random).hex(),
+            sas(public(pairing_private), public(approver_private), new_random, approver_random), bundle.hex()) == (
+        VECTOR['commitment'], VECTOR['digits'], VECTOR['bundle'])
     with pytest.raises(PairingError):
-        open_bundle(pairing_private, '654321', bundle)
+        open_bundle(pairing_private, public(approver_private), '654321', bundle)
     with pytest.raises(PairingError):
-        open_bundle(X25519PrivateKey.generate(), VECTOR['code'], bundle)
+        open_bundle(X25519PrivateKey.generate(), public(approver_private), VECTOR['code'], bundle)
+    with pytest.raises(PairingError):
+        open_bundle(pairing_private, bytes(32), VECTOR['code'], bundle)
 
 
 def test_the_command_line_pairs_a_new_device_and_lists_and_removes_devices(tmp_path):
@@ -252,18 +306,20 @@ def test_the_command_line_pairs_a_new_device_and_lists_and_removes_devices(tmp_p
         KeyStore(old_state, '爸爸').install(accounts.keys('爸爸').private_key())
         new_state = tmp_path / 'new'
         joining_process = subprocess.Popen(
-            [sys.executable, '-B', '-m', 'cloudyfami_portal', 'pair', '--url', accounts.url, '--label', 'Scout',
-             '--state-dir', str(new_state)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=clean_env())
-        first = joining_process.stdout.readline()
-        code = first.split('配對碼 ')[1].split('，')[0]
-        digits = first.split('比對碼 ')[1].split('。')[0]
+            [sys.executable, '-B', '-m', 'cloudyfami_portal', 'pair', '--url', accounts.url, '--name', '爸爸',
+             '--label', 'Scout', '--state-dir', str(new_state)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=clean_env())
+        code = joining_process.stdout.readline().split('配對碼 ')[1].split('。')[0]
         base = [sys.executable, '-B', '-m', 'cloudyfami_portal']
         env = clean_env(CLOUDYFAMI_PORTAL_TOKEN=accounts.token('爸爸'))
         approved = subprocess.run([*base, 'approve', code, '--url', accounts.url, '--name', '爸爸', '--state-dir',
-                                   str(old_state)], input='y\n', check=False, capture_output=True, text=True, timeout=30, env=env)
-        assert approved.returncode == 0 and digits in approved.stdout, approved.stderr
-        _, err = joining_process.communicate(timeout=30)
+                                   str(old_state)], check=False, input='y\n', capture_output=True, text=True,
+                                  timeout=60, env=env)
+        assert approved.returncode == 0, approved.stderr
+        out, err = joining_process.communicate(timeout=30)
         assert joining_process.returncode == 0, err
+        digits = approved.stdout.split('這邊的比對碼是 ')[1][:6]
+        assert f'比對碼 {digits}' in out, 'both sides showed the same digits'
         token_file = new_state / 'tokens' / '%E7%88%B8%E7%88%B8.token'
         assert (token_file.stat().st_mode & 0o777) == 0o600
         assert KeyStore(new_state, '爸爸').public_key == accounts.keys('爸爸').public_key

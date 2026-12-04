@@ -1,5 +1,6 @@
 """Family bonds (ADR 0045): two families joined by the consent of one member of each, broken by either."""
 import threading
+from urllib.parse import quote
 
 import pytest
 from support import Accounts
@@ -126,3 +127,40 @@ def test_with_phase_one_open_what_the_family_rules_would_refuse_is_logged_not_bl
         relay.close()
         log.close()
         accounts.close()
+
+
+def test_a_platform_service_learns_whom_to_serve_first(portal):
+    portal.token('hca-王家', customer='王家')
+    portal.registry.place('hca-王家', family='王家族')
+    portal.token('mrc', customer=None, service=True)
+    portal.token('路人', customer='路人家')
+    tiers = {name: api(portal, 'mrc', 'GET', f'/v1/clients/{quote(name)}/affiliation')['tier']
+             for name in ('hca-王家', '王先生', '路人')}
+    assert tiers == {'hca-王家': 1, '王先生': 2, '路人': 3}
+    with pytest.raises(Exception, match='403'):
+        api(portal, '王先生', 'GET', f'/v1/clients/{quote("路人")}/affiliation')
+
+
+def test_a_base_carries_its_familys_messages_for_others_before_strangers(tmp_path):
+    from cloudyfami_portal import Envelope
+    from cloudyfami_portal.gateway import Base, BaseConfig
+    from cloudyfami_portal.identity import Registry, Role
+    from cloudyfami_portal.lora_link import Priority
+
+    registry = Registry(tmp_path / 'base.sqlite3', at_base=True)
+    registry.add_family('王家族')
+    registry.add_family('林家族')
+    for name, family in (('王先生', '王家族'), ('王阿公', '王家族'), ('林小姐', '林家族'), ('陳一', None)):
+        registry.add(name, Role.CLIENT, 'base-王' if name == '王先生' else None, customer=name[0] + '家')
+        if family:
+            registry.place(name, family=family)
+    bond = registry.bonds.ask('王先生', '王家族', '林小姐', '林家族')
+    registry.bonds.answer(bond.id, '林小姐', True)
+    base = Base.__new__(Base)
+    base.registry = registry
+    base.config = BaseConfig('base-王', homes={'王先生': 'base-王', '王阿公': 'base-阿公', '林小姐': 'base-林', '陳一': 'base-陳'})
+    assert base._lora_priority(Envelope.new('王先生', '陳一', 'x')) is None
+    assert base._lora_priority(Envelope.new('王阿公', '陳一', 'x')) is Priority.FAMILY
+    assert base._lora_priority(Envelope.new('林小姐', '陳一', 'x')) is Priority.BONDED
+    assert base._lora_priority(Envelope.new('陳一', '陳一', 'x')) is Priority.OTHERS
+    registry.close()

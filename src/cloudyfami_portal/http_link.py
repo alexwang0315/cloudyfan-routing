@@ -504,6 +504,17 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     if client().family is None:
                         return 200, {'requests': []}
                     return 200, {'requests': registry.requests.of_family(principal.family, principal.name)}
+                case 'GET', ['v1', 'clients', name, 'affiliation']:
+                    # For a platform service such as MRC to order its work (ADR 0045): an HCA serving its family
+                    # first, then a family's members, then everyone else. Says nothing about content.
+                    if not client().service:
+                        raise NotAllowed('只有平台服務能查詢別人屬於哪個家族')
+                    party = registry.party(name)
+                    if party is None:
+                        raise NotFound(f'{name} is not registered')
+                    hca = party.hca or (party.customer is not None and name == f'hca-{party.customer}')
+                    tier = 1 if hca and party.family else 2 if party.family else 3
+                    return 200, {'name': name, 'family': party.family, 'hca': hca, 'tier': tier}
                 case 'GET', ['v1', 'operator-key']:
                     key = registry.operator_sign_key
                     return 200, {'sign_key': base64.b64encode(key).decode('ascii') if key else None}

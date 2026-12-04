@@ -56,7 +56,9 @@ class Priority(IntEnum):
     SIGNAL = 0
     TEXT = 1
     FILE = 2
-    OTHERS = 3
+    FAMILY = 3     # other households of this base's families (ADR 0045)
+    BONDED = 4     # households of families bonded with them
+    OTHERS = 5
 
 
 _PRIORITY = {Kind.SIGNAL: Priority.SIGNAL, Kind.TEXT: Priority.TEXT, Kind.RECEIPT: Priority.TEXT,

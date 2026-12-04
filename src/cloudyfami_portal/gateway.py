@@ -360,8 +360,23 @@ class Base:
         return not self.is_local(envelope.sender) and not self.is_local(envelope.recipient)
 
     def _lora_priority(self, envelope):
-        """Others' messages go last; this household's keep their order by kind."""
-        return Priority.OTHERS if self._for_others(envelope) else None
+        """This household's messages keep their order by kind; others' come after, those of this household's
+        families first, then of families bonded with them, then everyone else's (ADR 0045)."""
+        if not self._for_others(envelope):
+            return None
+        if self.registry is None:
+            return Priority.OTHERS
+        local = [party for party in (self.registry.party(name) for name in self.config.homes if self.is_local(name))
+                 if party is not None]
+        families = {party.family for party in local if party.family is not None}
+        bonded = set().union(*(party.bonded for party in local)) if local else set()
+        theirs = {party.family for party in (self.registry.party(envelope.sender), self.registry.party(envelope.recipient))
+                  if party is not None and party.family is not None}
+        if theirs & families:
+            return Priority.FAMILY
+        if theirs & bonded:
+            return Priority.BONDED
+        return Priority.OTHERS
 
     def _send_on(self, envelope):
         recipient = envelope.recipient

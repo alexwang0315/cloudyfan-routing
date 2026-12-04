@@ -4,11 +4,15 @@
     <name>.old/         private keys retired by `rotate`, kept so messages sealed to them still open
     <name>.peers.json   peer name -> that peer's whole public key (hex), recorded the first time it is used
     <name>.sign         this person's Ed25519 signing key (ADR 0045), shared by their devices like the key
-    <name>.signers.json peer name -> that peer's signing public key (hex), recorded the first time it is seen
+    <name>.signers.json peer name -> that peer's signing public key (hex)
+    <name>.vouched.json peer name -> who vouched for the key taken for that peer, and when
+    <name>.operator     Cloudyfami's operator signing key (hex), only when this person set it
 
 A signing key vouches for a new key (`endorsement`): the person's own when they replace their key, a
 family member's when all their devices are gone. A peer whose key changed is accepted again without a
 fingerprint read aloud when someone this client already knows by signing key vouched for the new one.
+A peer's signing key is recorded only with the first key pinned for it, by pairing, or with keys taken
+on an endorsement; never on its own later, so the platform cannot slip one in.
 
 Pinning is trust on first use: the first key the directory returns for a peer is believed. If it
 later returns a different one, nothing more is sent to or accepted from that peer until `trust`,
@@ -19,6 +23,7 @@ key replaces it on its next use.
 """
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from urllib import parse
@@ -96,6 +101,8 @@ class KeyStore:
         self._peers = self.folder / f'{stem}.peers.json'
         self._sign = self.folder / f'{stem}.sign'
         self._signers = self.folder / f'{stem}.signers.json'
+        self._vouched = self.folder / f'{stem}.vouched.json'
+        self._operator = self.folder / f'{stem}.operator'
         self._clock = clock
 
     @property
@@ -128,7 +135,7 @@ class KeyStore:
         if pins:
             known = self._pins()
             self._save_pins({**{peer: key for peer, key in pins.items()}, **known})
-        if sign_key is not None:
+        if sign_key is not None:   # handed over by pairing: the person's one signing key replaces any made here
             _write_signing(self._sign, sign_key)
         if signers:
             self._save(self._signers, {**signers, **self._load(self._signers)})
@@ -148,14 +155,24 @@ class KeyStore:
 
     @property
     def signing_key(self):
-        """This person's signing key, made the first time it is asked for."""
+        """This person's signing key, made the first time it is asked for. Two processes asking at once end
+        up with the same one: the first to put its file in place wins."""
         try:
             return Ed25519PrivateKey.from_private_bytes(self._sign.read_bytes())
         except FileNotFoundError:
-            self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            key = Ed25519PrivateKey.generate()
-            _write_signing(self._sign, key)
-            return key
+            pass
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, staging = tempfile.mkstemp(dir=self.folder, prefix='.sign-')
+        try:
+            with os.fdopen(fd, 'wb') as target:
+                target.write(Ed25519PrivateKey.generate().private_bytes_raw())
+            try:
+                os.link(staging, self._sign)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(staging)
+        return Ed25519PrivateKey.from_private_bytes(self._sign.read_bytes())
 
     @property
     def sign_public(self):
@@ -165,19 +182,41 @@ class KeyStore:
         """peer -> signing public key (hex) of every peer known by signing key."""
         return self._load(self._signers)
 
-    def pin_signer(self, peer, sign_public):
-        """Record `peer`'s signing key the first time it is seen. True if it is the one recorded."""
-        known = self._load(self._signers)
-        if peer not in known:
-            self._save(self._signers, {**known, peer: sign_public.hex()})
-            return True
-        return known[peer] == sign_public.hex()
+    def pinned(self, peer):
+        """The key pinned for `peer` (hex; an 8-byte fingerprint for pins from older files), or None."""
+        return self._pins().get(peer)
 
-    def accept(self, peer, public_key, sign_public):
+    def pin_first(self, peer, public_key, sign_public=None):
+        """Pin `peer`'s key, and record its signing key when this is the first key pinned for it; raise
+        KeyChanged if a different key is pinned. A signing key is never recorded for a peer pinned before."""
+        if peer not in self._pins() and sign_public is not None and peer not in self.signers():
+            self._save(self._signers, {**self.signers(), peer: sign_public.hex()})
+        self.pin(peer, public_key)
+
+    def accept(self, peer, public_key, sign_public, label):
         """Take `peer`'s new keys, vouched for by someone this client trusts (see `endorsement`)."""
         self._save_pins({**self._pins(), peer: public_key.hex()})
-        if sign_public is not None:
-            self._save(self._signers, {**self._load(self._signers), peer: sign_public.hex()})
+        self._save(self._signers, {**self.signers(), peer: sign_public.hex()})
+        self._save(self._vouched, {**self._load(self._vouched), peer: {'label': label, 'at': int(self._clock())}})
+
+    def vouched(self):
+        """peer -> {label, at}: whose word the current key of each such peer was taken on."""
+        return self._load(self._vouched)
+
+    def trust_operator(self, public_key):
+        """Take endorsements by Cloudyfami's operator from now on, with this key (got from Cloudyfami
+        another way than the platform, e.g. printed by the operator console)."""
+        if not isinstance(public_key, bytes) or len(public_key) != KEY_BYTES:
+            raise KeyStoreError('the operator key is 32 bytes')
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._operator.write_text(public_key.hex(), encoding='utf-8')
+
+    @property
+    def operator_key(self):
+        try:
+            return bytes.fromhex(self._operator.read_text(encoding='utf-8').strip())
+        except (FileNotFoundError, ValueError):
+            return None
 
     def _load(self, path):
         try:

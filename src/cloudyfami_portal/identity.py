@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS public_keys (
 )
 '''
 # ADR 0045: each person's signing key, and who vouched for which key.
-_KEY_COLUMNS = {'sign_key': 'BLOB'}
+_KEY_COLUMNS = {'sign_key': 'BLOB', 'previous_key': 'BLOB'}
 _ENDORSEMENTS_SCHEMA = '''
 CREATE TABLE IF NOT EXISTS endorsements (
     subject TEXT NOT NULL,
@@ -648,6 +648,7 @@ class PublishedKey:
     public_key: bytes
     updated_at: float
     sign_key: bytes | None = None
+    previous_key: bytes | None = None
 
     def to_json(self):
         return {'name': self.name, 'public_key': base64.b64encode(self.public_key).decode('ascii'),
@@ -675,8 +676,9 @@ class KeyDirectory:
         with self._lock:
             self._db.execute(
                 'INSERT INTO public_keys (name, public_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (name)'
-                ' DO UPDATE SET public_key = excluded.public_key, updated_at = excluded.updated_at'
-                ' WHERE public_key != excluded.public_key', (name, public_key, self._clock()))
+                ' DO UPDATE SET previous_key = public_key, public_key = excluded.public_key,'
+                ' updated_at = excluded.updated_at WHERE public_key != excluded.public_key',
+                (name, public_key, self._clock()))
             if sign_key is not None:
                 self._db.execute('UPDATE public_keys SET sign_key = ? WHERE name = ?', (sign_key, name))
         return self.get(name)
@@ -713,7 +715,8 @@ def _cloud_party(row):
 
 def _published(row):
     return PublishedKey(row['name'], bytes(row['public_key']), row['updated_at'],
-                        bytes(row['sign_key']) if row['sign_key'] else None)
+                        bytes(row['sign_key']) if row['sign_key'] else None,
+                        bytes(row['previous_key']) if row['previous_key'] else None)
 
 
 class Action(Enum):

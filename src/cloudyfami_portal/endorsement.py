@@ -1,19 +1,26 @@
-"""Vouching for a person's new key (ADR 0045). When a person's key changes, the people they message would
+"""Vouching for a person's new keys (ADR 0045). When a person's key changes, the people they message would
 otherwise have to compare a fingerprint read aloud. Instead someone they already know by signing key
-signs the new keys:
+signs the new keys, naming the key they replace:
 
-- `self`: the person's own signing key, when they replace their key on a device they still have.
-- `member`: a family member's, after comparing the new device's fingerprint in person.
-- `operator`: Cloudyfami's operator key, the last resort. Trusting it is trusting the company, and a
-  client says so when it takes a key on its word.
+- `self`: the person's own signing key, when they replace their key on a device they still have. It is
+  made from the keys on that device, never from what the platform's directory says.
+- `member`: a family member's, after comparing the new device's `fingerprint` in person. That fingerprint
+  covers both new keys, the encryption key and the signing key, so neither is taken on the platform's word.
+- `operator`: Cloudyfami's operator key, the last resort, after the operator compared the same fingerprint
+  read out by the person. A client takes it only when its person set the operator's key themselves
+  (`KeyStore.trust_operator`); trusting it is trusting the company, and the client says so.
 
-The platform stores endorsements and passes them on; it cannot make one, since it holds no signing key
-but its own operator key, and an operator endorsement is shown as such.
+A client takes new keys for a peer only from an endorsement whose `replaces` is the key it has pinned
+for that peer, so an old endorsement cannot bring back a key that was since replaced. It learns a
+peer's signing key only together with the first key it pins for that peer, by pairing, or from an
+endorsement it took; never later from the directory alone.
 
-    statement = b'cloudyfami-endorse/v1\\0' | subject (UTF-8) | \\0 | box key (32) | sign key (32 or none)
-                | at (8, big-endian seconds) | kind (ASCII) | \\0 | by (UTF-8)
+    statement = b'cloudyfami-endorse/v2\\0' | each of subject, by, kind (UTF-8) and replaces, box key,
+                sign key (32 bytes each), at (8 bytes, big-endian seconds), every field prefixed with its
+                length as 2 bytes, big-endian
 """
 import base64
+import hashlib
 import struct
 from dataclasses import dataclass
 
@@ -22,58 +29,71 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 KINDS = ('self', 'member', 'operator')
 OPERATOR = 'Cloudyfami 營運端'
+KEY_BYTES = 32
 
 
 class EndorsementError(ValueError):
     pass
 
 
-def statement(subject, box_key, sign_key, at, kind, by):
+def fingerprint(box_key, sign_key):
+    """What a new device shows and a family member or the operator compares: both of its new keys."""
+    digest = hashlib.sha256(b'cloudyfami-keys/v1\0' + box_key + sign_key).hexdigest()[:32]
+    return ' '.join(digest[at:at + 4] for at in range(0, len(digest), 4))
+
+
+def same_fingerprint(typed, box_key, sign_key):
+    return isinstance(typed, str) and ''.join(typed.split()).lower() == ''.join(fingerprint(box_key, sign_key).split())
+
+
+def statement(subject, by, kind, replaces, box_key, sign_key, at):
     if kind not in KINDS:
         raise EndorsementError(f'kind must be one of {", ".join(KINDS)}')
-    return (b'cloudyfami-endorse/v1\0' + subject.encode('utf-8') + b'\0' + box_key + (sign_key or b'')
-            + struct.pack('>Q', int(at)) + kind.encode('ascii') + b'\0' + by.encode('utf-8'))
+    if any(not isinstance(key, bytes) or len(key) != KEY_BYTES for key in (replaces, box_key, sign_key)):
+        raise EndorsementError('replaces, box key and sign key are 32 bytes each')
+    fields = [subject.encode('utf-8'), by.encode('utf-8'), kind.encode('ascii'), replaces, box_key, sign_key,
+              struct.pack('>Q', int(at))]
+    return b'cloudyfami-endorse/v2\0' + b''.join(struct.pack('>H', len(field)) + field for field in fields)
 
 
 @dataclass(frozen=True)
 class Endorsement:
     subject: str
-    box_key: bytes
-    sign_key: bytes | None
-    at: int
-    kind: str
     by: str
+    kind: str
+    replaces: bytes
+    box_key: bytes
+    sign_key: bytes
+    at: int
     signature: bytes
 
     @classmethod
-    def make(cls, signing_key, subject, box_key, sign_key, at, kind, by):
-        body = statement(subject, box_key, sign_key, at, kind, by)
-        return cls(subject, box_key, sign_key, int(at), kind, by, signing_key.sign(body))
+    def make(cls, signing_key, subject, by, kind, replaces, box_key, sign_key, at):
+        body = statement(subject, by, kind, replaces, box_key, sign_key, at)
+        return cls(subject, by, kind, replaces, box_key, sign_key, int(at), signing_key.sign(body))
 
     def verify(self, signer_public):
         try:
-            Ed25519PublicKey.from_public_bytes(signer_public).verify(
-                self.signature, statement(self.subject, self.box_key, self.sign_key, self.at, self.kind, self.by))
+            Ed25519PublicKey.from_public_bytes(signer_public).verify(self.signature, statement(
+                self.subject, self.by, self.kind, self.replaces, self.box_key, self.sign_key, self.at))
             return True
-        except (InvalidSignature, ValueError):
+        except (InvalidSignature, ValueError, EndorsementError):
             return False
 
     def to_json(self):
-        return {'subject': self.subject, 'box_key': _b64(self.box_key),
-                'sign_key': _b64(self.sign_key) if self.sign_key else None, 'at': self.at, 'kind': self.kind,
-                'by': self.by, 'signature': _b64(self.signature)}
+        return {'subject': self.subject, 'by': self.by, 'kind': self.kind, 'replaces': _b64(self.replaces),
+                'box_key': _b64(self.box_key), 'sign_key': _b64(self.sign_key), 'at': self.at,
+                'signature': _b64(self.signature)}
 
     @classmethod
     def from_json(cls, data):
         try:
-            sign_key = base64.b64decode(data['sign_key'], validate=True) if data.get('sign_key') else None
-            endorsement = cls(str(data['subject']), base64.b64decode(data['box_key'], validate=True), sign_key,
-                              int(data['at']), str(data['kind']), str(data['by']),
-                              base64.b64decode(data['signature'], validate=True))
+            endorsement = cls(str(data['subject']), str(data['by']), str(data['kind']), _raw(data['replaces']),
+                              _raw(data['box_key']), _raw(data['sign_key']), int(data['at']), _raw(data['signature']))
         except (KeyError, TypeError, ValueError) as error:
             raise EndorsementError(f'not an endorsement: {error}') from error
-        if endorsement.kind not in KINDS or len(endorsement.box_key) != 32 \
-                or (sign_key is not None and len(sign_key) != 32) or len(endorsement.signature) != 64:
+        if endorsement.kind not in KINDS or len(endorsement.signature) != 64 or any(
+                len(key) != KEY_BYTES for key in (endorsement.replaces, endorsement.box_key, endorsement.sign_key)):
             raise EndorsementError('not an endorsement')
         return endorsement
 
@@ -85,3 +105,7 @@ class Endorsement:
 
 def _b64(raw):
     return base64.b64encode(raw).decode('ascii')
+
+
+def _raw(value):
+    return base64.b64decode(value, validate=True)

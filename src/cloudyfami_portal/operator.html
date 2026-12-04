@@ -485,7 +485,7 @@ async function removeDevice(name, device) {
   } catch (error) { note('#deviceNote', error.message, 'bad'); }
 }
 async function endorse(person) {
-  const typed = prompt(`${person.name} 的裝置都不在、換了新金鑰時才用（ADR 0045）。\n請本人唸出新裝置上顯示的金鑰指紋（32 個字），輸入在這裡；和平台上的一樣才背書。\n平台上現在是：${person.key}`);
+  const typed = prompt(`${person.name} 的裝置都不在、換了新金鑰時才用（ADR 0045）。\n請本人唸出新裝置上「家人或營運端背書時核對」的那組指紋（32 個字），輸入在這裡；和平台上的一樣才背書。\n只有自己設了營運端公鑰的客戶端會接受，畫面標示「由 Cloudyfami 營運端確認」。`);
   if (!typed) return;
   try {
     await call('POST', `/api/people/${encodeURIComponent(person.name)}/endorse`, { fingerprint: typed });

@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib import parse
 
 from . import inbox
+from .endorsement import fingerprint as endorsement_fingerprint
 from .envelope import Category, EnvelopeError, Kind, Label, Provenance, Source
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
@@ -422,18 +423,27 @@ def cmd_redeem(args):
 
 
 def cmd_keys(args):
-    url, name, token = client_settings(args, portal=args.action not in ('show', 'peers'))
+    url, name, token = client_settings(args, portal=args.action not in ('show', 'peers', 'trust-operator'))
     keys = KeyStore(state_folder(args), name)
     if args.action == 'peers':
-        peers = keys.peers()
+        peers, vouched = keys.peers(), keys.vouched()
         if args.json:
-            _print(args, {'peers': peers}, '')
+            _print(args, {'peers': peers, **({'vouched': vouched} if vouched else {})}, '')
         else:
             for peer, fp in sorted(peers.items()):
-                print(f'{peer} {fp}')
+                print(f'{peer} {fp}' + (f'（{vouched[peer]["label"]}）' if peer in vouched else ''))
         return 0
     if args.action == 'show':
-        _print(args, {'name': name, 'fingerprint': keys.fingerprint}, f'{name} 的金鑰指紋：{keys.fingerprint}')
+        both = endorsement_fingerprint(keys.public_key, keys.sign_public)
+        _print(args, {'name': name, 'fingerprint': keys.fingerprint, 'endorse_fingerprint': both},
+               f'{name} 的金鑰指紋：{keys.fingerprint}\n家人或營運端替你的新金鑰背書時核對這組：{both}')
+        return 0
+    if args.action == 'trust-operator':
+        try:
+            keys.trust_operator(bytes.fromhex(''.join(args.key.split())))
+        except ValueError as error:
+            raise SettingsError('the operator key is 64 hex characters, as the operator console printed it') from error
+        print('之後由 Cloudyfami 營運端確認的新金鑰會自動接受，並標示「由 Cloudyfami 營運端確認」。', file=sys.stderr)
         return 0
     client = PortalClient(url, name, token=token, keys=keys)
     if args.action == 'trust':
@@ -447,9 +457,10 @@ def cmd_keys(args):
         client.publish_key()
         done = '產生並登記了金鑰' if made else '的金鑰已登記'
     else:
+        replaced = keys.public_key
         keys.rotate()
         client.publish_key()
-        client.endorse(name)   # vouched for with this person's own signing key, so peers take it (ADR 0045)
+        client.endorse_own(replaced)   # vouched for with this person's own signing key, so peers take it (ADR 0045)
         done = '換了新金鑰並登記，用自己原本的簽章金鑰背書；舊金鑰留著，換之前寄來的訊息照樣打得開'
     _print(args, {'name': name, 'fingerprint': keys.fingerprint}, f'{name} {done}。指紋：{keys.fingerprint}')
     return 0
@@ -676,6 +687,8 @@ def cmd_operator(args):
     client = _sealing_client(args, receiving=True) if args.name else None
     try:
         server = OperatorConsole(Path(args.db).expanduser(), port=args.port, client=client)
+        print(f'營運端簽章公鑰：{server.operator_public.hex()}（要接受營運端確認的客戶端，用 keys trust-operator 設這組）',
+              flush=True)
     except OSError as error:
         raise SettingsError(f'cannot listen on 127.0.0.1:{args.port}: {error}') from error
     print(f'營運主控台：{server.private_url}\n（只在這台電腦用瀏覽器開這整串網址；直接改 {args.db} 的登記資料）', flush=True)
@@ -974,6 +987,10 @@ def build_parser():
                          ('rotate', 'make a new key and publish it; the old one still opens earlier messages'),
                          ('peers', 'list the peers whose keys this client has pinned')):
         _client_options(key_actions.add_parser(action, help=text))
+    operator_key = key_actions.add_parser('trust-operator', help='take new keys Cloudyfami\'s operator vouched '
+                                                                 'for, with the key the operator console printed')
+    _client_options(operator_key)
+    operator_key.add_argument('key', help='the operator signing key, 64 hex characters')
     trust = key_actions.add_parser('trust', help="accept a peer's new key if it has the fingerprint the peer gave")
     _client_options(trust)
     trust.add_argument('peer')

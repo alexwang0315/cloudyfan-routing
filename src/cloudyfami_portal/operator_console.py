@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,13 +32,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from . import hca_permissions
 from .bonds import BondError
 from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
-from .endorsement import OPERATOR, Endorsement
+from .endorsement import OPERATOR, Endorsement, same_fingerprint
+from .endorsement import fingerprint as keys_fingerprint
 from .envelope import EnvelopeError
 from .http_link import PortalError
 from .identity import Registry, RegistryError, Role
 from .keys import KeyStoreError
 from .member_requests import RequestError
-from .sealing import SealError, display_fingerprint
+from .sealing import SealError
 
 DEFAULT_PORT = 8792
 PAGE = Path(__file__).with_name('operator.html')
@@ -113,14 +115,18 @@ def operator_signing_key(db):
     """The operator's signing key (ADR 0045), kept next to the database and made the first time; its public
     half is written to the registry, where clients fetch it."""
     path = Path(f'{db}.operator-sign-key')
-    try:
-        return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
-    except FileNotFoundError:
-        key = Ed25519PrivateKey.generate()
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as target:
-            target.write(key.private_bytes_raw())
-        return key
+    if not path.exists():
+        fd, staging = tempfile.mkstemp(dir=path.parent, prefix='.operator-sign-')
+        try:
+            with os.fdopen(fd, 'wb') as target:
+                target.write(Ed25519PrivateKey.generate().private_bytes_raw())
+            try:
+                os.link(staging, path)   # a console started at the same moment may have put its own first
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(staging)
+    return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
 
 
 def act(registry, method, parts, data, asker=None, operator_key=None):
@@ -180,14 +186,15 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
             return 200, {'name': name}
         case 'POST', ['api', 'people', name, 'endorse'] if operator_key is not None:
             published = registry.keys.get(name)
-            if published is None:
-                raise Refused(404, f'{name} 還沒有登記金鑰')
-            typed = ''.join(_text(data, 'fingerprint').split()).lower()
-            actual = display_fingerprint(published.public_key)
-            if typed != ''.join(actual.split()).lower():
-                raise Refused(409, f'{name} 現在的金鑰指紋是 {actual}，和本人唸的不一樣；沒有背書')
-            registry.keys.endorse(Endorsement.make(operator_key, name, published.public_key, published.sign_key,
-                                                   int(time.time()), 'operator', OPERATOR))
+            if published is None or published.sign_key is None:
+                raise Refused(404, f'{name} 還沒有用新版登記金鑰，沒辦法背書')
+            if published.previous_key is None:
+                raise Refused(409, f'{name} 沒有被換掉的舊金鑰，不需要背書')
+            actual = keys_fingerprint(published.public_key, published.sign_key)
+            if not same_fingerprint(_text(data, 'fingerprint'), published.public_key, published.sign_key):
+                raise Refused(409, f'{name} 的新金鑰指紋是 {actual}，和本人唸的不一樣；沒有背書')
+            registry.keys.endorse(Endorsement.make(operator_key, name, OPERATOR, 'operator', published.previous_key,
+                                                   published.public_key, published.sign_key, int(time.time())))
             return 200, {'name': name, 'fingerprint': actual}
         case 'GET', ['api', 'bonds']:
             return 200, {'bonds': [{**bond.to_json(), 'log': registry.bonds.log(bond.id)}
@@ -214,7 +221,8 @@ class OperatorConsole:
     def __init__(self, db, port=DEFAULT_PORT, client=None):
         registry = Registry(db)
         operator_key = operator_signing_key(db)
-        registry.set_operator_sign_key(operator_key.public_key().public_bytes_raw())
+        self.operator_public = operator_key.public_key().public_bytes_raw()
+        registry.set_operator_sign_key(self.operator_public)
         asker = self.asker = Asker(client) if client is not None else None
         self.secret = secret = secrets.token_urlsafe(24)
         self.registry = registry

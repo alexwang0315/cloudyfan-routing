@@ -314,7 +314,8 @@ def test_serve_warns_when_no_one_is_registered(tmp_path):
 def test_keys_from_the_command_line_show_pin_rotate_and_trust(portal, tmp_path):
     here = ('--state-dir', str(tmp_path))
     made = json_lines(cli(portal, '甲', 'keys init', '--json', *here).stdout)[0]
-    assert json_lines(cli(portal, '甲', 'keys show', '--json', *here).stdout) == [made]
+    [shown] = json_lines(cli(portal, '甲', 'keys show', '--json', *here).stdout)
+    assert shown['fingerprint'] == made['fingerprint'] and len(shown['endorse_fingerprint']) == 39
     assert cli(portal, '乙', 'keys init', *here).returncode == 0
     assert cli(portal, '甲', 'send', '乙', '你好', '--wait-ack', '0', *here).returncode == 0
     assert cli(portal, '乙', 'listen', '--count', '1', '--wait', '1', *here).returncode == 0

@@ -22,6 +22,7 @@ from cloudyfami_portal.pairing import (
     sas,
     seal_bundle,
 )
+from cloudyfami_portal.transfer import Transfers
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def portal(tmp_path):
     db = tmp_path / 'portal.sqlite3'
     # A folder of its own: these tests change 爸爸's key, which the shared one would carry to other tests.
     relay, accounts = Relay(db), Accounts(db, state_dir=tmp_path / 'state')
-    link = HttpLink(relay, registry=accounts.registry).start()
+    link = HttpLink(relay, registry=accounts.registry, transfers=Transfers(relay, tmp_path / 'spool')).start()
     accounts.url, accounts.relay = link.url, relay
     accounts.token('爸爸', customer='王家')
     accounts.token('媽媽', customer='王家')
@@ -425,12 +426,37 @@ def test_a_reply_reaches_the_device_that_asked_even_with_another_one_listening(p
     assert [envelope.body for envelope in replies] == ['火鍋'.encode()] and question.id
 
 
-def test_a_device_paired_later_gets_only_what_arrives_after_it(portal, tmp_path):
+def test_a_device_added_later_still_gets_what_is_waiting_but_nothing_waits_for_it(portal, tmp_path):
     before = portal.client('媽媽').send('爸爸', '配對前')
     computer = pair(portal, tmp_path)
     after = portal.client('媽媽').send('爸爸', '配對後')
-    assert [envelope.id for envelope in computer.receive(wait=2)] == [after.id]
-    assert {envelope.id for envelope in portal.client('爸爸').receive(wait=2)} == {before.id, after.id}
+    assert {envelope.id for envelope in computer.receive(wait=2)} == {before.id, after.id}
+    phone = portal.client('爸爸')
+    for envelope in phone.receive(wait=2):
+        phone.ack(envelope)
+    [row] = portal.relay._db.execute('SELECT length(body) AS n FROM messages WHERE message_id = ?',
+                                     (before.message_id,)).fetchall()
+    assert row['n'] == 0, 'the device that came later is not waited for'
+
+
+def test_messages_waiting_when_the_operator_issues_a_new_token_still_arrive(portal, tmp_path):
+    waiting = portal.client('媽媽').send('爸爸', '換登入碼前寄的')
+    token = portal.registry.rotate('爸爸')
+    fresh = PortalClient(portal.url, '爸爸', token=token, keys=portal.keys('爸爸'))
+    assert [envelope.id for envelope in fresh.receive(wait=2)] == [waiting.id]
+
+
+def test_a_file_goes_to_one_device(portal, tmp_path):
+    computer = pair(portal, tmp_path)
+    source = tmp_path / '錄製.bin'
+    source.write_bytes(b'radar' * 1000)
+    portal.client('媽媽').send_file('爸爸', source)
+    phone = portal.client('爸爸')
+    [notice] = phone.receive(wait=2)
+    phone.fetch(notice, tmp_path / 'received.bin')
+    phone.ack(notice)
+    assert (tmp_path / 'received.bin').read_bytes() == source.read_bytes()
+    assert computer.receive(wait=0.5) == [], 'its chunks are gone once one device has it'
 
 
 def test_content_kept_for_a_device_that_never_acknowledges_goes_after_the_time_to_live(tmp_path):
@@ -438,7 +464,7 @@ def test_content_kept_for_a_device_that_never_acknowledges_goes_after_the_time_t
     registry = Registry(tmp_path / 'portal.sqlite3', clock=lambda: clock[0])
     registry.add('爸爸', Role.CLIENT, customer='王家')
     registry.devices.add('爸爸', '電腦', 'operator')
-    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], devices_of=registry.devices.since)
+    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], per_device=True)
     from cloudyfami_portal import Envelope
     clock[0] += 1
     envelope = Envelope.new('媽媽', '爸爸', 'x', clock=lambda: int(clock[0]))
@@ -447,7 +473,7 @@ def test_content_kept_for_a_device_that_never_acknowledges_goes_after_the_time_t
     relay.claim('爸爸', 'test', device=phone)
     relay.ack('爸爸', envelope.message_id, 'test', phone)
     relay.close()
-    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], devices_of=registry.devices.since)
+    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], per_device=True)
     assert len(relay.claim('爸爸', 'test', device=computer)) == 1, 'kept for the other device across a restart'
     clock[0] += relay.policy.ttl + 1
     relay.sweep()

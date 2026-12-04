@@ -205,11 +205,6 @@ class Devices:
                                     ' ORDER BY created_at', (principal,)).fetchall()
         return [_device(row) for row in rows]
 
-    def since(self, principal):
-        """(id, since) for each of the principal's devices in use: messages that arrived after `since` are
-        due to that device. A device adopted from before ADR 0045 gets everything still on its way."""
-        return [(device.id, 0.0 if device.how == 'migrated' else device.created_at) for device in self.list(principal)]
-
     def remove(self, principal, device_id):
         with self._lock:
             removed = self._db.execute('UPDATE devices SET removed_at = ? WHERE id = ? AND principal = ?'

@@ -5,12 +5,14 @@ the message settles. Once acknowledged, expired or failed, the content is gone a
 stays: who sent it to whom, when, its size and hash, and its history. `prune` forgets the metadata
 after the retention period, 365 days by default in `serve`.
 
-A person may sign in from several devices (ADR 0045). When `devices_of` says who has which, each of the
-recipient's devices collects its own copy and acknowledges it on its own (`deliveries`). The message is
-acknowledged, for its sender, once any device acknowledged it; its content stays until every device the
-recipient had when it arrived acknowledged it, or its time to live runs out. A device paired later gets
-only what arrives after it. Recipients without devices, such as clients a base acts for, collect one
-copy as before."""
+A person may sign in from several devices (ADR 0045). With `per_device`, each of the recipient's devices
+collects its own copy and acknowledges it on its own (`deliveries`). The message is acknowledged, for its
+sender, once any device acknowledged it; its content stays until every device the recipient had when it
+arrived acknowledged it, or its time to live runs out. A device added later still gets whatever content
+is still here, but nothing waits for it. A file transfer's notice goes to one device, the first to take
+it, as before: its chunks go once it is acknowledged. Recipients without devices, such as clients a base
+acts for, collect one copy as before. The devices are read from the registry's table in the same database
+file, on this connection, so the relay never waits for the registry's lock."""
 import sqlite3
 import threading
 import time
@@ -132,12 +134,10 @@ _LIVE = (State.QUEUED.value, State.DELIVERED.value)
 
 
 class Relay:
-    def __init__(self, path, *, clock=time.time, policy=DEFAULT_POLICY, devices_of=None):
-        """`devices_of(name)` gives (device id, since) for each device the client called `name` signs in
-        from, where `since` is when it started to get messages; [] for a client without devices."""
+    def __init__(self, path, *, clock=time.time, policy=DEFAULT_POLICY, per_device=False):
         self._clock = clock
         self.policy = policy
-        self.devices_of = devices_of
+        self.per_device = per_device
         self._changed = threading.Condition()
         self._settled = []
         self.settle_listeners = []
@@ -262,21 +262,31 @@ class Relay:
         return [row for row in rows if accept(_envelope(row))][:limit] if accept else rows
 
     def _due_to_device(self, recipient, device, now, limit, accept):
-        """Messages one device still has to get: arrived since the device began, content still here, and
-        not acknowledged by it, nor handed to it within the ack timeout."""
-        since = dict(self._devices(recipient)).get(device, now)
+        """Messages one device still has to get: content still here, not acknowledged by it, nor handed to
+        it within the ack timeout. A file transfer's notice only while no device has it (see the module)."""
         rows = self._db.execute(
             'SELECT m.* FROM messages m LEFT JOIN deliveries d ON d.message_id = m.message_id AND d.device = ?'
-            ' WHERE m.recipient = ? AND m.state IN (?, ?, ?) AND length(m.body) > 0 AND m.queued_at >= ?'
+            ' WHERE m.recipient = ? AND m.state IN (?, ?, ?) AND length(m.body) > 0'
             ' AND (d.state IS NULL OR (d.state = ? AND d.next_attempt_at <= ? AND d.attempts < ?))'
             ' ORDER BY m.seq', (device, recipient, State.QUEUED.value, State.DELIVERED.value, State.ACKED.value,
-                                since, State.DELIVERED.value, now, self.policy.max_attempts)).fetchall()
+                                State.DELIVERED.value, now, self.policy.max_attempts)).fetchall()
+        rows = [row for row in rows if row['kind'] != Kind.TRANSFER.value or row['state'] == State.QUEUED.value
+                or (row['state'] == State.DELIVERED.value and row['next_attempt_at'] <= now)]
         if accept:
             rows = [row for row in rows if accept(_envelope(row))]
         return rows[:limit]
 
     def _devices(self, recipient):
-        return self.devices_of(recipient) if self.devices_of else []
+        """(device id, since) of the recipient's devices in use; since is when it began, 0 for a device
+        adopted from before ADR 0045."""
+        if not self.per_device:
+            return []
+        try:
+            rows = self._db.execute('SELECT id, how, created_at FROM devices WHERE principal = ? AND removed_at IS NULL',
+                                    (recipient,)).fetchall()
+        except sqlite3.OperationalError:   # no registry in this database
+            return []
+        return [(row['id'], 0.0 if row['how'] == 'migrated' else row['created_at']) for row in rows]
 
     def release(self, recipient, message_ids, device=None):
         """Make messages just handed out due again at once: the connection they went out on was gone before
@@ -312,6 +322,8 @@ class Relay:
 
     def _others_waiting(self, row):
         """Whether a device the recipient had when the message arrived has not acknowledged it yet."""
+        if row['kind'] == Kind.TRANSFER.value:
+            return False
         acked = {item['device'] for item in self._db.execute(
             'SELECT device FROM deliveries WHERE message_id = ? AND state = ?', (row['message_id'], State.ACKED.value))}
         return any(device not in acked for device, since in self._devices(row['recipient'])
@@ -397,6 +409,7 @@ class Relay:
             if row is None or State(row['state']) not in TERMINAL:
                 return False
             db.execute('DELETE FROM transmissions WHERE message_id = ?', (message_id,))
+            db.execute('DELETE FROM deliveries WHERE message_id = ?', (message_id,))
             db.execute('DELETE FROM messages WHERE message_id = ?', (message_id,))
         return True
 
@@ -467,8 +480,9 @@ class Relay:
         for row in exhausted:
             self._move(row, State.FAILED, SYSTEM_LINK)
         # Acknowledged by one device and kept for the others: not past the time to live.
-        for row in self._db.execute('SELECT message_id FROM messages WHERE state = ? AND length(body) > 0'
-                                    ' AND queued_at + ? <= ?', (State.ACKED.value, self.policy.ttl, now)).fetchall():
+        for row in self._db.execute('SELECT message_id FROM messages WHERE message_id IN (SELECT DISTINCT message_id'
+                                    ' FROM deliveries) AND state = ? AND length(body) > 0 AND queued_at + ? <= ?',
+                                    (State.ACKED.value, self.policy.ttl, now)).fetchall():
             self._clear(row['message_id'])
         return len(expired) + len(exhausted)
 

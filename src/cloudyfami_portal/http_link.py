@@ -521,8 +521,7 @@ class HttpLink:
         in `access_log`, an `AccessLog`, when one is given. `rate` counts each sender's messages per
         minute (#105); by default a fresh `RateLimiter`. Pages from loopback origins, and from
         `console_origins`, may call it across sites (#107)."""
-        if relay.devices_of is None:
-            relay.devices_of = registry.devices.since
+        relay.per_device = True   # each of a person's devices gets its own copy (ADR 0045)
         self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log,
                                                                   rate or RateLimiter(), frozenset(console_origins)))
         self._server.daemon_threads = True

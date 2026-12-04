@@ -824,7 +824,11 @@ class PortalClient:
         payload = {'public_key': base64.b64encode(public_key or self._keys().public_key).decode('ascii')}
         if public_key is None:
             payload['sign_key'] = base64.b64encode(self._keys().sign_public).decode('ascii')
-        self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', payload)
+        record = self._retrying('PUT', f'/v1/keys/{parse.quote(self.name, safe="")}', payload)
+        if public_key is None and isinstance(record, dict) and record.get('sign_key') \
+                and base64.b64decode(record['sign_key']) != self._keys().sign_public:
+            log.warning('%s: the directory holds another signing key, made on another of your devices; pair this '
+                        'device with that one again so they share it (ADR 0045)', self.name)
 
     def endorse(self, subject, fingerprint):
         """Vouch for a family member's new keys with this client's signing key (ADR 0045), after comparing

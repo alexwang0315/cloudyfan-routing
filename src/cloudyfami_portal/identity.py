@@ -687,13 +687,18 @@ class KeyDirectory:
         if sign_key is not None and (not isinstance(sign_key, bytes) or len(sign_key) != KEY_BYTES):
             raise RegistryError(f'a signing key is {KEY_BYTES} raw bytes')
         with self._lock:
+            now = self._clock()
             self._db.execute(
                 'INSERT INTO public_keys (name, public_key, updated_at) VALUES (?, ?, ?) ON CONFLICT (name)'
                 ' DO UPDATE SET previous_key = public_key, public_key = excluded.public_key,'
                 ' updated_at = excluded.updated_at WHERE public_key != excluded.public_key',
-                (name, public_key, self._clock()))
+                (name, public_key, now))
             if sign_key is not None:
-                self._db.execute('UPDATE public_keys SET sign_key = ? WHERE name = ?', (sign_key, name))
+                # The first signing key published with an encryption key stays: a person's devices from before
+                # signing keys each make one, and the last to publish must not keep replacing the others'
+                # (ADR 0045). A new encryption key may come with a new signing key.
+                self._db.execute('UPDATE public_keys SET sign_key = ? WHERE name = ? AND (sign_key IS NULL OR'
+                                 ' updated_at = ?)', (sign_key, name, now))
         return self.get(name)
 
     def endorse(self, endorsement):

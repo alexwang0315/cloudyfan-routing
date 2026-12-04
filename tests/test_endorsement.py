@@ -118,7 +118,8 @@ def test_a_signing_key_swapped_in_the_directory_is_caught_by_the_fingerprint(por
     new = lost_every_device(portal, tmp_path)
     shown = new_fingerprint(new)
     attacker = KeyStore(tmp_path / 'attacker', '爸爸')
-    portal.registry.keys.put('爸爸', new.keys.public_key, attacker.sign_public)
+    with portal.registry._lock:   # as a platform that went bad could, past what put() allows
+        portal.registry._db.execute('UPDATE public_keys SET sign_key = ? WHERE name = ?', (attacker.sign_public, '爸爸'))
     with pytest.raises(FingerprintMismatch):
         portal.client('媽媽').endorse('爸爸', shown)
 
@@ -266,3 +267,15 @@ def test_a_verified_signing_key_handed_over_does_not_attach_to_another_key_pinne
     handed = {'爸爸': {'key': (b'\x01' * 32).hex(), 'verified': True}}
     keys.install(keys.private_key(), [], {'爸爸': (b'\x02' * 32).hex()}, signers=handed)
     assert keys.signer('爸爸') is None
+
+
+def test_the_first_signing_key_published_for_a_key_stays(portal, tmp_path):
+    dad = portal.keys('爸爸')
+    first = portal.registry.keys.get('爸爸').sign_key
+    other = KeyStore(tmp_path / 'other-device', '爸爸')
+    other.install(dad.private_key())   # a device paired before signing keys: same key, its own signing key
+    PortalClient(portal.url, '爸爸', token=portal.token('爸爸'), keys=other).publish_key()
+    assert portal.registry.keys.get('爸爸').sign_key == first
+    dad.rotate()
+    portal.client('爸爸').publish_key()   # a new encryption key may come with a new signing key
+    assert portal.registry.keys.get('爸爸').sign_key == dad.sign_public

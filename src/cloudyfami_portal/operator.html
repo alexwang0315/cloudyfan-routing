@@ -257,17 +257,15 @@ function showHca(state) {
   $('#hcaItems').replaceChildren(...state.items.map((item) => {
     const toggle = el('input', { type: 'checkbox', style: 'min-width:0' });
     toggle.checked = item.enabled === true;
+    // When the family was told and the note belong to this change: they start empty, the last ones shown below.
     const notified = el('input', { type: 'date', style: 'min-width:0' });
-    notified.value = dayInput(item.notified_at);
-    const memo = el('input', { autocomplete: 'off', style: 'min-width:140px' });
-    memo.value = item.note || '';
+    const memo = el('input', { autocomplete: 'off', style: 'min-width:140px', placeholder: '這次的備註' });
     const edited = () => {
       const change = { id: item.id, enabled: toggle.checked };
       const day = daySeconds(notified.value);
       if (day !== null) change.notified_at = day;
       if (memo.value.trim()) change.note = memo.value.trim();
-      const same = toggle.checked === (item.enabled === true) && notified.value === dayInput(item.notified_at)
-        && memo.value.trim() === (item.note || '');
+      const same = toggle.checked === (item.enabled === true) && !notified.value && !memo.value.trim();
       if (same) hcaEdits.delete(item.id); else hcaEdits.set(item.id, change);
       $('#hcaSave').disabled = $('#hcaReset').disabled = hcaEdits.size === 0;
       $('#hcaChanged').textContent = hcaEdits.size ? `有 ${hcaEdits.size} 項還沒送出` : '';
@@ -281,7 +279,9 @@ function showHca(state) {
       el('td', {}, el('div', {}, item.data || '—'), el('div', { class: 'muted' }, item.recipient || '')),
       el('td', {}, el('label', { style: 'display:flex;gap:6px;align-items:center;color:inherit;font-size:14px' }, toggle,
         el('span', { class: `chip ${item.enabled ? 'ok' : 'bad'}` }, item.enabled ? '開' : '關'))),
-      el('td', {}, ...set), el('td', {}, notified), el('td', {}, memo));
+      el('td', {}, ...set),
+      el('td', {}, notified, item.notified_at ? el('div', { class: 'muted' }, `上次：${dayInput(item.notified_at)}`) : null),
+      el('td', {}, memo, item.note ? el('div', { class: 'muted' }, `上次：${item.note}`) : null));
   }));
   const titles = new Map(state.items.map((item) => [item.id, item.title || item.id]));
   $('#hcaHistory').replaceChildren(...(state.history || []).map((entry) => el('tr', {},
@@ -289,7 +289,10 @@ function showHca(state) {
     el('td', {}, el('span', { class: `chip ${entry.enabled ? 'ok' : 'bad'}` }, entry.enabled ? '開' : '關')),
     el('td', {}, entry.set_by || '—'), el('td', {}, entry.notified_at ? dayInput(entry.notified_at) : '—'),
     el('td', {}, entry.note || ''))));
-  if (!(state.history || []).length) $('#hcaHistory').replaceChildren(el('tr', {}, el('td', { colspan: '6', class: 'muted' }, '還沒有切換紀錄')));
+  if (!(state.history || []).length) {
+    $('#hcaHistory').replaceChildren(el('tr', {}, el('td', { colspan: '6', class: 'muted' },
+      state.history ? '還沒有切換紀錄' : '切換紀錄暫時取不到，請稍後按「取回清單」')));
+  }
   $('#hcaSave').disabled = $('#hcaReset').disabled = true;
   $('#hcaChanged').textContent = '';
 }
@@ -310,13 +313,16 @@ async function saveHca() {
   const changes = [...hcaEdits.values()];
   if (!changes.length) return;
   const lines = changes.map((change) => `・${hcaState.items.find((item) => item.id === change.id)?.title || change.id}：${change.enabled ? '開' : '關'}`);
-  if (!confirm(`要把 ${hca} 的這些權限改成：\n${lines.join('\n')}\n\n家人已經知道這些改變了嗎？確定送出？`)) return;
+  const untold = changes.filter((change) => change.notified_at === undefined).length;
+  const warning = untold ? `\n\n有 ${untold} 項沒填「何時告知家人」。` : '';
+  if (!confirm(`要把 ${hca} 的這些權限改成：\n${lines.join('\n')}${warning}\n\n家人已經知道這些改變了嗎？確定送出？`)) return;
   note('#hcaNote', `正在送給 ${hca}，最多等 30 秒…`);
   $('#hcaSave').disabled = true;
   try {
     const by = $('#hcaBy').value.trim();
-    showHca(await call('POST', `/api/hca/${encodeURIComponent(hca)}/permissions`, by ? { changes, by } : { changes }));
-    note('#hcaNote', `${hca} 已套用，HCA 下一回合開始生效。`, 'ok');
+    const state = await call('POST', `/api/hca/${encodeURIComponent(hca)}/permissions`, by ? { changes, by } : { changes });
+    showHca(state);
+    note('#hcaNote', `${hca} 已套用，HCA 下一回合開始生效。${state.history_note ? `（${state.history_note}）` : ''}`, 'ok');
   } catch (error) {
     note('#hcaNote', error.message, 'bad');
     $('#hcaSave').disabled = false;

@@ -80,13 +80,17 @@ class Asker:
         self.client, self.timeout = client, timeout
         self._lock = threading.Lock()
 
-    def ask(self, registry, hca, body):
+    def ask(self, registry, hca, body, *, change=False):
         if hca not in {item['hca'] for item in hca_clients(registry)}:
             raise Refused(404, f'「{hca}」不是登記中、可用的 HCA')
         with self._lock:
             try:
                 return hca_permissions.ask(self.client, hca, body, timeout=self.timeout)
             except TimeoutError as error:
+                if change:
+                    raise Refused(504, f'{hca} 沒有回應（可能不在線或忙碌）。修改已經寄出，'
+                                       f'{hca_permissions.EXPIRES} 秒內 HCA 收到仍會套用，之後就失效；'
+                                       '請過一下按「取回清單」確認改了沒有，再決定要不要重送') from error
                 raise Refused(504, f'{hca} 沒有回應（可能不在線或忙碌），請稍後再試') from error
             except hca_permissions.PermissionsError as error:
                 raise Refused(502 if error.code == 'bad_reply' else 409, f'{hca}：{error}') from error
@@ -108,9 +112,15 @@ def act(registry, method, parts, data, asker=None):
                 body = hca_permissions.set_body(data.get('changes'), data.get('by'))
             except hca_permissions.PermissionsError as error:
                 raise Refused(400, str(error)) from error
-            state = asker.ask(registry, hca, body)
+            state = asker.ask(registry, hca, body, change=True)
+            if 'history' in state:
+                return 200, state
             # The HCA may answer a change without its history; ask again so the page shows the record.
-            return 200, state if 'history' in state else asker.ask(registry, hca, hca_permissions.get_body(history=50))
+            # The change is applied either way, so a failure here must not read as the change failing.
+            try:
+                return 200, asker.ask(registry, hca, hca_permissions.get_body(history=50))
+            except Refused as error:
+                return 200, {**state, 'history_note': f'已套用；切換紀錄暫時取不到（{error}）'}
         case 'GET', ['api', 'people']:
             return 200, {'people': people(registry)}
         case 'POST', ['api', 'people']:

@@ -17,7 +17,9 @@ from cloudyfami_portal.transfer import Transfers
 class FakeHca:
     """Answers permission requests the way the HCA side agreed to, with operators taken from its settings."""
 
-    def __init__(self, client, operators=('營運台',)):
+    def __init__(self, client, operators=('營運台',), labelled=True, history_in_set=False):
+        self.labelled, self.history_in_set = labelled, history_in_set
+        self.fail_get = False
         self.client, self.operators = client, set(operators)
         self.items = {'share-summary': {'id': 'share-summary', 'title': '分享每日摘要給子女', 'data': 'event_summary',
                                         'recipient': '李家', 'enabled': True, 'set_by': None, 'set_at': None,
@@ -39,6 +41,8 @@ class FakeHca:
         request = json.loads(envelope.body)
         self.seen.append((envelope.sender, request))
         if request['type'] == hca_permissions.SET:
+            if request['expires_at'] < time.time():
+                return {'type': hca_permissions.ERROR, 'v': 1, 'code': 'expired', 'error': '這次修改已經過期'}
             if envelope.sender not in self.operators:
                 return {'type': hca_permissions.ERROR, 'v': 1, 'code': 'not_operator',
                         'error': f'{envelope.sender} 不能改權限'}
@@ -51,15 +55,19 @@ class FakeHca:
                 entry = {**change, 'set_by': by, 'set_at': 1_800_000_100}
                 self.items[change['id']].update(entry)
                 self.history.append(entry)
-            return self.state()
+            return self.state(50 if self.history_in_set else None)
+        if self.fail_get:
+            return None
         return self.state(request.get('history'))
 
     def _run(self):
         while not self._stop.is_set():
             for envelope in self.client.receive(wait=0.5):
-                if not self.silent:
-                    body = json.dumps(self._answer(envelope), ensure_ascii=False).encode()
-                    self.client.reply(envelope, envelope.sender, body)
+                answer = None if self.silent else self._answer(envelope)
+                if answer is not None:
+                    body = json.dumps(answer, ensure_ascii=False).encode()
+                    label = hca_permissions.reply_label() if self.labelled else None
+                    self.client.reply(envelope, envelope.sender, body, label=label)
                 self.client.ack(envelope)
 
     def stop(self):
@@ -76,7 +84,6 @@ def setup(tmp_path):
     accounts.token('營運台', customer=None, service=True)
     accounts.token('hca-王家', customer='王家', hca=True)
     accounts.token('王一', customer='王家')
-    accounts.registry.set_phase_one_open(True)
     hca = FakeHca(accounts.client('hca-王家'))
     console = OperatorConsole(db, port=0, client=accounts.client('營運台'))
     console.asker.timeout = 3.0
@@ -107,7 +114,9 @@ def test_a_change_reaches_the_hca_which_records_who_and_answers_with_the_new_sta
     status, state = call(console, 'POST', PATH, {'changes': [change], 'by': '王小明'})
     assert status == 200
     assert state['items'][0] | change == state['items'][0] and state['items'][0]['set_by'] == '營運台／王小明'
-    assert hca.seen[-2] == ('營運台', {'type': hca_permissions.SET, 'v': 1, 'changes': [change], 'by': '王小明'})
+    sender, request = hca.seen[-2]
+    assert sender == '營運台' and request.pop('expires_at') - time.time() > 50
+    assert request == {'type': hca_permissions.SET, 'v': 1, 'changes': [change], 'by': '王小明'}
     assert state['history'][-1] == {**change, 'set_by': '營運台／王小明', 'set_at': 1_800_000_100}
 
 
@@ -178,3 +187,38 @@ def test_unreadable_replies_are_reported_as_such():
         with pytest.raises(hca_permissions.PermissionsError) as refused:
             hca_permissions.read_reply(body)
         assert refused.value.code == 'bad_reply'
+
+
+def test_an_unlabelled_reply_is_reported_as_unusable_not_as_silence(setup):
+    console, hca, accounts = setup
+    hca.labelled = False
+    status, body = call(console, 'GET', PATH)
+    assert status == 502 and '回覆不能用' in body['error'] and '標示' in body['error']
+    accounts.registry.set_phase_one_open(True)
+    console.asker.client.hca_recheck_seconds = 0
+    assert call(console, 'GET', PATH)[0] == 200
+
+
+def test_a_change_the_console_gave_up_on_tells_the_operator_to_check(setup):
+    console, hca, _ = setup
+    hca.silent = True
+    status, body = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': False}]})
+    assert status == 504 and '取回清單' in body['error'] and '失效' in body['error']
+
+
+def test_an_expired_change_is_refused_by_the_hca(setup):
+    console, hca, _ = setup
+    body = hca_permissions.set_body([{'id': 'share-summary', 'enabled': False}], clock=lambda: time.time() - 120)
+    with pytest.raises(hca_permissions.PermissionsError) as refused:
+        hca_permissions.ask(console.asker.client, 'hca-王家', body, timeout=3.0)
+    assert refused.value.code == 'expired' and hca.items['share-summary']['enabled'] is True
+
+
+def test_a_change_applied_reads_as_applied_even_if_the_history_cannot_be_fetched(setup):
+    console, hca, _ = setup
+    hca.fail_get = True
+    status, state = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': False}]})
+    assert status == 200 and state['items'][0]['enabled'] is False and '切換紀錄暫時取不到' in state['history_note']
+    hca.fail_get, hca.history_in_set = False, True
+    status, state = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': True}]})
+    assert status == 200 and len(state['history']) == 2 and hca.seen[-1][1]['type'] == hca_permissions.SET

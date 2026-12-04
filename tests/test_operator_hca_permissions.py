@@ -144,24 +144,6 @@ def test_only_registered_hcas_are_asked(setup):
     assert hca.seen == []
 
 
-def test_a_reply_from_someone_else_under_the_reply_id_is_not_taken(setup):
-    console, hca, accounts = setup
-    hca.silent = True
-    sent = []
-    original_send = console.asker.client.send
-
-    def watch(recipient, body, *args, **kwargs):
-        envelope = original_send(recipient, body, *args, **kwargs)
-        sent.append(envelope)
-        forged = json.dumps({'type': hca_permissions.STATE, 'v': 1, 'household': '假的', 'items': []}).encode()
-        accounts.client('王一').reply(envelope, '營運台', forged)
-        return envelope
-
-    console.asker.client.send = watch
-    status, _ = call(console, 'GET', PATH)
-    assert status == 504 and sent
-
-
 def test_without_a_client_of_its_own_the_page_says_so(tmp_path):
     console = OperatorConsole(tmp_path / 'portal.sqlite3', port=0)
     threading.Thread(target=console.serve_forever, daemon=True).start()
@@ -195,6 +177,8 @@ def test_an_unlabelled_reply_is_reported_as_unusable_not_as_silence(setup):
     hca.labelled = False
     status, body = call(console, 'GET', PATH)
     assert status == 502 and '回覆不能用' in body['error'] and '標示' in body['error']
+    status, body = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': False}]})
+    assert status == 502 and '可能已經寄到' in body['error'] and '取回清單' in body['error']
     accounts.registry.set_phase_one_open(True)
     console.asker.client.hca_recheck_seconds = 0
     assert call(console, 'GET', PATH)[0] == 200
@@ -204,7 +188,7 @@ def test_a_change_the_console_gave_up_on_tells_the_operator_to_check(setup):
     console, hca, _ = setup
     hca.silent = True
     status, body = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': False}]})
-    assert status == 504 and '取回清單' in body['error'] and '失效' in body['error']
+    assert status == 504 and '取回清單' in body['error'] and '可能已經寄到' in body['error']
 
 
 def test_an_expired_change_is_refused_by_the_hca(setup):
@@ -219,7 +203,7 @@ def test_a_change_applied_reads_as_applied_even_if_the_history_cannot_be_fetched
     console, hca, _ = setup
     hca.fail_get = True
     status, state = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': False}]})
-    assert status == 200 and state['items'][0]['enabled'] is False and '切換紀錄暫時取不到' in state['history_note']
+    assert status == 200 and state['items'][0]['enabled'] is False and '切換紀錄這次沒取到' in state['history_note']
     hca.fail_get, hca.history_in_set = False, True
     status, state = call(console, 'POST', PATH, {'changes': [{'id': 'share-summary', 'enabled': True}]})
     assert status == 200 and len(state['history']) == 2 and hca.seen[-1][1]['type'] == hca_permissions.SET

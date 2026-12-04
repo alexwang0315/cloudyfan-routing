@@ -19,7 +19,8 @@ it is still thinking about, so a console waits seconds, not minutes.
 A set carries `expires_at`: the HCA refuses it after that (code "expired"), so a change the console
 gave up waiting for is not applied by an HCA that comes back online later. The HCA's state and error
 replies carry a full label (category and provenance, #99; REPLY_LABEL is one that fits): a client
-refuses an HCA's unlabelled message unless the portal is phase one open.
+refuses an HCA's unlabelled message unless the portal is phase one open. The HCA compares
+`expires_at` with its own clock, so it handles a set only once its clock is synchronised.
 """
 import json
 import time
@@ -97,6 +98,8 @@ def read_reply(body):
         code = data.get('code') if isinstance(data.get('code'), str) else 'refused'
         message = data.get('error') if isinstance(data.get('error'), str) else 'HCA 不接受這次修改'
         raise PermissionsError(message, code)
+    if data.get('history', ...) is None:
+        del data['history']
     entries = data.get('items'), data.get('history', [])
     if data.get('type') != STATE or not all(isinstance(entry, list) for entry in entries) \
             or not all(isinstance(item, dict) and isinstance(item.get('id'), str)

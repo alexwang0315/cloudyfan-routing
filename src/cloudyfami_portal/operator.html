@@ -250,8 +250,9 @@ async function loadHcas() {
   else if (!data.hcas.length) note('#hcaNote', '還沒有登記任何 HCA。', '');
   else note('#hcaNote', `用「${data.asker}」的身分問 HCA。`, '');
 }
-function showHca(state) {
-  hcaState = state;
+// `hca` is the one this state came from: changes go to it, whatever the picker shows by then.
+function showHca(hca, state) {
+  hcaState = { ...state, hca };
   hcaEdits.clear();
   $('#hcaBody').hidden = false;
   const fallback = { true: '全戶預設：開', false: '全戶預設：關' }[state.default] || '全戶預設：照清單';
@@ -305,38 +306,56 @@ async function loadHca() {
   if (!hca) return;
   if (hcaEdits.size && !confirm('還有沒送出的變更，重新取回會放棄它們。確定？')) return;
   note('#hcaNote', `正在問 ${hca}，最多等 30 秒…`);
-  $('#hcaLoad').disabled = true;
+  hcaBusy(true);
   try {
-    showHca(await call('GET', `/api/hca/${encodeURIComponent(hca)}/permissions`));
+    showHca(hca, await call('GET', `/api/hca/${encodeURIComponent(hca)}/permissions`));
     note('#hcaNote', `已取回 ${hca} 的權限清單。`, 'ok');
   } catch (error) { note('#hcaNote', error.message, 'bad'); }
-  finally { $('#hcaLoad').disabled = false; }
+  finally { hcaBusy(false); }
+}
+// While a request is out the household cannot be switched, so an answer always lands under its own name.
+function hcaBusy(busy) {
+  for (const id of ['#hcaPick', '#hcaLoad', '#hcaRefresh']) $(id).disabled = busy;
+  if (busy) $('#hcaSave').disabled = $('#hcaReset').disabled = true;
 }
 async function saveHca() {
-  const hca = hcaName();
+  if (!hcaState) return;
+  const hca = hcaState.hca;
   const changes = [...hcaEdits.values()];
   if (!changes.length) return;
-  const lines = changes.map((change) => `・${hcaState.items.find((item) => item.id === change.id)?.title || change.id}：${change.enabled ? '開' : '關'}`);
+  const lines = changes.map((change) => {
+    const item = hcaState.items.find((entry) => entry.id === change.id);
+    const what = change.enabled === (item?.enabled === true) ? `開關不變（${change.enabled ? '開' : '關'}），只記錄告知或備註` : (change.enabled ? '改成開' : '改成關');
+    return `・${item?.title || change.id}：${what}`;
+  });
   const untold = changes.filter((change) => change.notified_at === undefined).length;
   const warning = untold ? `\n\n有 ${untold} 項沒填「何時告知家人」。` : '';
-  if (!confirm(`要把 ${hca} 的這些權限改成：\n${lines.join('\n')}${warning}\n\n家人已經知道這些改變了嗎？確定送出？`)) return;
-  note('#hcaNote', `正在送給 ${hca}，最多等 30 秒…`);
-  $('#hcaSave').disabled = true;
+  if (!confirm(`要對 ${hca}（${hcaState.household || ''}）送出這些變更：\n${lines.join('\n')}${warning}\n\n家人已經知道這些改變了嗎？確定送出？`)) return;
+  note('#hcaNote', `正在送給 ${hca}，最多等 1 分鐘…`);
+  hcaBusy(true);
   try {
     const by = $('#hcaBy').value.trim();
     const state = await call('POST', `/api/hca/${encodeURIComponent(hca)}/permissions`, by ? { changes, by } : { changes });
-    showHca(state);
-    note('#hcaNote', `${hca} 已套用，HCA 下一回合開始生效。${state.history_note ? `（${state.history_note}）` : ''}`, 'ok');
+    showHca(hca, state);
+    note('#hcaNote', `${hca} 已套用，HCA 下一回合開始生效。${state.history_note || ''}`, 'ok');
   } catch (error) {
     note('#hcaNote', error.message, 'bad');
-    $('#hcaSave').disabled = false;
+  } finally {
+    hcaBusy(false);
+    $('#hcaSave').disabled = $('#hcaReset').disabled = hcaEdits.size === 0;
   }
 }
 $('#hcaLoad').addEventListener('click', loadHca);
 $('#hcaRefresh').addEventListener('click', loadHcas);
-$('#hcaPick').addEventListener('change', () => { $('#hcaBody').hidden = true; hcaEdits.clear(); hcaState = null; });
+$('#hcaPick').addEventListener('change', () => {
+  if (hcaEdits.size && hcaState && !confirm(`${hcaState.hca} 還有沒送出的變更，換戶會放棄它們。確定？`)) {
+    $('#hcaPick').value = hcaState.hca;
+    return;
+  }
+  $('#hcaBody').hidden = true; hcaEdits.clear(); hcaState = null;
+});
 $('#hcaSave').addEventListener('click', saveHca);
-$('#hcaReset').addEventListener('click', () => { if (hcaState) showHca(hcaState); });
+$('#hcaReset').addEventListener('click', () => { if (hcaState) showHca(hcaState.hca, hcaState); });
 loadHcas();
 $('#add').addEventListener('click', add);
 $('#refresh').addEventListener('click', load);

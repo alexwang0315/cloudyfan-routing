@@ -316,9 +316,14 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     raise
                 self._lost(*claimed)
 
-        def _lost(self, recipient, message_ids):
+        def _own_device(self, recipient):
+            """The device id when a client collects its own messages from one of its devices (ADR 0045):
+            each device gets its own copy. None when a base collects for a client homed at it."""
+            return self._device.id if self._device is not None and self._device.principal == recipient else None
+
+        def _lost(self, recipient, message_ids, device=None):
             self.close_connection = True
-            relay.release(recipient, message_ids)
+            relay.release(recipient, message_ids, device)
             log.info('%d message(s) for %s went out on a connection already closed; due again now',
                      len(message_ids), recipient)
 
@@ -412,15 +417,17 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                         raise BadRequest('limit must be a whole number') from exc
                     allow(Action.COLLECT, recipient=recipient)
                     only = _only(query)
+                    device = self._own_device(recipient)
                     claimed = relay.claim(recipient, LINK, limit=limit, wait=_wait(query),
-                                          accept=(lambda envelope: envelope.id in only) if only else None)
+                                          accept=(lambda envelope: envelope.id in only) if only else None,
+                                          device=device)
                     if claimed:
-                        self._claimed = (recipient, [envelope.message_id for envelope in claimed])
+                        self._claimed = (recipient, [envelope.message_id for envelope in claimed], device)
                     return 200, {'messages': [envelope.to_json() for envelope in claimed]}
                 case 'POST', ['v1', 'inbox', recipient, message_id, 'ack']:
                     message_id = _message_id(message_id)
                     allow(Action.COLLECT, recipient=recipient)
-                    return 200, {'state': relay.ack(recipient, message_id, LINK).value}
+                    return 200, {'state': relay.ack(recipient, message_id, LINK, self._own_device(recipient)).value}
                 case 'GET', ['v1', 'clients']:
                     allow(Action.OPERATE)
                     return 200, {'clients': relay.clients()}
@@ -514,6 +521,8 @@ class HttpLink:
         in `access_log`, an `AccessLog`, when one is given. `rate` counts each sender's messages per
         minute (#105); by default a fresh `RateLimiter`. Pages from loopback origins, and from
         `console_origins`, may call it across sites (#107)."""
+        if relay.devices_of is None:
+            relay.devices_of = registry.devices.since
         self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log,
                                                                   rate or RateLimiter(), frozenset(console_origins)))
         self._server.daemon_threads = True

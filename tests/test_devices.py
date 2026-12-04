@@ -27,7 +27,8 @@ from cloudyfami_portal.pairing import (
 @pytest.fixture
 def portal(tmp_path):
     db = tmp_path / 'portal.sqlite3'
-    relay, accounts = Relay(db), Accounts(db)
+    # A folder of its own: these tests change 爸爸's key, which the shared one would carry to other tests.
+    relay, accounts = Relay(db), Accounts(db, state_dir=tmp_path / 'state')
     link = HttpLink(relay, registry=accounts.registry).start()
     accounts.url, accounts.relay = link.url, relay
     accounts.token('爸爸', customer='王家')
@@ -120,11 +121,12 @@ def test_a_new_device_gets_the_peers_and_retired_keys_its_person_already_has(por
     dad = portal.client('爸爸')
     portal.client('媽媽').send('爸爸', '先認得我的金鑰')
     dad.receive(wait=2)
-    old_message = portal.client('媽媽').send('爸爸', '換鑰前寄的')
     portal.keys('爸爸').rotate()
     computer = pair(portal, tmp_path)
     assert computer.keys.peers() == portal.keys('爸爸').peers() and '媽媽' in computer.keys.peers()
-    assert [envelope.id for envelope in computer.receive(wait=2)] == [old_message.id]
+    [(_, retired_here)] = portal.keys('爸爸').handover()[0]
+    [(_, retired_there)] = computer.keys.handover()[0]
+    assert public(retired_here) == public(retired_there), 'the retired key still opens older messages there'
 
 
 def test_a_key_swapped_in_the_middle_shows_different_digits_or_fails_the_commitment():
@@ -393,3 +395,62 @@ def test_once_its_random_went_out_the_new_device_takes_no_other_key(monkeypatch)
     with pytest.raises(ValueError, match='作廢'):
         pairing.wait(lambda digits: True, sleep=lambda seconds: None)
     assert pairing.approver_key == public(first) and calls == ['/v1/pairings/id/follow', '/v1/pairings/id/reveal']
+
+
+
+def test_each_of_a_persons_devices_gets_its_own_copy_and_any_one_acknowledges_for_the_sender(portal, tmp_path):
+    computer = pair(portal, tmp_path)
+    phone = portal.client('爸爸')
+    sent = portal.client('媽媽').send('爸爸', '兩台都要收到')
+    [on_phone] = phone.receive(wait=2)
+    phone.ack(on_phone)
+    assert portal.relay.status(sent.message_id)['state'] == 'acked'
+    [on_computer] = computer.receive(wait=2)
+    assert on_computer.id == sent.id and on_computer.body == '兩台都要收到'.encode()
+    assert phone.receive(wait=0.5) == [], 'a device does not get again what it acknowledged'
+    computer.ack(on_computer)
+    [row] = portal.relay._db.execute('SELECT length(body) AS n FROM messages WHERE message_id = ?',
+                                     (sent.message_id,)).fetchall()
+    assert row['n'] == 0, 'the content goes once every device has it'
+
+
+def test_a_reply_reaches_the_device_that_asked_even_with_another_one_listening(portal, tmp_path):
+    computer = pair(portal, tmp_path)
+    phone = portal.client('爸爸')
+    question = computer.send('媽媽', '晚餐吃什麼？')
+    [arrived] = portal.client('媽媽').receive(wait=2)
+    portal.client('媽媽').reply(arrived, '爸爸', '火鍋')
+    phone.receive(wait=2)   # the other device takes its copy first
+    replies = computer.receive(wait=2)
+    assert [envelope.body for envelope in replies] == ['火鍋'.encode()] and question.id
+
+
+def test_a_device_paired_later_gets_only_what_arrives_after_it(portal, tmp_path):
+    before = portal.client('媽媽').send('爸爸', '配對前')
+    computer = pair(portal, tmp_path)
+    after = portal.client('媽媽').send('爸爸', '配對後')
+    assert [envelope.id for envelope in computer.receive(wait=2)] == [after.id]
+    assert {envelope.id for envelope in portal.client('爸爸').receive(wait=2)} == {before.id, after.id}
+
+
+def test_content_kept_for_a_device_that_never_acknowledges_goes_after_the_time_to_live(tmp_path):
+    clock = [1_800_000_000.0]
+    registry = Registry(tmp_path / 'portal.sqlite3', clock=lambda: clock[0])
+    registry.add('爸爸', Role.CLIENT, customer='王家')
+    registry.devices.add('爸爸', '電腦', 'operator')
+    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], devices_of=registry.devices.since)
+    from cloudyfami_portal import Envelope
+    clock[0] += 1
+    envelope = Envelope.new('媽媽', '爸爸', 'x', clock=lambda: int(clock[0]))
+    relay.submit(envelope, 'test')
+    phone, computer = [device.id for device in registry.devices.list('爸爸')]
+    relay.claim('爸爸', 'test', device=phone)
+    relay.ack('爸爸', envelope.message_id, 'test', phone)
+    relay.close()
+    relay = Relay(tmp_path / 'portal.sqlite3', clock=lambda: clock[0], devices_of=registry.devices.since)
+    assert len(relay.claim('爸爸', 'test', device=computer)) == 1, 'kept for the other device across a restart'
+    clock[0] += relay.policy.ttl + 1
+    relay.sweep()
+    assert relay.claim('爸爸', 'test', device=computer) == []
+    relay.close()
+    registry.close()

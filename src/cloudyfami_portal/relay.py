@@ -3,7 +3,14 @@
 What it keeps (ADR 0039 decision 2, rule 10; #101): a message's content, which is ciphertext, only until
 the message settles. Once acknowledged, expired or failed, the content is gone and only its metadata
 stays: who sent it to whom, when, its size and hash, and its history. `prune` forgets the metadata
-after the retention period, 365 days by default in `serve`."""
+after the retention period, 365 days by default in `serve`.
+
+A person may sign in from several devices (ADR 0045). When `devices_of` says who has which, each of the
+recipient's devices collects its own copy and acknowledges it on its own (`deliveries`). The message is
+acknowledged, for its sender, once any device acknowledged it; its content stays until every device the
+recipient had when it arrived acknowledged it, or its time to live runs out. A device paired later gets
+only what arrives after it. Recipients without devices, such as clients a base acts for, collect one
+copy as before."""
 import sqlite3
 import threading
 import time
@@ -105,6 +112,14 @@ CREATE TABLE IF NOT EXISTS clients (
     last_seen REAL NOT NULL,
     link TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deliveries (
+    message_id BLOB NOT NULL,
+    device TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL,
+    PRIMARY KEY (message_id, device)
+);
 CREATE TABLE IF NOT EXISTS transfer_chunks (
     transfer_id BLOB NOT NULL,
     idx INTEGER NOT NULL,
@@ -117,9 +132,12 @@ _LIVE = (State.QUEUED.value, State.DELIVERED.value)
 
 
 class Relay:
-    def __init__(self, path, *, clock=time.time, policy=DEFAULT_POLICY):
+    def __init__(self, path, *, clock=time.time, policy=DEFAULT_POLICY, devices_of=None):
+        """`devices_of(name)` gives (device id, since) for each device the client called `name` signs in
+        from, where `since` is when it started to get messages; [] for a client without devices."""
         self._clock = clock
         self.policy = policy
+        self.devices_of = devices_of
         self._changed = threading.Condition()
         self._settled = []
         self.settle_listeners = []
@@ -136,10 +154,13 @@ class Relay:
             raise RuntimeError(f'{path} has schema version {version}, expected {SCHEMA_VERSION}')
         self._db.executescript(_SCHEMA)
         self._db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
-        # Messages that settled before content was cleared on settling (#101) lose it now.
+        # Messages that settled before content was cleared on settling (#101) lose it now. An acknowledged
+        # message kept for its recipient's other devices (ADR 0045) has deliveries recorded and stays;
+        # `_sweep` clears it once its time to live is over.
         terminal = tuple(state.value for state in TERMINAL)
         self._db.execute(f"UPDATE messages SET body = x'' WHERE state IN ({','.join('?' * len(terminal))})"
-                         ' AND length(body) > 0', terminal)
+                         ' AND length(body) > 0 AND NOT (state = ? AND message_id IN (SELECT message_id FROM deliveries))',
+                         (*terminal, State.ACKED.value))
 
     @property
     def now(self):
@@ -197,12 +218,13 @@ class Relay:
             self._touch(envelope.sender, link)
             return State.QUEUED
 
-    def claim(self, recipient, link, *, limit=10, wait=0.0, accept=None):
+    def claim(self, recipient, link, *, limit=10, wait=0.0, accept=None, device=None):
         """Hand the recipient its due messages, oldest first, and mark them delivered.
 
         A message is due when it is queued, or when it was delivered but not acknowledged within the
         policy's ack timeout. Each hand-out counts as one attempt. With `accept`, only messages it
-        returns true for are handed out; the rest stay as they are.
+        returns true for are handed out; the rest stay as they are. With `device`, the messages due to
+        that one of the recipient's devices (see the module's note).
         """
         deadline = time.monotonic() + wait
         while True:
@@ -210,18 +232,20 @@ class Relay:
                 self._sweep()
                 now = self._clock()
                 self._touch(recipient, link)
-                rows = self._db.execute(
-                    'SELECT * FROM messages WHERE recipient = ? AND (state = ? OR (state = ?'
-                    ' AND next_attempt_at <= ? AND attempts < ?)) ORDER BY seq' + ('' if accept else ' LIMIT ?'),
-                    (recipient, State.QUEUED.value, State.DELIVERED.value, now, self.policy.max_attempts,
-                     *(() if accept else (limit,)))).fetchall()
-                if accept:
-                    rows = [row for row in rows if accept(_envelope(row))][:limit]
+                rows = (self._due_to_device(recipient, device, now, limit, accept) if device is not None
+                        else self._due(recipient, now, limit, accept))
                 for row in rows:
-                    self._move(row, State.DELIVERED, link)
+                    if State(row['state']) is not State.ACKED:
+                        self._move(row, State.DELIVERED, link)
                     self._db.execute(
                         'UPDATE messages SET attempts = attempts + 1, next_attempt_at = ? WHERE seq = ?',
                         (now + self.policy.ack_timeout, row['seq']))
+                    if device is not None:
+                        self._db.execute(
+                            'INSERT INTO deliveries (message_id, device, state, attempts, next_attempt_at)'
+                            ' VALUES (?, ?, ?, 1, ?) ON CONFLICT (message_id, device) DO UPDATE SET'
+                            ' attempts = attempts + 1, next_attempt_at = excluded.next_attempt_at',
+                            (row['message_id'], device, State.DELIVERED.value, now + self.policy.ack_timeout))
             remaining = deadline - time.monotonic()
             if rows or remaining <= 0:
                 return [_envelope(row) for row in rows]
@@ -229,25 +253,73 @@ class Relay:
             with self._changed:
                 self._changed.wait(min(remaining, 0.5))
 
-    def release(self, recipient, message_ids):
+    def _due(self, recipient, now, limit, accept):
+        rows = self._db.execute(
+                    'SELECT * FROM messages WHERE recipient = ? AND (state = ? OR (state = ?'
+                    ' AND next_attempt_at <= ? AND attempts < ?)) ORDER BY seq' + ('' if accept else ' LIMIT ?'),
+            (recipient, State.QUEUED.value, State.DELIVERED.value, now, self.policy.max_attempts,
+             *(() if accept else (limit,)))).fetchall()
+        return [row for row in rows if accept(_envelope(row))][:limit] if accept else rows
+
+    def _due_to_device(self, recipient, device, now, limit, accept):
+        """Messages one device still has to get: arrived since the device began, content still here, and
+        not acknowledged by it, nor handed to it within the ack timeout."""
+        since = dict(self._devices(recipient)).get(device, now)
+        rows = self._db.execute(
+            'SELECT m.* FROM messages m LEFT JOIN deliveries d ON d.message_id = m.message_id AND d.device = ?'
+            ' WHERE m.recipient = ? AND m.state IN (?, ?, ?) AND length(m.body) > 0 AND m.queued_at >= ?'
+            ' AND (d.state IS NULL OR (d.state = ? AND d.next_attempt_at <= ? AND d.attempts < ?))'
+            ' ORDER BY m.seq', (device, recipient, State.QUEUED.value, State.DELIVERED.value, State.ACKED.value,
+                                since, State.DELIVERED.value, now, self.policy.max_attempts)).fetchall()
+        if accept:
+            rows = [row for row in rows if accept(_envelope(row))]
+        return rows[:limit]
+
+    def _devices(self, recipient):
+        return self.devices_of(recipient) if self.devices_of else []
+
+    def release(self, recipient, message_ids, device=None):
         """Make messages just handed out due again at once: the connection they went out on was gone before
         they reached it (a client restarted while its old long poll was still open). The hand-out still
         counts as an attempt, so a client that keeps vanishing cannot make a message go round forever."""
         with self.transaction():
+            if device is not None:
+                self._db.executemany(
+                    'UPDATE deliveries SET next_attempt_at = ? WHERE message_id = ? AND device = ? AND state = ?',
+                    [(self._clock(), message_id, device, State.DELIVERED.value) for message_id in message_ids])
+                return
             self._db.executemany(
                 'UPDATE messages SET next_attempt_at = ? WHERE message_id = ? AND recipient = ? AND state = ?',
                 [(self._clock(), message_id, recipient, State.DELIVERED.value) for message_id in message_ids])
 
-    def ack(self, recipient, message_id, link):
-        """Record the recipient's receipt. Acknowledging twice is harmless."""
+    def ack(self, recipient, message_id, link, device=None):
+        """Record the recipient's receipt, from one of its devices if given. Acknowledging twice is harmless."""
         with self.transaction():
             row = self._row(message_id)
             if row is None or row['recipient'] != recipient:
                 raise NotFound(f'no message {message_id.hex()} for {recipient}')
+            if device is not None:
+                self._db.execute(
+                    'INSERT INTO deliveries (message_id, device, state) VALUES (?, ?, ?) ON CONFLICT'
+                    ' (message_id, device) DO UPDATE SET state = excluded.state',
+                    (message_id, device, State.ACKED.value))
             if row['state'] != State.ACKED.value:
                 self._move(row, State.ACKED, link)
+            elif device is not None and not self._others_waiting(row):
+                self._clear(message_id)
             self._touch(recipient, link)
             return State.ACKED
+
+    def _others_waiting(self, row):
+        """Whether a device the recipient had when the message arrived has not acknowledged it yet."""
+        acked = {item['device'] for item in self._db.execute(
+            'SELECT device FROM deliveries WHERE message_id = ? AND state = ?', (row['message_id'], State.ACKED.value))}
+        return any(device not in acked for device, since in self._devices(row['recipient'])
+                   if since <= row['queued_at'])
+
+    def _clear(self, message_id):
+        self._db.execute("UPDATE messages SET body = x'' WHERE message_id = ?", (message_id,))
+        self._db.execute('DELETE FROM deliveries WHERE message_id = ?', (message_id,))
 
     def fail(self, message_id, link):
         """Give up on a message on its way, as the next hop or its recipient's home refused it for good. True
@@ -293,6 +365,7 @@ class Relay:
                 (*terminal, self._clock() - retention)).fetchall()
             ids = [(row['message_id'],) for row in rows]
             db.executemany('DELETE FROM transmissions WHERE message_id = ?', ids)
+            db.executemany('DELETE FROM deliveries WHERE message_id = ?', ids)
             db.executemany('DELETE FROM messages WHERE message_id = ?', ids)
         return len(ids)
 
@@ -393,6 +466,10 @@ class Relay:
             (State.DELIVERED.value, self.policy.max_attempts, now)).fetchall()
         for row in exhausted:
             self._move(row, State.FAILED, SYSTEM_LINK)
+        # Acknowledged by one device and kept for the others: not past the time to live.
+        for row in self._db.execute('SELECT message_id FROM messages WHERE state = ? AND length(body) > 0'
+                                    ' AND queued_at + ? <= ?', (State.ACKED.value, self.policy.ttl, now)).fetchall():
+            self._clear(row['message_id'])
         return len(expired) + len(exhausted)
 
     def _touch(self, name, link):
@@ -410,7 +487,8 @@ class Relay:
         self._db.execute('UPDATE messages SET state = ? WHERE message_id = ?', (target.value, row['message_id']))
         self._log(row['message_id'], current, target, link)
         if target in TERMINAL:
-            self._db.execute("UPDATE messages SET body = x'' WHERE message_id = ?", (row['message_id'],))
+            if target is not State.ACKED or not self._others_waiting(row):
+                self._clear(row['message_id'])
             self._settled.append((bytes(row['message_id']), target))
 
     def _log(self, message_id, source, target, link):

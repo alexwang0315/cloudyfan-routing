@@ -161,3 +161,11 @@ def test_the_household_page_offers_no_compute_worker_to_write_to():
     from cloudyfami_portal.http_link import HOME
     page = HOME.read_text(encoding='utf-8')
     assert "item.reason !== 'service' && !item.name.endsWith('-compute')" in page
+
+
+def test_the_household_page_asks_its_hca_never_the_compute_service():
+    """2026-12-04: HCA asks MRC with the household's context and tools; a phone asking MRC has neither."""
+    from cloudyfami_portal.http_link import HOME
+    page = HOME.read_text(encoding='utf-8')
+    assert 'cloudyfami.compute.request' not in page
+    assert "type: 'cloudyfami.hca.request'" in page

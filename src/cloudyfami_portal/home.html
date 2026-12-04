@@ -109,14 +109,9 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
     <div data-tab="ask">
       <section>
         <h2>問問題</h2>
-        <div id="whoRow" hidden>
-          <label for="askWho">交給誰</label>
-          <select id="askWho"></select>
-        </div>
-        <p id="whoHint" class="muted" style="margin:6px 0 0">Cloudyfami 會找合適的 AI 回答你。</p>
+        <p id="whoHint" class="muted" style="margin:6px 0 0">家裡的 HCA 會回答你。它認得這個家：可以查家裡發生過的事、上網查資料或幫你辦事；要送出、購買這類有後果的事，會先問你。通常要 1～2 分鐘。</p>
         <label for="question">問題</label>
-        <textarea id="question" placeholder="例如：今天適合出門散步嗎？"></textarea>
-        <label class="check" id="careRow"><input type="checkbox" id="care"> 跟健康或照護有關（只在家裡處理，不送到外面）</label>
+        <textarea id="question" placeholder="例如：備用鑰匙上次收在哪裡？這週末適合去陽明山嗎？"></textarea>
         <div class="row"><button id="askGo">問</button></div>
         <div id="askNote" class="note"></div>
       </section>
@@ -231,7 +226,8 @@ function plain(error, peer = '') {
 function when(seconds) {
   const at = new Date(seconds * 1000);
   const time = at.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
-  return at.toDateString() === new Date().toDateString() ? time : `${at.getMonth() + 1}/${at.getDate()} ${time}`;
+  // Its own element, so the card's label and the time keep the gap between them.
+  return el('span', {}, at.toDateString() === new Date().toDateString() ? time : `${at.getMonth() + 1}/${at.getDate()} ${time}`);
 }
 
 // ---- this device's key: is it new to the platform? (a moved device must be confirmed by others) ----
@@ -259,14 +255,18 @@ function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDevic
 
 // ---- people this person may write to ----
 let people = [];  // [{ name, reason }] from /v1/contacts, services left out
-let asking = '';  // the compute service ("mrc") when the platform lists it
-// The household's HCA on the platform (hca-agent): `hca-<household>-assistant` runs errands and asks before
-// anything with consequences; `hca-<household>` is the home record, which answers with facts and their sources.
+// The compute service ("mrc"). The page no longer asks it (2026-12-04: HCA asks it, with the household's
+// context and tools); only a reply to a question asked before then still comes from it.
+let asking = '';
+// The household's HCA on the platform (hca-agent). People ask `hca-<household>`, which decides itself whether
+// its home record or its general assistant (`hca-<household>-assistant`) answers; both show as one HCA.
 const helpers = { assistant: '', record: '' };
 const isAssistant = (name) => /^hca-.+-(assistant|助理)$/.test(name);
 const isHca = (name) => name.startsWith('hca-');
-const shownName = (name) => !name ? name : name === asking ? 'Cloudyfami' : name === helpers.assistant ? '家裡的助理'
-  : name === helpers.record ? '家中紀錄' : name;
+const HCA = '家裡的 HCA';
+const hcaName = () => helpers.record || helpers.assistant;
+const shownName = (name) => !name ? name : name === asking ? 'Cloudyfami'
+  : name === helpers.assistant || name === helpers.record ? HCA : name;
 async function loadPeople() {
   const listing = await api('GET', `/v1/contacts/${path(me)}`);
   const services = listing.contacts.filter((item) => item.reason === 'service').map((item) => item.name);
@@ -278,7 +278,8 @@ async function loadPeople() {
   const household = listing.household ? `hca-${listing.household}` : '';
   helpers.assistant = mine.find((name) => isAssistant(name) && (!household || name.startsWith(`${household}-`))) || '';
   helpers.record = mine.includes(household) ? household : '';
-  whoChoices();
+  $('#askGo').disabled = !hcaName();
+  if (!hcaName()) note('#askNote', `這一戶還沒有接上${HCA}，請告訴 Cloudyfami。`, 'bad');
   // HCA agents are asked through 問問題 too, where their replies are read, not written to as people.
   people = listing.contacts.filter((item) => item.reason !== 'service' && !item.name.endsWith('-compute')
     && !isHca(item.name));
@@ -289,7 +290,7 @@ async function loadPeople() {
     if (list.includes(was)) select.value = was;
   };
   options($('#to'), people.map((item) => item.name));
-  options($('#trustWho'), people.map((item) => item.name).concat(asking ? [asking] : []));
+  options($('#trustWho'), people.map((item) => item.name).concat(helpers.record ? [helpers.record] : []));
   for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
   if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
   const RELATION = { phase_one_open: '全開', same_household: '同一戶', mutual: '已互相加入', research: '研究用' };
@@ -641,7 +642,9 @@ async function keptCard(entry) {
   } else {
     let reply = null;
     try { reply = JSON.parse(entry.text); } catch (_) { /* plain text */ }
-    body = [isHca(entry.sender) && reply && Array.isArray(reply.facts) ? factsBlock(reply) : el('div', { class: 'text' }, entry.text)];
+    const read = isHca(entry.sender) && reply && typeof reply === 'object' ? hcaBlock(reply, entry.text, entry.sender) : null;
+    body = [read && read.type === 'facts' ? factsBlock(reply)
+      : el('div', { class: 'text' }, read ? String(read.text || reply.text || '') : entry.text)];
   }
   const card = receivedCard(entry.sender, entry.at, body);
   cards.set(entry.id, card);
@@ -670,27 +673,6 @@ function plainRefusal(reply) {
   if (/費用|額度|max_cost|上限/.test(reason)) return '這一題超過可以花的費用，沒有回答。請告訴 Cloudyfami。';
   return reply.status === 'refused' ? '這一題現在沒辦法回答。' : '回答時出了問題，請再問一次。';
 }
-const WHO = {
-  ai: { label: 'Cloudyfami：回答問題', hint: 'Cloudyfami 會找合適的 AI 回答你。', placeholder: '例如：今天適合出門散步嗎？' },
-  assistant: { label: '家裡的助理：上網查、幫你辦事', hint: '家裡的助理會上網查或幫你辦事，通常要幾十秒到幾分鐘。要送出、購買這類有後果的事，會先請你確認。',
-    placeholder: '例如：幫我查這週末台北的天氣，適不適合去陽明山' },
-  record: { label: '家中紀錄：家裡發生過的事', hint: '家中紀錄只用家裡的紀錄回答，每一項都會標出是感測到的、有人說的，還是推測的。',
-    placeholder: '例如：備用鑰匙上次是收在哪裡？' },
-};
-function whoChoices() {
-  const choices = ['ai', ...(helpers.assistant ? ['assistant'] : []), ...(helpers.record ? ['record'] : [])];
-  const was = $('#askWho').value;
-  $('#askWho').replaceChildren(...choices.map((key) => el('option', { value: key }, WHO[key].label)));
-  $('#askWho').value = choices.includes(was) ? was : 'ai';
-  $('#whoRow').hidden = choices.length < 2;
-  whoChanged();
-}
-function whoChanged() {
-  const who = WHO[$('#askWho').value] || WHO.ai;
-  $('#whoHint').textContent = who.hint;
-  $('#question').placeholder = who.placeholder;
-  $('#careRow').hidden = $('#askWho').value !== 'ai';
-}
 // A qa entry is one card in 問問題: { kind: 'qa', id, at, label, prompt, blocks }. Each block is one thing that came
 // back (an answer, facts, the assistant's reply, a decision, a failure), so the card is built again from it.
 function askCard(prompt, label = '', entry = null) {
@@ -711,26 +693,31 @@ function askCard(prompt, label = '', entry = null) {
 function renderBlock(card, qa, block) {
   if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text)));
   else if (block.type === 'facts') card.append(factsBlock(block.reply));
-  else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa);
+  else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
   else if (block.type === 'meta') card.append(el('div', { class: 'meta' }, block.text));
 }
 // Send `body` to `worker` and wait for its reply, counting the seconds in `state`. Returns
 // { reply, seconds } with the reply parsed as JSON (or as text in `raw`), or { failed: plain words }.
-async function sendAndWait(worker, body, state, { timeout = ASK_TIMEOUT, waiting = '想一下…', away = '（回答的服務現在不在線上）' } = {}) {
+// HCA acknowledges a message only once its reply is out, and a turn takes a minute or two (Hermes starts
+// first), so "taken but not acknowledged" means it is working, not that it refused this phone.
+async function sendAndWait(worker, body, state, { timeout = 900 } = {}) {
   const id = randomId();
+  const who = shownName(worker);
   try { await api('POST', '/v1/messages', await sealedEnvelope(id, me, worker, 'text', encoder.encode(body))); }
-  catch (error) { return { failed: plain(error, shownName(worker)), id }; }
+  catch (error) { return { failed: plain(error, who), id }; }
   const started = Date.now();
-  let stage = '';
+  let stage = `交給${who}…`;
   const ticker = setInterval(async () => {
     const seconds = Math.floor((Date.now() - started) / 1000);
-    state.textContent = `${waiting} ${seconds} 秒${stage}`;
+    state.textContent = `${stage}（${seconds} 秒）`;
     if (seconds % 5) return;
     try {
       const record = await api('GET', `/v1/messages/${id}?wait=0`);
-      stage = record.state === 'queued' && seconds >= 15 ? away
-        : record.state === 'delivered' && record.attempts > 1 ? '（對方還沒確認你的手機，可能等不到回答）' : '';
+      // Waiting to be taken: HCA may be on another question (it takes one at a time) or off; this page cannot tell.
+      if (record.state === 'queued') stage = seconds >= 15 ? `${who} 還沒拿到，可能正在回答別的問題或沒有開機；拿到後就會回答` : `交給${who}…`;
+      else if (record.state === 'delivered') stage = seconds >= 240 ? `${who} 還在處理，比平常久；回答到了會出現在這裡`
+        : `${who} 收到了，正在處理，通常要 1～2 分鐘`;
     } catch (_) { /* keep the last stage */ }
   }, 1000);
   let answer;
@@ -757,18 +744,19 @@ function factsBlock(answer) {
     el('span', {}, String(fact.text || '')))));
   return answerBlock(facts.length ? list : null, answer.note ? el('div', { class: 'text' }, String(answer.note)) : null);
 }
-async function askRecord(prompt) {
-  const { state, add } = askCard(prompt, '問家中紀錄');
-  const result = await sendAndWait(helpers.record, prompt, state,
-    { timeout: 900, waiting: '家中紀錄查詢中…', away: '（家中紀錄現在不在線上，開機後就會回答）' });
-  state.remove();
-  if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
-  add(result.reply && Array.isArray(result.reply.facts) ? { type: 'facts', reply: result.reply } : { type: 'answer', text: result.raw });
-  await add({ type: 'meta', text: `${result.seconds} 秒` });
-  await result.ack();
+// What HCA sent, as a block people read: its reply (progress, and a confirmation before anything with
+// consequences), facts with where each came from, or text. Never the JSON as it came.
+function hcaBlock(reply, raw, from) {
+  if (reply && typeof reply === 'object') {
+    if (reply.type === 'cloudyfami.hca.reply') return { type: 'hca', reply, from };
+    if (Array.isArray(reply.facts)) return { type: 'facts', reply };
+    const text = reply.text || reply.note;
+    return text ? { type: 'answer', text: String(text) } : { type: 'fail', text: `${HCA} 傳來一則這個頁面看不懂的內容。` };
+  }
+  return { type: 'answer', text: raw };
 }
 // ---- the general assistant: an errand, its progress, and a confirmation before anything with consequences ----
-function hcaReplyBlock(card, reply, qa) {
+function hcaReplyBlock(card, reply, qa, from) {
   const block = answerBlock(
     ...(Array.isArray(reply.progress) ? reply.progress : []).map((step) => el('div', { class: 'muted' }, `・${step}`)),
     el('div', { class: `text${reply.status === 'error' ? ' state bad' : ''}` }, String(reply.text || (reply.status === 'error' ? '這次沒有做完，請再交辦一次。' : ''))));
@@ -776,7 +764,7 @@ function hcaReplyBlock(card, reply, qa) {
     const { id, action, details } = reply.confirm;
     const decided = qa.blocks.find((item) => item.type === 'decided' && item.confirm === id);
     const choice = el('div', { class: 'row' });
-    const box = el('div', { class: 'confirm' }, el('div', {}, '家裡的助理想要：'), el('div', { class: 'text' }, String(action || '')),
+    const box = el('div', { class: 'confirm' }, el('div', {}, `${HCA} 想要：`), el('div', { class: 'text' }, String(action || '')),
       details ? el('div', { class: 'muted' }, String(details)) : null, choice);
     const add = (item) => { qa.blocks.push(item); renderBlock(card, qa, item); return keepEntry(qa); };
     const decide = (approved) => async () => {
@@ -785,12 +773,11 @@ function hcaReplyBlock(card, reply, qa) {
       keepEntry(qa);
       const state = el('div', { class: 'state warn' }, '');
       card.append(state);
-      const result = await sendAndWait(helpers.assistant, JSON.stringify({ type: 'cloudyfami.hca.confirmed', v: 1, confirm: id, approved }),
-        state, { timeout: 900, waiting: approved ? '家裡的助理處理中…' : '通知家裡的助理…', away: '（家裡的助理現在不在線上）' });
+      const result = await sendAndWait(from, JSON.stringify({ type: 'cloudyfami.hca.confirmed', v: 1, confirm: id, approved }), state);
       state.remove();
       if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
       choice.replaceChildren(el('span', { class: 'muted' }, approved ? '你已同意。' : '你已拒絕。'));
-      if (result.reply && result.reply.type === 'cloudyfami.hca.reply') await add({ type: 'hca', reply: result.reply });
+      await add(hcaBlock(result.reply, result.raw, from));
       await result.ack();
     };
     if (decided) choice.append(el('span', { class: 'muted' }, decided.approved ? '你已同意。' : '你已拒絕。'));
@@ -799,70 +786,20 @@ function hcaReplyBlock(card, reply, qa) {
   }
   card.append(block);
 }
-async function delegate(prompt) {
-  const { state, add } = askCard(prompt, '交給家裡的助理');
-  const result = await sendAndWait(helpers.assistant, JSON.stringify({ type: 'cloudyfami.hca.request', v: 1, text: prompt }), state,
-    { timeout: 900, waiting: '家裡的助理處理中…', away: '（家裡的助理現在不在線上，開機後就會處理）' });
-  state.remove();
-  if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
-  if (!result.reply || result.reply.type !== 'cloudyfami.hca.reply' || result.reply.request !== result.id) {
-    await add({ type: 'fail', text: '收到的回覆格式不對，請再交辦一次。' });
-    await result.ack();
-    return;
-  }
-  add({ type: 'hca', reply: result.reply });
-  await add({ type: 'meta', text: `${result.seconds} 秒` });
-  await result.ack();
-}
 async function ask() {
   const prompt = $('#question').value.trim();
   if (!prompt) { note('#askNote', '請先寫問題。', 'bad'); $('#question').focus(); return; }
-  const who = $('#askWho').value || 'ai';
-  if (who !== 'ai') {
-    note('#askNote', '');
-    $('#question').value = '';
-    await (who === 'assistant' ? delegate(prompt) : askRecord(prompt));
-    return;
-  }
-  if (!asking) { note('#askNote', '現在沒有可以回答問題的服務，請告訴 Cloudyfami。', 'bad'); return; }
-  const request = { type: 'cloudyfami.compute.request', v: 1, prompt, system: '',
-    data_class: $('#care').checked ? 'care' : 'general', prefer: 'auto', max_cost_usd: 0.05, max_output_tokens: 1024 };
-  const id = randomId();
-  try { await api('POST', '/v1/messages', await sealedEnvelope(id, me, asking, 'text', encoder.encode(JSON.stringify(request)))); }
-  catch (error) { note('#askNote', plain(error, 'Cloudyfami'), 'bad'); return; }
-  note('#askNote', moved() ? '你換了手機，Cloudyfami 要先確認這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。' : '');
+  const hca = hcaName();
+  if (!hca) { note('#askNote', `這一戶還沒有接上${HCA}，請告訴 Cloudyfami。`, 'bad'); return; }
+  note('#askNote', moved() ? `你換了手機，${HCA} 要先認得這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。` : '');
   $('#question').value = '';
-  const { state, add } = askCard(prompt);
-  const started = Date.now();
-  let stage = '';
-  const ticker = setInterval(async () => {
-    const seconds = Math.floor((Date.now() - started) / 1000);
-    state.textContent = `想一下… ${seconds} 秒${stage}`;
-    if (seconds % 5) return;
-    try {
-      const record = await api('GET', `/v1/messages/${id}?wait=0`);
-      stage = record.state === 'queued' && seconds >= 15 ? '（回答的服務現在不在線上）'
-        : record.state === 'delivered' && record.attempts > 1 ? '（Cloudyfami 還沒確認你的手機，可能等不到回答）' : '';
-    } catch (_) { /* keep the last stage */ }
-  }, 1000);
-  let answer;
-  try { answer = await waitForAnswer(me, asking, await replyId(id, asking, me)); }
-  catch (error) { answer = { error }; }
-  finally { clearInterval(ticker); }
-  const fail = (text) => { state.remove(); add({ type: 'fail', text }); };
-  if (!answer) { fail('等了 3 分鐘還沒有回答。請晚一點再問一次。'); return; }
-  if (answer.error) { fail(plain(answer.error)); return; }
-  if (answer.refused) { fail('收到一個打不開的回答，請再問一次。'); return; }
-  confirmedByOthers();
-  const ack = () => acknowledge(me, answer.message.id).catch(() => {});
-  let reply;
-  try { reply = JSON.parse(new TextDecoder().decode(answer.plain)); } catch (_) { reply = {}; }
-  if (reply.type !== 'cloudyfami.compute.reply' || reply.request !== id) { fail('收到的回答格式不對，請再問一次。'); await ack(); return; }
-  if (reply.status !== 'ok') { fail(plainRefusal(reply)); await ack(); return; }
+  const { state, add } = askCard(prompt, `問${HCA}`);
+  const result = await sendAndWait(hca, JSON.stringify({ type: 'cloudyfami.hca.request', v: 1, text: prompt }), state);
   state.remove();
-  add({ type: 'answer', text: reply.text || '' });
-  await add({ type: 'meta', text: `${((Date.now() - started) / 1000).toFixed(0)} 秒` });
-  await ack();
+  if (result.failed) { add({ type: 'fail', text: result.failed }); return; }
+  add(hcaBlock(result.reply, result.raw, hca));
+  await add({ type: 'meta', text: `${result.seconds} 秒` });
+  await result.ack();
 }
 
 // The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
@@ -882,7 +819,7 @@ function questionCard(ask, at, entry = null) {
   const extra = el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
   const status = el('div', { class: 'note' });
   const card = el('div', { class: 'msg question' },
-    el('div', { class: 'meta' }, '家中紀錄想問你', when(at)),
+    el('div', { class: 'meta' }, `${HCA} 想問你`, when(at)),
     el('div', { class: 'text', style: 'font-size:17px' }, String(ask.layer1 || '')),
     ...(Array.isArray(ask.reasons) ? ask.reasons : []).map((reason) => el('div', { class: 'muted' }, `根據：${reason}`)),
     options, extra, status);
@@ -902,7 +839,7 @@ function questionCard(ask, at, entry = null) {
       } catch (error) {
         for (const button of options.querySelectorAll('button')) { button.disabled = false; button.className = 'ghost'; }
         extra.disabled = false;
-        note(status, plain(error, '家中紀錄'), 'bad');
+        note(status, plain(error, HCA), 'bad');
         return;
       }
       close(`你回答了：${option}`, 'ok');
@@ -918,26 +855,21 @@ function questionCard(ask, at, entry = null) {
   place(card);
   if (entry) return kept;
   bump();
-  banner('家中紀錄有一題想問你，在「訊息」頁。', 'ok', 8000);
+  banner(`${HCA} 有一題想問你，在「訊息」頁。`, 'ok', 8000);
   return kept;
 }
 async function lateHca(sender, plainBytes, at, id) {
   const raw = new TextDecoder().decode(plainBytes);
   let reply = null;
   try { reply = JSON.parse(raw); } catch (_) { /* plain text */ }
-  if (sender === helpers.assistant && reply && reply.type === 'cloudyfami.hca.reply') {
-    const { state, add } = askCard('', '家裡的助理稍早交辦的事');
-    state.remove();
-    await add({ type: 'hca', reply });
-    if ($('[data-tab=ask]').hidden) banner('家裡的助理回覆了，在「問問題」頁。', 'ok', 6000);
-    return;
-  }
   if (reply && reply.type === 'cloudyfami.hca.request') return;  // an errand the home record handed the assistant
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
-  const entry = { kind: 'in', id, at, sender, text: raw };
-  await keepEntry(entry);
-  await keptCard(entry);
-  bump();
+  // A reply nobody here waits for any more (the page was reloaded, or it ran long), a further part of one,
+  // or a note HCA sends on its own: all under 問問題, where people talk with HCA.
+  const { state, add } = askCard('', `${HCA} 傳來`);
+  state.remove();
+  await add(hcaBlock(reply, raw, sender));
+  if ($('[data-tab=ask]').hidden) banner(`${HCA} 傳來訊息，在「問問題」頁。`, 'ok', 6000);
 }
 async function lateAnswer(plainBytes) {
   let reply;
@@ -1051,7 +983,6 @@ $('#file').addEventListener('change', async () => {
   if (file) { $('#attach').disabled = true; await sendFile(file); $('#attach').disabled = false; }
 });
 $('#askGo').addEventListener('click', () => ask());
-$('#askWho').addEventListener('change', whoChanged);
 $('#addGo').addEventListener('click', async () => {
   const peer = $('#addName').value.trim();
   if (!peer) { note('#familyNote', '請填對方的名稱。', 'bad'); return; }

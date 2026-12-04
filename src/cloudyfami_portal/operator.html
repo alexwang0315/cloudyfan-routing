@@ -86,6 +86,13 @@ td button { padding: 3px 10px; font-size: 13px; }
     <div id="familyNote" class="note"></div>
   </section>
 
+  <section id="askSection" hidden>
+    <h2 id="askTitle"></h2>
+    <p class="muted" id="askText"></p>
+    <div class="row"><div style="flex:1"><input id="askInput" autocomplete="off" style="width:100%"></div></div>
+    <div class="row" style="margin-top:8px"><button id="askOk">確定</button><button id="askCancel" class="ghost">取消</button></div>
+  </section>
+
   <section id="personSection" hidden>
     <h2 id="personTitle"></h2>
     <div class="row">
@@ -484,8 +491,25 @@ async function removeDevice(name, device) {
     await load();
   } catch (error) { note('#deviceNote', error.message, 'bad'); }
 }
+// The app's own browser blocks window.prompt: ask on the page instead. Resolves to the text, or null.
+function ask(title, text, placeholder = '') {
+  $('#askTitle').textContent = title;
+  $('#askText').textContent = text;
+  $('#askInput').value = '';
+  $('#askInput').placeholder = placeholder;
+  $('#askSection').hidden = false;
+  $('#askSection').scrollIntoView({ behavior: 'smooth' });
+  $('#askInput').focus();
+  return new Promise((resolve) => {
+    const done = (value) => { $('#askSection').hidden = true; $('#askOk').onclick = $('#askCancel').onclick = null; resolve(value); };
+    $('#askOk').onclick = () => done($('#askInput').value.trim() || null);
+    $('#askCancel').onclick = () => done(null);
+  });
+}
 async function endorse(person) {
-  const typed = prompt(`${person.name} 的裝置都不在、換了新金鑰時才用（ADR 0045）。\n請本人唸出新裝置上「家人或營運端背書時核對」的那組指紋（32 個字），輸入在這裡；和平台上的一樣才背書。\n只有自己設了營運端公鑰的客戶端會接受，畫面標示「由 Cloudyfami 營運端確認」。`);
+  const typed = await ask(`替 ${person.name} 的新金鑰背書`,
+    `${person.name} 的裝置都不在、換了新金鑰時才用（ADR 0045）。請本人唸出新裝置上「家人或營運端背書時核對」的那組指紋（32 個字），輸入在下面；和平台上的一樣才背書。只有自己設了營運端公鑰的客戶端會接受，畫面標示「由 Cloudyfami 營運端確認」。`,
+    '例如：0145 3865 1f3c …');
   if (!typed) return;
   try {
     await call('POST', `/api/people/${encodeURIComponent(person.name)}/endorse`, { fingerprint: typed });
@@ -521,7 +545,7 @@ async function approveRequest(item) {
   } catch (error) { note('#requestNote', error.message, 'bad'); }
 }
 async function rejectRequest(item) {
-  const reason = prompt(`退回「${item.name}」的申請。請寫原因，${item.asked_by} 看得到：`);
+  const reason = await ask(`退回「${item.name}」的申請`, `請寫原因，${item.asked_by} 看得到。`, '例如：請本人先電話確認');
   if (!reason || !reason.trim()) return;
   try {
     await call('POST', `/api/member-requests/${encodeURIComponent(item.id)}/reject`, { reason: reason.trim() });

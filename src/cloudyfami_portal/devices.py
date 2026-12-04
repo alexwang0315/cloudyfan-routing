@@ -319,6 +319,8 @@ class Devices:
         row = self._own(pairing_id, secret)
         if not isinstance(new_random, bytes) or len(new_random) != RANDOM_BYTES:
             raise DeviceError('配對資料不完整')
+        if row['new_random'] is not None and bytes(row['new_random']) == new_random:
+            return   # the same reveal again, after a lost answer
         with self._lock:
             done = self._db.execute('UPDATE pairings SET new_random = ? WHERE id = ? AND approver_key IS NOT NULL'
                                     ' AND new_random IS NULL', (new_random, row['id'])).rowcount

@@ -102,10 +102,12 @@ class KeyStore:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not self.exists or public_bytes(self._current()) != public_bytes(private_key):
             _write_private(self._key, private_key)
-        if retired:
+        now = int(self._clock())
+        kept = [(int(at), key) for at, key in retired if now - OLD_KEY_SECONDS <= int(at) <= now + 300]
+        if kept:
             self._old.mkdir(mode=0o700, exist_ok=True)
-            for at, key in retired:
-                _write_private(self._old / f'{int(at)}-{fingerprint(public_bytes(key)).hex()}.key', key)
+            for at, key in kept:
+                _write_private(self._old / f'{at}-{fingerprint(public_bytes(key)).hex()}.key', key)
         if pins:
             known = self._pins()
             self._save_pins({**{peer: key for peer, key in pins.items()}, **known})
@@ -113,10 +115,12 @@ class KeyStore:
     def handover(self):
         """What a new device of this client gets besides the current key: retired keys still kept, as
         (time, key), and the peers' keys pinned here."""
-        retired = []
+        retired, now = [], int(self._clock())
         if self._old.exists():
             for path in sorted(self._old.glob('*.key')):
-                retired.append((int(path.name.split('-')[0]), _read_private(path)))
+                at = path.name.split('-')[0]
+                if at.isdigit() and int(at) + OLD_KEY_SECONDS >= now:
+                    retired.append((int(at), _read_private(path)))
         return retired, self._pins()
 
     def private_key(self):

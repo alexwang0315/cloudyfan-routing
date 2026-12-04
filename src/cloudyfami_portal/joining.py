@@ -39,6 +39,7 @@ class Pairing:
     approver_key: bytes | None = None
     digits: str | None = field(default=None)
     confirmed: bool = False
+    failed: str | None = None
 
     def confirm(self):
         """The person said the digits on the other device are the same. Only then is a bundle opened."""
@@ -53,15 +54,22 @@ class Pairing:
         A bundle is opened only after `confirm`. One that comes before is refused, and the device it brought
         is removed: the approving device cannot have sealed it before this device revealed its random, so
         it came from somewhere else."""
+        if self.failed:
+            raise ValueError(self.failed)
         reply = _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/follow', {'secret': self.secret})
         if reply.get('waiting'):
             if reply.get('approver_key') and self.approver_key is None:
-                approver_key = _exact(reply['approver_key'], 32)
+                # Fix the other device's key and random, and so the digits, before this device's random goes
+                # out: once the platform has seen it, no other key or random may be taken.
+                self.approver_key = _exact(reply['approver_key'], 32)
                 approver_random = _exact(reply['approver_random'], RANDOM_BYTES)
-                _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/reveal',
-                                           {'secret': self.secret, 'new_random': _b64(self.random)})
-                self.approver_key = approver_key
-                self.digits = sas(public(self.private), approver_key, self.random, approver_random)
+                self.digits = sas(public(self.private), self.approver_key, self.random, approver_random)
+                try:
+                    _anonymous(self.url)._call('POST', f'/v1/pairings/{self.id}/reveal',
+                                               {'secret': self.secret, 'new_random': _b64(self.random)})
+                except PortalError as error:
+                    self.failed = f'配對在比對途中出錯（{error}），這次配對作廢；請重新開始'
+                    raise ValueError(self.failed) from error
                 return 'compare', self.digits
             return None
         try:
@@ -83,6 +91,8 @@ class Pairing:
             try:
                 moved = self.step()
             except OverQuota:
+                if self.failed:
+                    raise
                 sleep(poll * 5)
                 continue
             if moved and moved[0] == 'compare':

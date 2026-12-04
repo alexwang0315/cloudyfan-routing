@@ -372,8 +372,6 @@ def cmd_pair(args):
 
     def same(digits):
         print(f'比對碼 {digits}', flush=True)
-        if args.expect:
-            return args.expect == digits
         return input('另一台裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower() == 'y'
 
     name, token, private_key, retired, pins = pairing.wait(same)
@@ -393,9 +391,7 @@ def cmd_approve(args):
           f'別人打電話請你同意，不要同意。等它顯示比對碼…', flush=True)
     digits = approval.digits()
     print(f'這邊的比對碼是 {digits}。', flush=True)
-    same = args.expect == digits if args.expect else input(
-        '新裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower() == 'y'
-    if not same:
+    if input('新裝置上顯示的 6 位數字也是這組嗎？一樣才輸入 y：').strip().lower() != 'y':
         print('沒有同意，什麼都沒交出去。數字不一樣時，可能有人從中竄改，請在新裝置上重新開始。', file=sys.stderr)
         return 1
     approval.approve()
@@ -944,15 +940,11 @@ def build_parser():
     pair = commands.add_parser('pair', help='sign this device in by pairing with one of your other devices')
     pair.add_argument('--url', help='the platform URL')
     pair.add_argument('--name', required=True, help='your name on the platform, the person this device joins')
-    pair.add_argument('--expect', metavar='DIGITS',
-                      help='the 6 digits the other device shows: go on without asking only if they are the same')
     pair.add_argument('--label', required=True, help='what to call this device, e.g. Scout')
     pair.add_argument('--state-dir', help=f'where keys and tokens are kept (default: {DEFAULT_STATE_DIR})')
     approve = commands.add_parser('approve', help="approve a new device's pairing code and hand it your keys")
     _client_options(approve)
     approve.add_argument('code', help='the 6-digit code the new device shows')
-    approve.add_argument('--expect', metavar='DIGITS',
-                         help="the 6 digits the new device shows: approve without asking only if they are the same")
     redeem = commands.add_parser('redeem', help='sign this device in with an invite code from Cloudyfami')
     redeem.add_argument('code')
     redeem.add_argument('--url', help='the platform URL')

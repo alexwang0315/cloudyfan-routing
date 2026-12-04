@@ -25,6 +25,9 @@ that swapped either key gets one try at making the digits match: about one in a 
 What each side must do (client.js too), or the platform gets the keys:
 - The approving device checks the revealed random against the commitment (`check_revealed`) before it
   shows any digits, and seals the bundle only after the person said the digits on both screens match.
+- The new device takes the first key and random the approving device sent, fixes the digits from them,
+  and only then reveals its own random. After that it never takes another key or random; if revealing
+  fails it gives the pairing up. Otherwise a platform that saw its random could pick a key to match.
 - The new device shows the digits and opens the bundle only after the person said they match. A bundle
   that arrives before that is refused: without it, the platform could hand the new device keys of its own.
 - Both check every key is 32 bytes and every random 16.
@@ -46,6 +49,7 @@ INFO = b'cloudyfami-pairing/v1'
 KEY_BYTES = 32
 NONCE_BYTES = 12
 RANDOM_BYTES = 16
+PIN_LENGTHS = (64, 16)   # a public key, or a fingerprint pinned by an older client
 
 
 class PairingError(ValueError):
@@ -118,7 +122,8 @@ def open_bundle(pairing_private, approver_key, code, bundle):
         data = json.loads(plaintext)
         retired = [(int(item['at']), X25519PrivateKey.from_private_bytes(base64.b64decode(item['key'])))
                    for item in data.get('retired', [])]
-        pins = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('pins', {}).items()}
+        pins = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('pins', {}).items()
+                if isinstance(key, str) and len(key) in PIN_LENGTHS}
         return data['name'], X25519PrivateKey.from_private_bytes(base64.b64decode(data['box_key'])), retired, pins
     except (InvalidTag, ValueError, KeyError, TypeError, AttributeError) as error:
         raise PairingError('the bundle does not open with this pairing') from error

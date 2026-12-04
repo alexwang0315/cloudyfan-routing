@@ -364,3 +364,29 @@ def test_the_command_line_pairs_a_new_device_and_lists_and_removes_devices(tmp_p
         server.kill()
         server.wait()
         accounts.close()
+
+
+def test_once_its_random_went_out_the_new_device_takes_no_other_key(monkeypatch):
+    """A platform that answers the reveal with an error, to offer another key that matches, gets nowhere."""
+    from cloudyfami_portal.http_link import OverQuota
+
+    pairing = joining.Pairing('http://platform', '爸爸', 'id', '123456', 'secret', 2e9, X25519PrivateKey.generate(),
+                              bytes(16))
+    first, second = X25519PrivateKey.generate(), X25519PrivateKey.generate()
+    calls = []
+
+    class Platform:
+        def _call(self, method, path, payload=None):
+            calls.append(path)
+            if path.endswith('/reveal'):
+                raise OverQuota('slow down', 'rate_limited')
+            key = first if len(calls) == 1 else second
+            return {'waiting': True, 'name': '爸爸', 'approver_key': base64.b64encode(public(key)).decode(),
+                    'approver_random': base64.b64encode(bytes(16)).decode()}
+
+    monkeypatch.setattr(joining, '_anonymous', lambda url: Platform())
+    with pytest.raises(ValueError, match='作廢'):
+        pairing.step()
+    with pytest.raises(ValueError, match='作廢'):
+        pairing.wait(lambda digits: True, sleep=lambda seconds: None)
+    assert pairing.approver_key == public(first) and calls == ['/v1/pairings/id/follow', '/v1/pairings/id/reveal']

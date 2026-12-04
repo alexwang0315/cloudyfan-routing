@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import re
+import select
+import socket
 import threading
 import time
 from collections import deque
@@ -115,6 +117,16 @@ def _consent_reply(client, peer, consented, relation):
     return {'client': client, 'peer': peer, 'consented': consented, 'relation': relation, 'note': note}
 
 
+def _peer_gone(sock):
+    """True when the client closed its end: the socket reads as ended. Bytes waiting there (a next request on a
+    kept-alive connection) are only peeked at, never taken."""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b''
+    except (OSError, ValueError):
+        return True
+
+
 def _bearer(header):
     scheme, _, token = (header or '').partition(' ')
     return token.strip() if scheme.lower() == 'bearer' else None
@@ -205,6 +217,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
             parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
             query = parse.parse_qs(url.query)
             principal = refused = over = None
+            self._claimed = None
             try:
                 # Read the whole body before routing, whether or not the route uses it. A proxy such as
                 # the tunnel reuses connections, and unread bytes would prefix the next request.
@@ -250,13 +263,30 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 if over:
                     record['quota'] = over
                 access_log.write(record)
-            self.send_response(status)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            if not isinstance(payload, _Page):
-                self._cors()
-            self.end_headers()
-            self.wfile.write(body)
+            # Messages handed out to a client that is gone are due again at once, not after the ack timeout
+            # (12-04: the first question after a restart went to the old process's poll and waited 60 s).
+            claimed = self._claimed
+            if claimed and _peer_gone(self.connection):
+                self._lost(*claimed)
+                return
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(body)))
+                if not isinstance(payload, _Page):
+                    self._cors()
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                if not claimed:
+                    raise
+                self._lost(*claimed)
+
+        def _lost(self, recipient, message_ids):
+            self.close_connection = True
+            relay.release(recipient, message_ids)
+            log.info('%d message(s) for %s went out on a connection already closed; due again now',
+                     len(message_ids), recipient)
 
         def _route(self, method, parts, query, principal):
             def allow(action, sender=None, recipient=None):
@@ -308,6 +338,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     only = _only(query)
                     claimed = relay.claim(recipient, LINK, limit=limit, wait=_wait(query),
                                           accept=(lambda envelope: envelope.id in only) if only else None)
+                    if claimed:
+                        self._claimed = (recipient, [envelope.message_id for envelope in claimed])
                     return 200, {'messages': [envelope.to_json() for envelope in claimed]}
                 case 'POST', ['v1', 'inbox', recipient, message_id, 'ack']:
                     message_id = _message_id(message_id)

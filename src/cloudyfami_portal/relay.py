@@ -229,6 +229,15 @@ class Relay:
             with self._changed:
                 self._changed.wait(min(remaining, 0.5))
 
+    def release(self, recipient, message_ids):
+        """Make messages just handed out due again at once: the connection they went out on was gone before
+        they reached it (a client restarted while its old long poll was still open). The hand-out still
+        counts as an attempt, so a client that keeps vanishing cannot make a message go round forever."""
+        with self.transaction():
+            self._db.executemany(
+                'UPDATE messages SET next_attempt_at = ? WHERE message_id = ? AND recipient = ? AND state = ?',
+                [(self._clock(), message_id, recipient, State.DELIVERED.value) for message_id in message_ids])
+
     def ack(self, recipient, message_id, link):
         """Record the recipient's receipt. Acknowledging twice is harmless."""
         with self.transaction():

@@ -169,3 +169,26 @@ def test_the_household_page_asks_its_hca_never_the_compute_service():
     page = HOME.read_text(encoding='utf-8')
     assert 'cloudyfami.compute.request' not in page
     assert "type: 'cloudyfami.hca.request'" in page
+
+
+def test_a_message_handed_to_a_connection_already_gone_is_due_again_at_once(portal):
+    """12-04: after mrc restarted, its old process's long poll was still open; the first question was handed
+    to it, marked delivered, and only came back after the 60 s ack timeout."""
+    import socket
+    import time
+    from urllib import parse
+
+    alice, bob = portal.client('甲'), portal.client('乙')
+    bob.receive(wait=0)  # publishes bob's key
+    host, port = parse.urlsplit(portal.url).netloc.split(':')
+    old = socket.create_connection((host, int(port)))
+    old.sendall(f'GET /v1/inbox/{parse.quote("乙")}?wait=5 HTTP/1.1\r\nHost: {host}\r\n'
+                f'Authorization: Bearer {portal.token("乙")}\r\n\r\n'.encode())
+    time.sleep(0.3)  # the platform is now waiting on that poll
+    old.close()      # the old process is gone
+    sent = alice.send('乙', '重開後第一題')
+    time.sleep(1.0)  # the platform hands it out on the poll that is still waiting
+    started = time.monotonic()
+    received = bob.receive(wait=3)
+    assert received == [sent] and time.monotonic() - started < 2
+    assert alice.status(sent.id)['attempts'] == 2  # the lost hand-out still counts

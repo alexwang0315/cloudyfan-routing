@@ -1141,3 +1141,21 @@ def test_chat_requests_keep_the_askers_own_system_prompt(tmp_path):
                             openrouter_key='test-openrouter', answer_note=NOTE, transports=cloud.transports())
     reply = service.handle_chat(compute.ChatRequest(ASK_PRESENCE, tools=TOOLS, max_cost_usd=1.0), SimpleNamespace(id='62' * 16))
     assert reply.status == 'ok' and cloud.calls == [HAIKU.address]
+
+
+def test_a_retired_models_ledger_price_keeps_its_old_unknown_receipt_bounded(tmp_path):
+    """模型下架（例如 OpenRouter 不再使用）後，帳本裡它費用不明的舊收據仍以記帳用牌價計上限，不停掉付費派工。"""
+    cloud = Cloud()
+    service = build_service(None, (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1', anthropic_key='test-anthropic',
+                            transports=cloud.transports(),
+                            ledger_prices={'openrouter:gone/model': {'input_per_mtok': '1', 'output_per_mtok': '2'}})
+    calls = tmp_path / 'mrc' / 'calls' / 'retired'
+    calls.mkdir(parents=True)
+    (calls / 'intent.json').write_text(json.dumps({'call_id': 'retired', 'url': 'https://openrouter.ai/api/v1/chat/completions',
+                                                   'payload': {'model': 'openrouter:gone/model', 'max_tokens': 16,
+                                                               'messages': [{'role': 'user', 'content': 'x'}]}}))
+    (calls / 'response.json').write_text(json.dumps({'call_id': 'retired', 'http_status': None, 'raw': None,
+                                                     'error': 'transport_failure'}))
+    reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0), SimpleNamespace(id='63' * 16))
+    assert reply.status == 'ok' and cloud.calls == [HAIKU.address]
+    assert service._spent()[1] == 1 and service._spent()[2] > 0

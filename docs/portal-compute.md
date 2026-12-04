@@ -105,6 +105,12 @@ MRC 設定檔的 `local` 加一筆 `{"address": "proxy:anthropic/claude-haiku-5-
   `openrouter.ai`（其實沒有連過去）。現在關掉 httpx 的記錄，改記「呼叫 <代號>：<廠商:模型>（<角色>）<狀態>，US$…」，
   照實際廠商。要確認有沒有真的連 OpenRouter，看收據（`--root/calls/*/intent.json` 的 `payload.model`）最準。
 
+## 下架模型的記帳用牌價（2026-12-04）
+
+設定檔可選 `"ledger_prices": {"<廠商:模型>": {"input_per_mtok": ..., "output_per_mtok": ...}}`：模型從角色與 `catalog` 拿掉後，
+帳本裡它費用不明的舊收據仍要算最壞花費（#112），否則付費派工會全停。這裡的模型不能派工，也不需要金鑰。
+2026-12-04 正式設定拿掉 OpenRouter 時，把 `openrouter:openai/gpt-oss-120b` 的牌價放在這裡。
+
 ## 派工規則
 
 | 情況 | MRC 怎麼做 |

@@ -305,6 +305,8 @@ class ComputeService:
     catalog: tuple = ()
     route: str = 'open_first'
     answer_note: str = ''
+    # 已下架模型的牌價（{位址: 牌價}）：只用來替帳本裡它的舊收據算最壞花費，不能派工、也不需要金鑰。
+    ledger_prices: dict = None
     quality: QualityRegistry | None = None
     quality_rules: QualityRules = QualityRules()
     clock: object = time.time
@@ -323,6 +325,7 @@ class ComputeService:
         if (self.cloud or self.catalog) and self.client is None:
             raise ValueError('cloud models need a Client')
         self.disabled, self.admins = frozenset(self.disabled), tuple(self.admins)
+        self.ledger_prices = dict(self.ledger_prices or {})
         if self.quality is None:
             addresses = {m.address for m in (*self.local, *self.cloud, *self.catalog)}
             self.quality = QualityRegistry(sorted(addresses), self.quality_rules, clock=self.clock)
@@ -928,10 +931,12 @@ class ComputeService:
         也給 ``Client`` 判斷能不能放行費用不明的呼叫（``bounded_unknown``）。"""
         try:
             payload = intent['payload']
-            model = self._known()[payload['model']]
-            bounds = ListPriceBounds({model.address: model.price}, max_input_bytes=len(_encoded(payload['messages'])),
+            known = self._known()
+            address = payload['model']
+            price = known[address].price if address in known else self.ledger_prices[address]
+            bounds = ListPriceBounds({address: price}, max_input_bytes=len(_encoded(payload['messages'])),
                                      max_output_tokens=payload['max_tokens'])
-            return Decimal(bounds.ceiling(model.address))
+            return Decimal(bounds.ceiling(address))
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -1234,6 +1239,7 @@ class Config:
     catalog: tuple = ()
     route: str = 'open_first'
     answer_note: str = ''
+    ledger_prices: dict = None
 
 
 def _cloud_model(item, role):
@@ -1249,7 +1255,8 @@ def load_config(path):
                              bool(item.get('care_only', False))) for item in data.get('local', []))
     cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
     catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
-    return Config(local, cloud, catalog, data.get('route', 'open_first'), str(data.get('answer_note', '')))
+    return Config(local, cloud, catalog, data.get('route', 'open_first'), str(data.get('answer_note', '')),
+                  dict(data.get('ledger_prices') or {}))
 
 
 def load_quality_rules(path):
@@ -1259,7 +1266,7 @@ def load_quality_rules(path):
 
 def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrouter_key=None, anthropic_key=None,
                   anthropic_workspace_id=None, transports=None, catalog=(), route='open_first', quality_rules=None,
-                  clock=time.time, answer_note=''):
+                  clock=time.time, answer_note='', ledger_prices=None):
     """組出 ``ComputeService``。``transports`` 給測試替換對外通道：``{'openrouter': ..., 'anthropic': ...}``。"""
     transports = transports or {}
     vendors = {}
@@ -1281,7 +1288,7 @@ def build_service(portal_client, local, cloud, root, *, spend_cap_usd=0, openrou
         client = Client(http, openrouter_key or 'openrouter-not-configured', Path(root))
     service = ComputeService(portal_client, local, cloud, client, Decimal(str(spend_cap_usd)), catalog=catalog,
                              route=route, quality_rules=quality_rules or QualityRules(), clock=clock,
-                             answer_note=answer_note)
+                             answer_note=answer_note, ledger_prices=ledger_prices)
     if client is not None:
         client.bounded_unknown = lambda intent: service.intent_ceiling(intent) is not None
     return service
@@ -1323,7 +1330,8 @@ def main(argv=None):
                             anthropic_key=key_from_args(args, ANTHROPIC),
                             anthropic_workspace_id=args.anthropic_workspace_id,
                             catalog=config.catalog, route=config.route,
-                            quality_rules=load_quality_rules(args.config), answer_note=config.answer_note)
+                            quality_rules=load_quality_rules(args.config), answer_note=config.answer_note,
+                            ledger_prices=config.ledger_prices)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s mrc-compute: %(message)s')
     logging.getLogger('httpx').setLevel(logging.WARNING)  # 改由 _log_call 照實際廠商記錄
     service.admins = tuple(args.admin or DEFAULT_ADMINS)

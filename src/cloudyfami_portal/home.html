@@ -61,6 +61,10 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .msg a.save { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 8px 16px;
   border: 1px solid var(--accent); border-radius: 10px; color: var(--accent); text-decoration: none; }
 .code { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: 1px; word-spacing: 6px; }
+.code.big { font-size: 34px; letter-spacing: 6px; margin: 8px 0; }
+.warnbox { border: 1px solid var(--warn, #d9a441); border-radius: 10px; padding: 8px 10px; margin-top: 10px; }
+h3 { font-size: 16px; margin: 16px 0 4px; }
+details summary { color: var(--muted); cursor: pointer; margin-top: 16px; }
 nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 3; display: flex; background: var(--card);
   border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 nav button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--muted); min-height: 60px; font-size: 15px; }
@@ -75,15 +79,46 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
 
 <main>
   <div id="setup" hidden>
-    <section>
+    <section id="setupChoose">
       <h2>第一次使用</h2>
-      <p class="muted" style="margin:0">請填 Cloudyfami 給你的名稱與登入碼。填一次就好，這支手機會記住。</p>
-      <label for="setupName">你的名稱</label>
-      <input type="text" id="setupName" autocomplete="off" placeholder="例如：家人">
-      <label for="setupToken">登入碼</label>
-      <input type="password" id="setupToken" autocomplete="off" placeholder="cfp_ 開頭的一串字">
-      <div class="row"><button id="setupGo">開始使用</button></div>
+      <p class="muted" style="margin:0">選一種方式登入就好，這台裝置會記住。</p>
+      <label for="deviceLabel">這台裝置叫什麼</label>
+      <input type="text" id="deviceLabel" autocomplete="off" maxlength="40" placeholder="例如：媽媽的 iPhone">
+      <h3>我有邀請碼</h3>
+      <p class="muted" style="margin:0">Cloudyfami 或家人轉交給你的 8 碼邀請碼。</p>
+      <input type="text" id="inviteCode" autocomplete="off" autocapitalize="characters" maxlength="12" placeholder="例如：K7QM 2XHP">
+      <div class="row"><button id="inviteGo">用邀請碼登入</button></div>
+      <h3>用我的另一台裝置登入</h3>
+      <p class="muted" style="margin:0">你已經在另一台手機或電腦上用 Cloudyfami。那台的「我的手機」頁，寫著這裡要填的名稱。</p>
+      <label for="pairName">你在 Cloudyfami 的名稱</label>
+      <input type="text" id="pairName" autocomplete="off">
+      <div class="row"><button id="pairGo">開始</button></div>
+      <details>
+        <summary>Cloudyfami 給了我一組登入碼</summary>
+        <input type="password" id="setupToken" autocomplete="off" placeholder="cfp_ 開頭的一串字">
+        <div class="row"><button id="setupGo" class="ghost">用登入碼登入</button></div>
+      </details>
       <div id="setupNote" class="note"></div>
+    </section>
+    <section id="pairing" hidden>
+      <h2>用另一台裝置登入</h2>
+      <p id="pairStep" style="margin:0"></p>
+      <p id="pairCode" class="code big"></p>
+      <div id="pairCompare" hidden>
+        <p style="margin:0">這台顯示的數字：</p>
+        <p id="pairDigits" class="code big"></p>
+        <p style="margin:0">另一台裝置上的數字一模一樣嗎？</p>
+        <div class="row"><button id="pairSame">一樣</button><button id="pairDiffer" class="ghost">不一樣</button></div>
+      </div>
+      <div id="pairNote" class="note"></div>
+      <div class="row"><button id="pairBack" class="ghost">回上一步</button></div>
+    </section>
+    <section id="already" hidden>
+      <h2>你已經有別的裝置在用</h2>
+      <p style="margin:0">你在另一台裝置上已經用過 Cloudyfami。請用那一台把這台加進來，訊息才打得開，家人也不用重新確認你。</p>
+      <div class="row"><button id="alreadyPair">用另一台裝置登入</button></div>
+      <p class="muted">另一台已經不見、壞了或不在身邊，才選下面這個：這台會換一組新的確認碼，家人與 Cloudyfami 都要重新確認你，舊裝置上的訊息這台打不開。</p>
+      <div class="row"><button id="alreadyFresh" class="ghost">另一台都不在了，在這台重新開始</button></div>
     </section>
     <p id="unsupported" class="note bad" hidden></p>
   </div>
@@ -136,11 +171,31 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
 
     <div data-tab="device" hidden>
       <section>
-        <h2>這支手機</h2>
+        <h2>這台裝置</h2>
         <p id="deviceState" style="margin:0"></p>
         <label>這支手機的確認碼</label>
         <p id="myCode" class="code" style="margin:0"></p>
         <p class="muted">換手機或家人換手機時，請用電話或當面互相唸這組確認碼。</p>
+      </section>
+      <section>
+        <h2>加一台新裝置</h2>
+        <p class="muted" style="margin:0">在新的手機或電腦打開 cloudyfami.com/home，選「用我的另一台裝置登入」，名稱填 <b id="pairMyName"></b>。新裝置會顯示 6 碼配對碼，填在這裡。</p>
+        <p class="note warn warnbox">新裝置必須就在你手上。有人打電話請你同意，不要同意。</p>
+        <label for="approveCode">新裝置上的配對碼</label>
+        <input type="text" id="approveCode" autocomplete="off" inputmode="numeric" maxlength="7">
+        <div class="row"><button id="approveGo">下一步</button></div>
+        <div id="approveCompare" hidden>
+          <p style="margin:0">新裝置「<span id="approveLabel"></span>」上顯示的數字，是不是：</p>
+          <p id="approveDigits" class="code big"></p>
+          <div class="row"><button id="approveSame">一樣，加入這台</button><button id="approveDiffer" class="ghost">不一樣</button></div>
+        </div>
+        <div id="approveNote" class="note"></div>
+      </section>
+      <section id="devicesBox">
+        <h2>我的裝置</h2>
+        <div id="devices" class="list"></div>
+        <p class="muted">移除的那台會立刻登出。如果是被偷或遺失，請告訴 Cloudyfami。</p>
+        <div id="devicesNote" class="note"></div>
       </section>
       <section>
         <h2>家人換了手機</h2>
@@ -247,8 +302,8 @@ async function startIdentity() {
 const moved = () => kept(SLOTS.moved()) === '1';
 function showDeviceState() {
   $('#deviceState').textContent = moved()
-    ? `這支手機是「${me}」的新手機。家人與 Cloudyfami 要先確認它，你傳的訊息才收得到：請打電話唸下面的確認碼給他們。`
-    : `「${me}」正在用這支手機。`;
+    ? '這是你的新裝置。家人與 Cloudyfami 要先確認它，你傳的訊息才收得到：請打電話唸下面的確認碼給他們。'
+    : '這台裝置已登入。';
   $('#deviceState').className = moved() ? 'state warn' : '';
 }
 function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDeviceState(); } }
@@ -910,7 +965,8 @@ async function start() {
   $('#setup').hidden = true;
   $('#app').hidden = false;
   $('#nav').hidden = false;
-  $('#who').textContent = me;
+  $('#who').textContent = '';
+  $('#pairMyName').textContent = me;
   show('ask');  // the user's choice (2026-12-02): asking comes first, messages after
   // The key is settled (and a moved device noticed) before anything publishes it.
   for (;;) {
@@ -921,9 +977,18 @@ async function start() {
     }
   }
   banner('');
+  aboutMe();
   await loadPeople().catch((error) => banner(plain(error), 'bad'));
   await restoreKept();
   receive();
+}
+// The header shows what the family calls this person, never the identity name (ADR 0045 decision six).
+async function aboutMe() {
+  try {
+    const mine = await api('GET', '/v1/me');
+    $('#who').textContent = mine.title || '';
+    showDevices(mine.devices, mine.device);
+  } catch (_) { /* an older platform: no header, no device list */ $('#devicesBox').hidden = true; }
 }
 async function restoreKept() {
   try { await openKeeping(me); } catch (_) { closeKeeping(); cannotKeep(); return; }
@@ -948,32 +1013,308 @@ function signOut(reason = '') {
   $('#app').hidden = true;
   $('#nav').hidden = true;
   $('#setup').hidden = false;
-  $('#setupName').value = me;
+  showSetup('setupChoose');
+  stopApproving();
   $('#who').textContent = '';
   note('#setupNote', reason, reason ? 'bad' : '');
 }
-// The token is checked before a key is made, so a mistyped name leaves no key behind.
-async function setUp() {
-  const name = $('#setupName').value.trim();
-  const typed = $('#setupToken').value.trim();
-  if (!name) { note('#setupNote', '請填你的名稱。', 'bad'); $('#setupName').focus(); return; }
-  if (!typed) { note('#setupNote', '請填登入碼。', 'bad'); $('#setupToken').focus(); return; }
-  if (name.includes('/') || encoder.encode(name).length > 64) { note('#setupNote', '名稱不能有「/」，也不能太長。', 'bad'); return; }
-  token = typed;
-  try { await api('GET', `/v1/contacts/${path(name)}`); } catch (error) {
-    token = '';
-    note('#setupNote', error.status === 403 ? `這組登入碼不是「${name}」的，請確認名稱。` : plain(error), 'bad');
-    return;
-  }
+// ---- a new device joins (ADR 0045) ----
+function showSetup(part) { for (const id of ['setupChoose', 'pairing', 'already']) $(`#${id}`).hidden = id !== part; }
+function guessLabel() {
+  const agent = navigator.userAgent;
+  return /iPhone/.test(agent) ? 'iPhone' : /iPad/.test(agent) ? 'iPad' : /Android/.test(agent) ? 'Android 手機'
+    : /Macintosh/.test(agent) ? 'Mac' : /Windows/.test(agent) ? 'Windows 電腦' : '這台裝置';
+}
+const deviceLabel = () => $('#deviceLabel').value.trim() || guessLabel();
+async function withToken(value, work) {
+  const was = token;
+  token = value;
+  try { return await work(); } finally { token = was; }
+}
+function finish(name, value) {
   me = name;
+  token = value;
   keep(SLOTS.me, me);
   keep(SLOTS.token, token);
   $('#setupToken').value = '';
+  $('#inviteCode').value = '';
   note('#setupNote', '');
   start();
 }
+// A person who already uses Cloudyfami elsewhere joins by pairing: a key made here would replace the one their
+// other devices hold, and every peer would have to confirm them again. `deviceId` is the device an invite added.
+let arriving = null;
+async function arrive(name, value, deviceId = null) {
+  let listed = null;
+  try { listed = await withToken(value, () => api('GET', `/v1/keys/${path(name)}`)); } catch (error) {
+    if (error.status !== 404) { note('#setupNote', plain(error), 'bad'); return; }
+  }
+  const here = await keyRecord(name).catch(() => null);
+  const same = here && !here.legacy && listed && hex(here.publicRaw) === hex(fromBase64(listed.public_key));
+  if (!listed || same || (here && here.legacy)) { finish(name, value); return; }
+  arriving = { name, token: value, deviceId };
+  showSetup('already');
+}
+async function redeemInvite() {
+  const code = $('#inviteCode').value.trim();
+  if (!code) { note('#setupNote', '請填邀請碼。', 'bad'); $('#inviteCode').focus(); return; }
+  let reply;
+  try { reply = await api('POST', '/v1/invites/redeem', { code, label: deviceLabel() }); } catch (error) {
+    note('#setupNote', error.status === 400 || error.status === 404 ? '這組邀請碼不能用：打錯、過期或已經用過了。請再核對一次，或向 Cloudyfami 要一組新的。'
+      : plain(error), 'bad');
+    return;
+  }
+  await arrive(reply.name, reply.token, reply.device && reply.device.id);
+}
+async function tokenLogin() {
+  const typed = $('#setupToken').value.trim();
+  if (!typed) { note('#setupNote', '請填登入碼。', 'bad'); $('#setupToken').focus(); return; }
+  let mine;
+  try { mine = await withToken(typed, () => api('GET', '/v1/me')); } catch (error) { note('#setupNote', plain(error), 'bad'); return; }
+  await arrive(mine.name, typed);  // the token may be another device's too: never remove its device here
+}
 
-$('#setupGo').addEventListener('click', setUp);
+// The new device's side of pairing; pairing.py's header says what each step must check.
+let pairingNow = null;
+async function startPairing(name = $('#pairName').value.trim()) {
+  if (!name) { note('#setupNote', '請填你在 Cloudyfami 的名稱。', 'bad'); $('#pairName').focus(); return; }
+  if (name.includes('/') || encoder.encode(name).length > 64) { note('#setupNote', '名稱不能有「/」，也不能太長。', 'bad'); return; }
+  const keys = await pairingKeyPair();
+  const random = crypto.getRandomValues(new Uint8Array(16));
+  let reply;
+  try {
+    reply = await api('POST', '/v1/pairings', { name, label: deviceLabel(), pairing_key: toBase64(keys.publicRaw),
+      commitment: toBase64(await pairingCommit(keys.publicRaw, random)) });
+  } catch (error) { note('#setupNote', error.status === 429 ? '試太多次了，請一分鐘後再試。' : plain(error), 'bad'); return; }
+  const p = pairingNow = { name, keys, random, id: reply.id, code: String(reply.code), secret: reply.secret,
+    expiresAt: reply.expires_at, approverRaw: null, digits: null, confirmed: false, done: false };
+  note('#setupNote', '');
+  note('#pairNote', '');
+  $('#pairCompare').hidden = true;
+  $('#pairStep').textContent = '在你另一台已登入的裝置，打開「我的手機」頁的「加一台新裝置」，輸入這組配對碼（10 分鐘內有效）：';
+  $('#pairCode').textContent = p.code;
+  $('#pairCode').hidden = false;
+  showSetup('pairing');
+  followPairing(p);
+}
+function endPairing(p, text, tone = 'bad') {
+  p.done = true;
+  if (pairingNow === p) pairingNow = null;
+  $('#pairCompare').hidden = true;
+  $('#pairCode').hidden = true;
+  $('#pairStep').textContent = '';
+  note('#pairNote', text, tone);
+}
+async function followPairing(p) {
+  while (!p.done && pairingNow === p) {
+    if (Date.now() / 1000 > p.expiresAt + 60) { endPairing(p, '配對碼過期了，請按「回上一步」重新開始。'); return; }
+    // While the digits wait for the person, nothing is collected: a bundle only opens after they say the same.
+    if (p.digits && !p.confirmed) return;
+    let reply;
+    try { reply = await api('POST', `/v1/pairings/${p.id}/follow`, { secret: p.secret }); } catch (error) {
+      if (error.status && error.status !== 429 && error.status < 500) { endPairing(p, '這次配對已經失效，請按「回上一步」重新開始。'); return; }
+      await sleep(error.status === 429 ? 10000 : 3000);
+      continue;
+    }
+    if (p.done || pairingNow !== p) return;
+    if (!reply.waiting) { await takeBundle(p, reply); return; }
+    if (reply.approver_key && !p.approverRaw) {
+      let approverRaw, approverRandom;
+      try { approverRaw = exactBytes(reply.approver_key, 32); approverRandom = exactBytes(reply.approver_random, 16); } catch (_) {
+        endPairing(p, '另一台裝置送來的資料不對，這次配對作廢。請按「回上一步」重新開始。');
+        return;
+      }
+      // The other device's key and random, and so the digits, are fixed before this device's random goes out;
+      // after that no other key or random is taken, and if revealing fails the pairing is given up.
+      p.approverRaw = approverRaw;
+      p.digits = await pairingDigits(p.keys.publicRaw, approverRaw, p.random, approverRandom);
+      try { await api('POST', `/v1/pairings/${p.id}/reveal`, { secret: p.secret, new_random: toBase64(p.random) }); } catch (_) {
+        endPairing(p, '配對在比對途中出錯，這次配對作廢。請按「回上一步」重新開始。');
+        return;
+      }
+      $('#pairStep').textContent = '另一台裝置現在也會顯示一組數字。';
+      $('#pairCode').hidden = true;
+      $('#pairDigits').textContent = p.digits;
+      $('#pairCompare').hidden = false;
+      return;
+    }
+    await sleep(2000);
+  }
+}
+function pairingSame() {
+  const p = pairingNow;
+  if (!p || !p.digits || p.confirmed) return;
+  p.confirmed = true;
+  $('#pairCompare').hidden = true;
+  $('#pairStep').textContent = '好。請在另一台裝置也按「一樣，加入這台」，這台就會登入。';
+  followPairing(p);
+}
+// The bundle opens only after the person said the digits match; one that comes before is refused, and the
+// device it brought is removed with its own token, so it takes no place.
+async function takeBundle(p, reply) {
+  p.done = true;
+  const refuse = async (text) => {
+    if (reply.token && reply.device) {
+      await withToken(reply.token, () => api('DELETE', `/v1/devices/${path(reply.device.id)}`)).catch(() => {});
+    }
+    endPairing(p, text);
+  };
+  if (!p.confirmed || !p.approverRaw) {
+    await refuse('還沒確認數字就收到登入資料，這不是你的另一台裝置送的。什麼都沒收下，請按「回上一步」重新開始。');
+    return;
+  }
+  let opened;
+  try { opened = await openPairingBundle(p.keys, p.approverRaw, p.code, fromBase64(String(reply.bundle))); } catch (_) {
+    await refuse('收到的登入資料打不開，什麼都沒收下。請按「回上一步」重新開始。');
+    return;
+  }
+  if (opened.name !== reply.name || opened.name !== p.name) {
+    await refuse('收到的登入資料不是你的，什麼都沒收下。請按「回上一步」重新開始。');
+    return;
+  }
+  const record = { pkcs8: pkcs8Of(opened.boxRaw), publicRaw: await publicOfRaw(opened.boxRaw), retired: [] };
+  for (const item of opened.retired) record.retired.push({ at: item.at, pkcs8: pkcs8Of(item.raw), publicRaw: await publicOfRaw(item.raw) });
+  try {
+    const listed = await withToken(reply.token, () => api('GET', `/v1/keys/${path(opened.name)}`));
+    if (hex(fromBase64(listed.public_key)) !== hex(record.publicRaw)) {
+      await refuse('收到的確認碼和家人看到的不同，什麼都沒收下。請按「回上一步」重新開始。');
+      return;
+    }
+  } catch (_) { /* not listed: the approving device never published; the key is still the person's */ }
+  try { await saveKey(opened.name, record); } catch (error) { await refuse(`${error.message}，什麼都沒收下。`); return; }
+  identities.delete(opened.name);
+  peerKeys.clear();
+  savePins(opened.name, { ...opened.pins, ...pins(opened.name) });  // what this device already trusts stays
+  keep(`cloudyfami-moved${STORE}/${opened.name}`, '');
+  pairingNow = null;
+  finish(opened.name, reply.token);
+}
+
+// ---- the approving side, on one of the person's own devices ----
+let approving = null;
+function stopApproving(text = '', tone = '') {
+  approving = null;
+  $('#approveCompare').hidden = true;
+  $('#approveGo').disabled = false;
+  note('#approveNote', text, tone);
+}
+async function beginApproving() {
+  const code = $('#approveCode').value.replace(/\s/g, '');
+  if (!/^\d{6}$/.test(code)) { note('#approveNote', '配對碼是 6 個數字。', 'bad'); return; }
+  const record = await keyRecord(me).catch(() => null);
+  if (!record || record.legacy) { note('#approveNote', '這台裝置是用舊版頁面登入的，不能把新裝置加進來。請向 Cloudyfami 要邀請碼給新裝置。', 'bad'); return; }
+  $('#approveGo').disabled = true;
+  let info;
+  try { info = await api('GET', `/v1/pairings/${code}`); } catch (error) {
+    stopApproving(error.status === 404 || error.status === 400 ? '找不到這組配對碼：可能打錯、過期，或新裝置填的名稱不是你。'
+      : error.status === 429 ? '試太多次了，請一分鐘後再試。' : plain(error), 'bad');
+    return;
+  }
+  let pairingRaw, commitment;
+  try { pairingRaw = exactBytes(info.pairing_key, 32); commitment = exactBytes(info.commitment, 32); } catch (_) {
+    stopApproving('新裝置的資料不對，什麼都沒交出。請在新裝置重新開始。', 'bad');
+    return;
+  }
+  const mine = await pairingKeyPair();
+  const random = crypto.getRandomValues(new Uint8Array(16));
+  try {
+    await api('POST', `/v1/pairings/${code}/join`, { approver_key: toBase64(mine.publicRaw), approver_random: toBase64(random) });
+  } catch (error) {
+    stopApproving(error.status === 400 || error.status === 409 ? '這組配對碼已經在處理或用過了，請在新裝置重新開始。' : plain(error), 'bad');
+    return;
+  }
+  // Only the key and commitment read at the start are used from here on.
+  const a = approving = { code, label: String(info.label || ''), pairingRaw, commitment, mine, random, digits: null };
+  note('#approveNote', '等新裝置回應…');
+  const deadline = Date.now() + 120000;
+  while (approving === a && Date.now() < deadline) {
+    let now;
+    try { now = await api('GET', `/v1/pairings/${code}`); } catch (error) {
+      if (error.status && error.status !== 429 && error.status < 500) { stopApproving('這次配對已經失效，什麼都沒交出。', 'bad'); return; }
+      await sleep(5000);
+      continue;
+    }
+    if (approving !== a) return;
+    if (now.new_random) {
+      let newRandom;
+      try { newRandom = exactBytes(now.new_random, 16); } catch (_) { stopApproving('新裝置的資料不對，什麼都沒交出。請在新裝置重新開始。', 'bad'); return; }
+      if (hex(await pairingCommit(a.pairingRaw, newRandom)) !== hex(a.commitment)) {
+        stopApproving('新裝置送來的數字和它一開始說的不符，可能有人從中動手腳。什麼都沒交出，請在新裝置重新開始。', 'bad');
+        return;
+      }
+      a.digits = await pairingDigits(a.pairingRaw, a.mine.publicRaw, newRandom, a.random);
+      $('#approveLabel').textContent = a.label;
+      $('#approveDigits').textContent = a.digits;
+      $('#approveCompare').hidden = false;
+      note('#approveNote', '兩台的數字一模一樣，才按「一樣」。');
+      return;
+    }
+    await sleep(2000);
+  }
+  if (approving === a) stopApproving('新裝置沒有回應，什麼都沒交出。請在新裝置重新開始。', 'bad');
+}
+// Sealed only after the person said the digits on both screens are the same.
+async function approveSame() {
+  const a = approving;
+  if (!a || !a.digits) return;
+  $('#approveCompare').hidden = true;
+  note('#approveNote', '交給新裝置…');
+  try {
+    const record = await keyRecord(me);
+    const retired = freshRetired(record.retired).map((item) => ({ at: item.at, raw: rawPrivate(item.pkcs8) }));
+    const bundle = await sealPairingBundle(a.mine, a.pairingRaw, a.code, me, rawPrivate(record.pkcs8), { retired, pins: pins(me) });
+    await api('POST', `/v1/pairings/${a.code}/approve`, { bundle: toBase64(bundle) });
+  } catch (error) { stopApproving(error.pairing ? '加入新裝置時出錯，什麼都沒交出。請在新裝置重新開始。' : plain(error), 'bad'); return; }
+  $('#approveCode').value = '';
+  stopApproving(`已加入「${a.label}」。新裝置上按「一樣」之後就能用了。`, 'ok');
+  setTimeout(loadDevices, 5000);
+}
+
+// ---- my devices ----
+const HOW = { migrated: '原本的裝置', invite: '用邀請碼加入', paired: '由另一台裝置加入' };
+function showDevices(list, current) {
+  $('#devicesBox').hidden = false;
+  $('#devices').replaceChildren(...(list || []).filter((item) => !item.removed).map((item) => el('div', { class: 'msg' },
+    el('div', {}, String(item.label || '裝置') + (item.id === current ? '（這台）' : '')),
+    el('div', { class: 'meta' }, el('span', {}, HOW[item.how] || ''), when(item.created_at),
+      item.last_seen ? el('span', {}, `最後上線 ${when(item.last_seen).textContent}`) : null),
+    item.id === current ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => removeDevice(item) }, '移除')))));
+}
+async function loadDevices() {
+  try { const data = await api('GET', '/v1/devices'); showDevices(data.devices, data.current); } catch (_) { /* keep the last list */ }
+}
+async function removeDevice(item) {
+  if (!confirm(`移除「${item.label}」？那台會立刻登出，要重新加入才能再用。`)) return;
+  try { await api('DELETE', `/v1/devices/${path(item.id)}`); note('#devicesNote', `已移除「${item.label}」。`, 'ok'); }
+  catch (error) { note('#devicesNote', plain(error), 'bad'); }
+  loadDevices();
+}
+
+$('#setupGo').addEventListener('click', tokenLogin);
+$('#inviteGo').addEventListener('click', redeemInvite);
+$('#pairGo').addEventListener('click', () => startPairing());
+$('#pairSame').addEventListener('click', pairingSame);
+$('#pairDiffer').addEventListener('click', () => { if (pairingNow) endPairing(pairingNow, '數字不一樣，這次配對作廢，什麼都沒收下。請按「回上一步」重新開始。'); });
+$('#pairBack').addEventListener('click', () => { if (pairingNow) endPairing(pairingNow, ''); showSetup('setupChoose'); });
+$('#alreadyPair').addEventListener('click', async () => {
+  const was = arriving;
+  arriving = null;
+  // The device the invite just added would take a place for nothing.
+  if (was && was.deviceId) await withToken(was.token, () => api('DELETE', `/v1/devices/${path(was.deviceId)}`)).catch(() => {});
+  if (was) $('#pairName').value = was.name;
+  showSetup('setupChoose');
+  if (was) startPairing(was.name);
+});
+$('#alreadyFresh').addEventListener('click', () => {
+  if (!arriving || !confirm('在這台產生新的確認碼？家人與 Cloudyfami 都要重新確認你，另一台裝置上的訊息這台打不開。')) return;
+  const was = arriving;
+  arriving = null;
+  finish(was.name, was.token);
+});
+$('#approveGo').addEventListener('click', beginApproving);
+$('#approveSame').addEventListener('click', approveSame);
+$('#approveDiffer').addEventListener('click', () => stopApproving('數字不一樣，什麼都沒交出。請在新裝置重新開始。', 'bad'));
+$('#deviceLabel').placeholder = `例如：${guessLabel()}`;
 $('#send').addEventListener('click', async () => { $('#send').disabled = true; await send(); $('#send').disabled = false; });
 $('#attach').addEventListener('click', () => $('#file').click());
 $('#file').addEventListener('change', async () => {
@@ -1011,7 +1352,7 @@ checkSealing().then((problem) => {
     $('#setup').hidden = false;
     $('#unsupported').textContent = problem.replace('不能收發', '這個瀏覽器不能用 Cloudyfami') + ' 請用 iPhone 的 Safari 或電腦的 Chrome 打開。';
     $('#unsupported').hidden = false;
-    $('#setupGo').disabled = true;
+    for (const id of ['#setupGo', '#inviteGo', '#pairGo']) $(id).disabled = true;
     return;
   }
   me = kept(SLOTS.me);

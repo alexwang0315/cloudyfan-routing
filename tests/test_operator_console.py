@@ -123,3 +123,9 @@ def test_families_devices_and_invites_are_managed_here(console, db):
     status, body = call(console, 'POST', '/api/people/%E7%88%B8%E7%88%B8/family', {'family': '沒有這個家族'})
     assert status == 400 and '請先建立' in body['error']
     registry.close()
+
+
+def test_the_operator_page_asks_nothing_in_a_browser_pop_up_box():
+    """window.prompt is blocked in some browsers, the app's built-in one among them (2026-12-04)."""
+    from cloudyfami_portal.operator_console import PAGE
+    assert 'prompt(' not in PAGE.read_text(encoding='utf-8')

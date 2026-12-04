@@ -86,6 +86,17 @@ td button { padding: 3px 10px; font-size: 13px; }
     <div id="familyNote" class="note"></div>
   </section>
 
+  <section id="personSection" hidden>
+    <h2 id="personTitle"></h2>
+    <div class="row">
+      <div><label for="personHousehold">屬於哪一戶</label><input id="personHousehold" list="households" autocomplete="off"></div>
+      <div><label for="personFamily">家族</label><select id="personFamily"></select></div>
+      <div><label for="personCalled">家人怎麼稱呼他（HCA 用這個稱呼，可留空）</label><input id="personCalled" autocomplete="off" placeholder="例如：爸爸"></div>
+    </div>
+    <div class="row" style="margin-top:8px"><button id="personSave">儲存</button><button id="personClose" class="ghost">收起來</button></div>
+    <div id="personNote" class="note"></div>
+  </section>
+
   <section id="deviceSection" hidden>
     <h2 id="deviceTitle"></h2>
     <div style="overflow-x:auto"><table>
@@ -196,8 +207,8 @@ async function load() {
       : el('button', { class: 'danger', onclick: () => change(person.name, 'disable',
         `停用 ${person.name}？停用後它的所有請求都會被拒，直到再啟用。`) }, '停用'));
     if (person.role === 'client' && !person.service) {
-      actions.append(el('button', { class: 'ghost', onclick: () => moveHousehold(person) }, '改戶'));
-      actions.append(el('button', { class: 'ghost', onclick: () => placeFamily(person) }, '家族'));
+      actions.append(el('button', { class: 'ghost', onclick: () => editPerson(person, '#personHousehold') }, '改戶'));
+      actions.append(el('button', { class: 'ghost', onclick: () => editPerson(person, '#personFamily') }, '家族'));
     }
     if (person.role === 'client' && !person.home) {
       actions.append(el('button', { class: 'ghost', onclick: () => showDevices(person.name) }, `裝置（${person.devices}）`));
@@ -239,14 +250,43 @@ async function change(name, action, question) {
   try { await call('POST', `/api/people/${encodeURIComponent(name)}/${action}`); await load(); }
   catch (error) { note('#listNote', error.message, 'bad'); }
 }
-async function moveHousehold(person) {
-  const household = prompt(`${person.name} 要屬於哪一戶？`, person.household || '');
-  if (household === null || !household.trim()) return;
+// The household, family and what the family calls a person, edited on the page: window.prompt is blocked in
+// some browsers, the app's built-in one among them (2026-12-04).
+let editing = null;
+async function editPerson(person, focus) {
+  await loadFamilies();
+  editing = person;
+  $('#personTitle').textContent = `設定 ${person.name}`;
+  $('#personHousehold').value = person.household || '';
+  $('#personFamily').replaceChildren(el('option', { value: '' }, '不屬於任何家族'),
+    ...families.map((family) => el('option', { value: family }, family)));
+  $('#personFamily').value = person.family || '';
+  $('#personCalled').value = person.title || '';
+  note('#personNote', families.length ? '' : '還沒有任何家族；要放進家族，請先在上面建立。');
+  $('#personSection').hidden = false;
+  $('#personSection').scrollIntoView({ behavior: 'smooth' });
+  $(focus).focus();
+}
+async function savePerson() {
+  const person = editing;
+  if (!person) return;
+  const household = $('#personHousehold').value.trim();
+  const family = $('#personFamily').value;
+  const title = $('#personCalled').value.trim();
+  const done = [];
   try {
-    await call('POST', `/api/people/${encodeURIComponent(person.name)}/household`, { household: household.trim() });
-    note('#listNote', `${person.name} 已改到「${household.trim()}」。`, 'ok');
-    await load();
-  } catch (error) { note('#listNote', error.message, 'bad'); }
+    if (household && household !== (person.household || '')) {
+      await call('POST', `/api/people/${encodeURIComponent(person.name)}/household`, { household });
+      done.push(`改到「${household}」`);
+    }
+    if (family !== (person.family || '') || title !== (person.title || '')) {
+      await call('POST', `/api/people/${encodeURIComponent(person.name)}/family`, { family: family || null, title });
+      done.push(family ? `在「${family}」${title ? `，稱呼「${title}」` : ''}` : '不屬於任何家族');
+    }
+  } catch (error) { note('#personNote', error.message, 'bad'); await load(); return; }
+  note('#personNote', done.length ? `${person.name} 已${done.join('；')}。` : '沒有改變。', done.length ? 'ok' : '');
+  await load();
+  editing = { ...person, household: household || person.household, family, title };
 }
 // HCA permissions: the HCA keeps the list; this page shows it, collects changes and sends them in one go.
 let hcaState = null;
@@ -398,19 +438,6 @@ async function addFamily() {
     note('#familyNote', `已建立「${name}」。在下面名單按「家族」把人放進去。`, 'ok');
   } catch (error) { note('#familyNote', error.message, 'bad'); }
 }
-async function placeFamily(person) {
-  await loadFamilies();
-  if (!families.length) { note('#listNote', '還沒有任何家族，請先在上面建立。', 'bad'); return; }
-  const family = prompt(`${person.name} 屬於哪個家族？（${families.join('、')}；留空＝不屬於任何家族）`, person.family || families[0]);
-  if (family === null) return;
-  const title = prompt(`家人怎麼稱呼 ${person.name}？（例如「爸爸」，HCA 用這個稱呼；可留空）`, person.title || '');
-  if (title === null) return;
-  try {
-    await call('POST', `/api/people/${encodeURIComponent(person.name)}/family`, { family: family.trim() || null, title: title.trim() });
-    note('#listNote', `${person.name} 已${family.trim() ? `加入「${family.trim()}」` : '移出家族'}。`, 'ok');
-    await load();
-  } catch (error) { note('#listNote', error.message, 'bad'); }
-}
 const HOW = { migrated: '原本的裝置', operator: '營運端發的登入碼', invite: '邀請碼', paired: '由自己的舊裝置配對' };
 let deviceOwner = null;
 async function showDevices(name) {
@@ -445,6 +472,8 @@ async function invite(name) {
 }
 $('#addFamily').addEventListener('click', addFamily);
 $('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden = true; deviceOwner = null; });
+$('#personSave').addEventListener('click', savePerson);
+$('#personClose').addEventListener('click', () => { $('#personSection').hidden = true; editing = null; });
 loadFamilies();
 $('#add').addEventListener('click', add);
 $('#refresh').addEventListener('click', load);

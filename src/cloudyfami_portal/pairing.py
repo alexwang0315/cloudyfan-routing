@@ -22,7 +22,7 @@ that swapped either key gets one try at making the digits match: about one in a 
                       "retired": [{"at": seconds, "key": base64}]?,   keys still opening older messages
                       "pins": {peer: hex of the peer's public key}?,   keys this person already trusts
                       "sign_key": base64 of the Ed25519 signing key?,   (see `endorsement`)
-                      "signers": {peer: hex of the peer's signing key}?}
+                      "signers": {peer: hex, or {"key": hex, "verified": true}}?}
 
 What each side must do (client.js too), or the platform gets the keys:
 - The approving device checks the revealed random against the commitment (`check_revealed`) before it
@@ -134,8 +134,13 @@ def open_bundle(pairing_private, approver_key, code, bundle):
         pins = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('pins', {}).items()
                 if isinstance(key, str) and len(key) in PIN_LENGTHS}
         sign_key = Ed25519PrivateKey.from_private_bytes(base64.b64decode(data['sign_key'])) if data.get('sign_key') else None
-        signers = {str(peer): bytes.fromhex(key).hex() for peer, key in data.get('signers', {}).items()
-                   if isinstance(key, str) and len(key) == 64}
+        signers = {}
+        for peer, value in data.get('signers', {}).items():
+            key = value.get('key') if isinstance(value, dict) else value
+            if isinstance(key, str) and len(key) == 64:
+                bytes.fromhex(key)
+                verified = isinstance(value, dict) and value.get('verified') is True
+                signers[str(peer)] = {'key': key, 'verified': True} if verified else key
         return (data['name'], X25519PrivateKey.from_private_bytes(base64.b64decode(data['box_key'])), retired, pins,
                 sign_key, signers)
     except (InvalidTag, ValueError, KeyError, TypeError, AttributeError) as error:

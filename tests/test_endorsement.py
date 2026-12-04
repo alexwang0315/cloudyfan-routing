@@ -50,6 +50,12 @@ def lost_every_device(portal, tmp_path, name='爸爸'):
     return new
 
 
+def verify_in_person(portal, who, peer):
+    """`who` compares `peer`'s two keys in person (`keys trust` with the combined fingerprint)."""
+    theirs = portal.keys(peer)
+    portal.keys(who).verify(peer, theirs.public_key, theirs.sign_public, both_keys(theirs.public_key, theirs.sign_public))
+
+
 def new_fingerprint(client):
     return both_keys(client.keys.public_key, client.keys.sign_public)
 
@@ -72,6 +78,7 @@ def test_a_key_replaced_on_a_device_one_still_has_is_taken_on_its_own_word(porta
 
 def test_a_family_member_vouches_for_a_new_key_after_comparing_both_keys(portal, tmp_path):
     knows(portal, '小明', '媽媽')
+    verify_in_person(portal, '小明', '媽媽')
     knows(portal, '小明', '爸爸')
     knows(portal, '媽媽', '爸爸')
     knows(portal, '李一', '爸爸')
@@ -183,3 +190,55 @@ def test_a_new_device_by_pairing_gets_the_signing_key_and_who_it_knows(portal, t
     computer = pair(portal, tmp_path)
     assert computer.keys.sign_public == portal.keys('爸爸').sign_public
     assert computer.keys.signers()['媽媽'] == portal.keys('爸爸').signers()['媽媽']
+
+
+def test_a_signing_key_only_recorded_at_first_contact_cannot_vouch_for_someone_else(portal, tmp_path):
+    knows(portal, '小明', '李一')   # 李一's signing key recorded, never compared in person
+    knows(portal, '小明', '爸爸')
+    replaced = portal.keys('爸爸').public_key
+    new = lost_every_device(portal, tmp_path)
+    li = portal.keys('李一')
+    forged = Endorsement.make(li.signing_key, '爸爸', '李一', 'member', replaced, new.keys.public_key,
+                              new.keys.sign_public, 1)
+    portal.registry.keys.endorse(forged)   # a platform that went bad files it anyway
+    with pytest.raises(KeyChanged):
+        portal.client('小明').send('爸爸', '不接受')
+
+
+def test_a_member_endorsement_by_the_person_themselves_does_not_change_their_signing_key(portal, tmp_path):
+    knows(portal, '小明', '爸爸')
+    replaced = portal.keys('爸爸').public_key
+    old_signer = portal.keys('爸爸').signing_key
+    new = lost_every_device(portal, tmp_path)
+    sneaky = Endorsement.make(old_signer, '爸爸', '爸爸', 'member', replaced, new.keys.public_key,
+                              new.keys.sign_public, 1)
+    portal.registry.keys.endorse(sneaky)
+    with pytest.raises(KeyChanged):
+        portal.client('小明').send('爸爸', '不接受')
+
+
+def test_trusting_by_the_encryption_key_alone_forgets_the_old_signing_key(portal, tmp_path):
+    knows(portal, '小明', '爸爸')
+    new = lost_every_device(portal, tmp_path)
+    portal.keys('小明').trust('爸爸', new.keys.public_key, new.keys.fingerprint)
+    assert '爸爸' not in portal.keys('小明').signers()
+
+
+def test_the_endorser_takes_the_new_keys_too(portal, tmp_path):
+    knows(portal, '媽媽', '爸爸')
+    new = lost_every_device(portal, tmp_path)
+    mom = portal.client('媽媽')
+    mom.endorse('爸爸', new_fingerprint(new))
+    mom.send('爸爸', '我確認過了')
+    assert portal.keys('媽媽').signer('爸爸') == (new.keys.sign_public, True)
+
+
+def test_an_endorsement_with_values_out_of_range_is_ignored_not_a_crash(portal, tmp_path):
+    knows(portal, '小明', '爸爸')
+    replaced = portal.keys('爸爸').public_key
+    new = lost_every_device(portal, tmp_path)
+    record = Endorsement.make(portal.keys('媽媽').signing_key, '爸爸', '媽媽', 'member', replaced,
+                              new.keys.public_key, new.keys.sign_public, 1).to_json()
+    portal.registry.keys.endorse(Endorsement.from_json({**record, 'at': 2**70}))
+    with pytest.raises(KeyChanged):
+        portal.client('小明').send('爸爸', '格式不對')

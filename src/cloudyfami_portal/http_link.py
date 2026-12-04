@@ -841,7 +841,11 @@ class PortalClient:
             raise FingerprintMismatch(f'平台上 {subject} 的新金鑰指紋是 {shown}，和你核對的不一樣；沒有背書')
         endorsement = Endorsement.make(self._keys().signing_key, subject, self.name, 'member', bytes.fromhex(replaces),
                                        box_key, sign_key, int(time.time()))
-        return self._call('POST', f'/v1/keys/{parse.quote(subject, safe="")}/endorsements', endorsement.to_json())
+        reply = self._call('POST', f'/v1/keys/{parse.quote(subject, safe="")}/endorsements', endorsement.to_json())
+        # This person compared both keys in person: they are verified here.
+        self._keys().accept(subject, box_key, sign_key, '你親自核對', verified=True)
+        self._peer_keys.pop(subject, None)
+        return reply
 
     def endorse_own(self, replaces):
         """Vouch for this client's own new key, made on this device, which replaces `replaces`. Uses only the
@@ -860,7 +864,6 @@ class PortalClient:
         keys = self._keys()
         pinned = keys.pinned(peer)
         box_key = base64.b64decode(record['public_key'])
-        signers = keys.signers()
         for data in record.get('endorsements') or []:
             try:
                 endorsement = Endorsement.from_json(data)
@@ -869,16 +872,22 @@ class PortalClient:
             if endorsement.subject != peer or endorsement.box_key != box_key or pinned is None \
                     or pinned not in (endorsement.replaces.hex(), fingerprint(endorsement.replaces).hex()):
                 continue
+            signer = None
             if endorsement.kind == 'operator':
                 signer = keys.operator_key
             elif endorsement.kind == 'self':
-                signer = bytes.fromhex(signers[peer]) if peer in signers else None
-                if signer is not None and endorsement.sign_key != signer:
-                    continue   # one's own key vouches only for keeping the same signing key
-            else:
-                signer = bytes.fromhex(signers[endorsement.by]) if endorsement.by in signers else None
+                known = keys.signer(peer)
+                # One's own key vouches only for keeping the same signing key.
+                if known is not None and endorsement.sign_key == known[0]:
+                    signer = known[0]
+            elif endorsement.by != peer:
+                known = keys.signer(endorsement.by)
+                # Only a signing key compared in person may vouch for someone else.
+                if known is not None and known[1]:
+                    signer = known[0]
             if signer is not None and endorsement.verify(signer):
-                keys.accept(peer, box_key, endorsement.sign_key, endorsement.label())
+                verified = endorsement.kind == 'self' and keys.signer(peer)[1]
+                keys.accept(peer, box_key, endorsement.sign_key, endorsement.label(), verified=verified)
                 self.endorsed[peer] = endorsement.label()
                 log.warning('took the new key of %s: %s', peer, endorsement.label())
                 return endorsement.label()

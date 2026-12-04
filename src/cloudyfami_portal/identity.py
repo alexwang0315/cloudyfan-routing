@@ -395,11 +395,20 @@ class Registry:
     # ----- a family asks to add a member (ADR 0045)
 
     def ask_to_add(self, asker, name, title=None, household=None, note=None):
+        """A family member asks to add a person to their family, living in one of their family's households.
+        Only a person may ask: not an HCA, an agent or a service. Names an HCA would use are kept for HCAs."""
         if asker.family is None:
             raise RequestError('你還不屬於任何家族，不能提出加人申請')
-        if isinstance(name, str) and self.get(name.strip()) is not None:
-            raise RequestError(f'「{name.strip()}」這個名稱已經有人用了，請換一個')
-        return self.requests.file(asker.family, asker.name, name, title, household or asker.customer, note)
+        if asker.external or asker.service or asker.hca or asker.name.startswith('hca-'):
+            raise RequestError('只有家族裡的人能提出加人申請')
+        if isinstance(name, str) and (name.strip().startswith(('hca-', '@')) or self.get(name.strip()) is not None):
+            raise RequestError(f'「{name.strip()}」這個名稱不能用或已經有人用了，請換一個')
+        households = {principal.customer for principal in self.list()
+                      if principal.family == asker.family and principal.customer}
+        household = household.strip() if isinstance(household, str) and household.strip() else asker.customer
+        if household not in households:
+            raise RequestError(f'「{household}」不是你們家族的戶；新的戶請另外告知 Cloudyfami')
+        return self.requests.file(asker.family, asker.name, name, title, household, note)
 
     def approve_request(self, request_id, decided_by):
         """Register the new member in the family, with no device yet, and make their first invite code."""
@@ -408,6 +417,8 @@ class Registry:
             raise RequestError('這筆申請不存在，或已經處理過了')
         if request.family not in self.families():
             raise RequestError(f'家族「{request.family}」已經不在了')
+        if self.get(request.name) is not None:
+            raise RequestError(f'「{request.name}」這個名稱已經有人登記了，請退回這筆申請')
         self.add(request.name, Role.CLIENT, customer=request.household, token=False)
         self.place(request.name, family=request.family, title=request.title)
         code, expires_at = self.devices.invite(request.name, seconds=FAMILY_INVITE_SECONDS)
@@ -476,6 +487,8 @@ class Registry:
         if principal is None:
             return _cloud_party(row) if row else None
         party = principal.party
+        if party.family is None and row is not None and row['family']:
+            party = dataclasses.replace(party, family=row['family'])   # a base learns it from the cloud's copy
         if party.family is not None:
             party = dataclasses.replace(party, bonded=frozenset(self.bonds.bonded(party.family)))
         return dataclasses.replace(party, hca=True) if row and row['hca'] and not party.hca else party

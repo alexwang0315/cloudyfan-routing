@@ -73,3 +73,15 @@ def test_only_a_family_member_may_ask_and_names_must_be_free(portal):
     with pytest.raises(DeviceRefused, match='在等審核'):
         ask(portal, '爸爸', name='阿公')
     assert requests_of(portal, '外人') == []
+
+
+def test_only_people_may_ask_for_their_own_family_s_households_and_hca_names_are_kept(portal):
+    portal.token('hca-王家', customer='王家')
+    portal.registry.place('hca-王家', family='王家族')
+    with pytest.raises(DeviceRefused, match='只有家族裡的人'):
+        ask(portal, 'hca-王家', name='新的人')
+    with pytest.raises(DeviceRefused, match='不能用'):
+        ask(portal, '爸爸', name='hca-李家')
+    with pytest.raises(DeviceRefused, match='不是你們家族的戶'):
+        ask(portal, '爸爸', name='阿姨', household='李家')
+    assert ask(portal, '爸爸', name='阿姨', household='王家')['household'] == '王家'

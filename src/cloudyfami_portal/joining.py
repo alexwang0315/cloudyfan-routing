@@ -179,5 +179,5 @@ class Approval:
         keys = self.client.keys
         retired, pins = keys.handover()
         bundle = seal_bundle(self.private, self.pairing_key, self.code, self.client.name, keys.private_key(),
-                             retired=retired, pins=pins, sign_key=keys.signing_key, signers=keys.signers())
+                             retired=retired, pins=pins, sign_key=keys.signing_key, signers=keys.signer_records())
         return self.client._call('POST', f'/v1/pairings/{self.code}/approve', {'bundle': _b64(bundle)})

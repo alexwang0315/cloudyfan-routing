@@ -51,6 +51,8 @@ def statement(subject, by, kind, replaces, box_key, sign_key, at):
         raise EndorsementError(f'kind must be one of {", ".join(KINDS)}')
     if any(not isinstance(key, bytes) or len(key) != KEY_BYTES for key in (replaces, box_key, sign_key)):
         raise EndorsementError('replaces, box key and sign key are 32 bytes each')
+    if not 0 <= int(at) < 2**63 or any(len(text.encode('utf-8')) > 1024 for text in (subject, by)):
+        raise EndorsementError('time or names out of range')
     fields = [subject.encode('utf-8'), by.encode('utf-8'), kind.encode('ascii'), replaces, box_key, sign_key,
               struct.pack('>Q', int(at))]
     return b'cloudyfami-endorse/v2\0' + b''.join(struct.pack('>H', len(field)) + field for field in fields)
@@ -77,7 +79,7 @@ class Endorsement:
             Ed25519PublicKey.from_public_bytes(signer_public).verify(self.signature, statement(
                 self.subject, self.by, self.kind, self.replaces, self.box_key, self.sign_key, self.at))
             return True
-        except (InvalidSignature, ValueError, EndorsementError):
+        except (InvalidSignature, ValueError, EndorsementError, struct.error):
             return False
 
     def to_json(self):

@@ -4,7 +4,8 @@
     <name>.old/         private keys retired by `rotate`, kept so messages sealed to them still open
     <name>.peers.json   peer name -> that peer's whole public key (hex), recorded the first time it is used
     <name>.sign         this person's Ed25519 signing key (ADR 0045), shared by their devices like the key
-    <name>.signers.json peer name -> that peer's signing public key (hex)
+    <name>.signers.json peer name -> that peer's signing public key: hex, or {"key": hex, "verified": true}
+                        for one compared in person (see below)
     <name>.vouched.json peer name -> who vouched for the key taken for that peer, and when
     <name>.operator     Cloudyfami's operator signing key (hex), only when this person set it
 
@@ -12,7 +13,10 @@ A signing key vouches for a new key (`endorsement`): the person's own when they 
 family member's when all their devices are gone. A peer whose key changed is accepted again without a
 fingerprint read aloud when someone this client already knows by signing key vouched for the new one.
 A peer's signing key is recorded only with the first key pinned for it, by pairing, or with keys taken
-on an endorsement; never on its own later, so the platform cannot slip one in.
+on an endorsement; never on its own later, so the platform cannot slip one in. Such a key vouches only
+for that same peer's own next key. To vouch for someone else, as a family member does, a signing key
+must be verified: compared in person by the combined fingerprint of both keys (`verify`), or handed
+over verified by pairing.
 
 Pinning is trust on first use: the first key the directory returns for a peer is believed. If it
 later returns a different one, nothing more is sent to or accepted from that peer until `trust`,
@@ -85,6 +89,10 @@ def _write_signing(path, key):
     with os.fdopen(fd, 'wb') as target:
         target.write(key.private_bytes_raw())
     staging.replace(path)
+
+
+def _signer_hex(value):
+    return value['key'] if isinstance(value, dict) else value
 
 
 def _read_private(path):
@@ -180,6 +188,17 @@ class KeyStore:
 
     def signers(self):
         """peer -> signing public key (hex) of every peer known by signing key."""
+        return {peer: _signer_hex(value) for peer, value in self._load(self._signers).items()}
+
+    def signer(self, peer):
+        """(signing public key, verified) for `peer`, or None."""
+        value = self._load(self._signers).get(peer)
+        if value is None:
+            return None
+        return bytes.fromhex(_signer_hex(value)), isinstance(value, dict) and value.get('verified') is True
+
+    def signer_records(self):
+        """The signing keys as stored, verification included, to hand to another of this person's devices."""
         return self._load(self._signers)
 
     def pinned(self, peer):
@@ -189,15 +208,36 @@ class KeyStore:
     def pin_first(self, peer, public_key, sign_public=None):
         """Pin `peer`'s key, and record its signing key when this is the first key pinned for it; raise
         KeyChanged if a different key is pinned. A signing key is never recorded for a peer pinned before."""
-        if peer not in self._pins() and sign_public is not None and peer not in self.signers():
-            self._save(self._signers, {**self.signers(), peer: sign_public.hex()})
+        if peer not in self._pins() and sign_public is not None and peer not in self._load(self._signers):
+            self._set_signer(peer, sign_public, verified=False)
         self.pin(peer, public_key)
 
-    def accept(self, peer, public_key, sign_public, label):
+    def verify(self, peer, public_key, sign_public, expected):
+        """Pin `peer`'s keys as verified in person: `expected` is the combined fingerprint the peer read out
+        (`endorsement.fingerprint`). Its signing key may then vouch for others' new keys."""
+        from .endorsement import same_fingerprint
+
+        if not same_fingerprint(expected, public_key, sign_public):
+            raise FingerprintMismatch(f'{peer} 的兩把金鑰指紋和你核對的不一樣；什麼都沒改')
+        self._save_pins({**self._pins(), peer: public_key.hex()})
+        self._set_signer(peer, sign_public, verified=True)
+        self._drop(self._vouched, peer)
+
+    def accept(self, peer, public_key, sign_public, label, *, verified=False):
         """Take `peer`'s new keys, vouched for by someone this client trusts (see `endorsement`)."""
         self._save_pins({**self._pins(), peer: public_key.hex()})
-        self._save(self._signers, {**self.signers(), peer: sign_public.hex()})
+        self._set_signer(peer, sign_public, verified=verified)
         self._save(self._vouched, {**self._load(self._vouched), peer: {'label': label, 'at': int(self._clock())}})
+
+    def _set_signer(self, peer, sign_public, *, verified):
+        value = {'key': sign_public.hex(), 'verified': True} if verified else sign_public.hex()
+        self._save(self._signers, {**self._load(self._signers), peer: value})
+
+    def _drop(self, path, peer):
+        data = self._load(path)
+        if peer in data:
+            del data[peer]
+            self._save(path, data)
 
     def vouched(self):
         """peer -> {label, at}: whose word the current key of each such peer was taken on."""
@@ -280,6 +320,9 @@ class KeyStore:
                                       f'{expected.strip()}; nothing was changed')
         pins = self._pins()
         self._save_pins({**pins, peer: public_key.hex()})
+        # The signing key recorded for the old key is not the peer's any more, nor is whoever vouched for it.
+        self._drop(self._signers, peer)
+        self._drop(self._vouched, peer)
         return _pinned_fingerprint(pins[peer]) if peer in pins else None
 
     def peers(self):

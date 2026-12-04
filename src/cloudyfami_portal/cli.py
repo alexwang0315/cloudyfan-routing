@@ -1,5 +1,6 @@
 """The `cloudyfami-portal` command: run a relay, or act as a client of one."""
 import argparse
+import base64
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from urllib import parse
 
 from . import inbox
 from .endorsement import fingerprint as endorsement_fingerprint
+from .endorsement import same_fingerprint
 from .envelope import Category, EnvelopeError, Kind, Label, Provenance, Source
 from .http_link import AccessLog, HttpLink, PortalClient, PortalError
 from .identity import Registry, RegistryError, Role
@@ -431,7 +433,12 @@ def cmd_keys(args):
             _print(args, {'peers': peers, **({'vouched': vouched} if vouched else {})}, '')
         else:
             for peer, fp in sorted(peers.items()):
-                print(f'{peer} {fp}' + (f'（{vouched[peer]["label"]}）' if peer in vouched else ''))
+                pinned, signer = keys.pinned(peer), keys.signer(peer)
+                both = ''
+                if signer is not None and pinned and len(pinned) == 64:
+                    both = (f'｜兩把金鑰 {endorsement_fingerprint(bytes.fromhex(pinned), signer[0])}'
+                            + ('（當面核對過）' if signer[1] else ''))
+                print(f'{peer} {fp}{both}' + (f'（{vouched[peer]["label"]}）' if peer in vouched else ''))
         return 0
     if args.action == 'show':
         both = endorsement_fingerprint(keys.public_key, keys.sign_public)
@@ -447,7 +454,16 @@ def cmd_keys(args):
         return 0
     client = PortalClient(url, name, token=token, keys=keys)
     if args.action == 'trust':
-        old = keys.trust(args.peer, client.directory_key(args.peer), args.fingerprint)
+        record = client._directory_record(args.peer)
+        box_key = base64.b64decode(record['public_key'])
+        sign_key = base64.b64decode(record['sign_key']) if record.get('sign_key') else None
+        if sign_key and len(sign_key) == 32 and same_fingerprint(args.fingerprint, box_key, sign_key):
+            # The combined fingerprint: both keys compared in person, so this one may vouch for others.
+            keys.verify(args.peer, box_key, sign_key, args.fingerprint)
+            _print(args, {'peer': args.peer, 'fingerprint': keys.peers()[args.peer], 'verified': True},
+                   f'已核對並接受 {args.peer} 的兩把金鑰；之後他替家人背書，你這邊會自動接受')
+            return 0
+        old = keys.trust(args.peer, box_key, args.fingerprint)
         replaced = f'，取代原本記下的 {old}' if old else ''
         _print(args, {'peer': args.peer, 'fingerprint': keys.peers()[args.peer], 'replaced': old},
                f'已接受 {args.peer} 的金鑰 {keys.peers()[args.peer]}{replaced}')
@@ -994,7 +1010,9 @@ def build_parser():
     trust = key_actions.add_parser('trust', help="accept a peer's new key if it has the fingerprint the peer gave")
     _client_options(trust)
     trust.add_argument('peer')
-    trust.add_argument('fingerprint', help='the fingerprint the peer read out from `keys show`; spaces are optional')
+    trust.add_argument('fingerprint', help='the fingerprint the peer read out from `keys show`; spaces are optional. '
+                                           'The second one it shows covers both keys and also lets the peer vouch '
+                                           "for family members' new keys")
 
     home = commands.add_parser('home', help="the household permission gate: members, sharing grants, audit "
                                             "(acts directly on the gate's database, in the home)")

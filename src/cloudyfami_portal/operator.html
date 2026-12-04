@@ -97,6 +97,16 @@ td button { padding: 3px 10px; font-size: 13px; }
     <div id="personNote" class="note"></div>
   </section>
 
+  <section>
+    <h2>家族加人申請 <button id="requestsRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">家人在住戶端填表提出。核准後平台把新成員登記進那個家族，並產生 72 小時的邀請碼；提出申請的家人也看得到這組碼，可以轉交。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>申請時間</th><th>家族</th><th>提出人</th><th>新成員</th><th>住哪一戶</th><th>備註</th><th></th></tr></thead>
+      <tbody id="requestRows"></tbody>
+    </table></div>
+    <div id="requestNote" class="note"></div>
+  </section>
+
   <section id="deviceSection" hidden>
     <h2 id="deviceTitle"></h2>
     <div style="overflow-x:auto"><table>
@@ -479,6 +489,37 @@ async function invite(name) {
     showToken(`${name} 的邀請碼（${when(data.expires_at)} 前有效，只能用一次）`, data.code);
   } catch (error) { note('#listNote', error.message, 'bad'); }
 }
+async function loadRequests() {
+  let data;
+  try { data = await call('GET', '/api/member-requests'); } catch (error) { note('#requestNote', error.message, 'bad'); return; }
+  $('#requestRows').replaceChildren(...(data.pending.length ? data.pending.map((item) => el('tr', {},
+    el('td', {}, when(item.created_at)), el('td', {}, item.family), el('td', {}, item.asked_by),
+    el('td', {}, `${item.name}${item.title ? `（${item.title}）` : ''}`), el('td', {}, item.household || '—'),
+    el('td', {}, item.note || ''),
+    el('td', {}, el('div', { class: 'actions' },
+      el('button', { onclick: () => approveRequest(item) }, '核准'),
+      el('button', { class: 'danger', onclick: () => rejectRequest(item) }, '退回'))))) :
+    [el('tr', {}, el('td', { colspan: '7', class: 'muted' }, '沒有待審核的申請'))]));
+}
+async function approveRequest(item) {
+  if (!confirm(`核准「${item.family}」加入新成員「${item.name}」？平台會登記他並產生 72 小時的邀請碼。`)) return;
+  try {
+    const data = await call('POST', `/api/member-requests/${encodeURIComponent(item.id)}/approve`);
+    showToken(`${data.name} 的邀請碼（${when(data.expires_at)} 前有效，只能用一次；${item.asked_by} 在住戶端也看得到）`, data.code);
+    await loadRequests();
+    await load();
+  } catch (error) { note('#requestNote', error.message, 'bad'); }
+}
+async function rejectRequest(item) {
+  const reason = prompt(`退回「${item.name}」的申請。請寫原因，${item.asked_by} 看得到：`);
+  if (!reason || !reason.trim()) return;
+  try {
+    await call('POST', `/api/member-requests/${encodeURIComponent(item.id)}/reject`, { reason: reason.trim() });
+    await loadRequests();
+  } catch (error) { note('#requestNote', error.message, 'bad'); }
+}
+$('#requestsRefresh').addEventListener('click', loadRequests);
+loadRequests();
 $('#addFamily').addEventListener('click', addFamily);
 $('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden = true; deviceOwner = null; });
 $('#personSave').addEventListener('click', savePerson);

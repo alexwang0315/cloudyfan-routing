@@ -22,6 +22,7 @@ from .endorsement import Endorsement, EndorsementError
 from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import FingerprintMismatch, KeyChanged, NoKey, UnknownPeer
+from .member_requests import RequestError
 from .permission import RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .quota import QuotaExceeded, RateLimiter, check_message_size
 from .relay import Conflict, NotFound, State
@@ -271,7 +272,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 over = exc.code
                 status, payload = exc.status, {'error': str(exc), 'code': exc.code}
                 log.warning('refused over quota (%s): %s', exc.code, exc)
-            except DeviceError as exc:
+            except (DeviceError, RequestError) as exc:
                 status, payload = 400, {'error': str(exc), 'code': 'device'}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
@@ -467,6 +468,15 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     return 200, registry.keys.put(name, _public_key(data), sign_key).to_json()
                 case 'POST', ['v1', 'keys', name, 'endorsements']:
                     return 200, self._endorse(client(), name)
+                case 'POST', ['v1', 'member-requests']:
+                    data = self._json()
+                    request = registry.ask_to_add(client(), data.get('name'), data.get('title'), data.get('household'),
+                                                  data.get('note'))
+                    return 200, request.to_json()
+                case 'GET', ['v1', 'member-requests']:
+                    if client().family is None:
+                        return 200, {'requests': []}
+                    return 200, {'requests': registry.requests.of_family(principal.family, principal.name)}
                 case 'GET', ['v1', 'operator-key']:
                     key = registry.operator_sign_key
                     return 200, {'sign_key': base64.b64encode(key).decode('ascii') if key else None}

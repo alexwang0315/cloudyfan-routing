@@ -35,8 +35,9 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
-from .devices import Devices
+from .devices import FAMILY_INVITE_SECONDS, Devices
 from .envelope import check_name
+from .member_requests import APPROVED, REJECTED, MemberRequests, RequestError
 from .permission import (
     DISABLED,
     EXTERNAL,
@@ -204,6 +205,7 @@ class Registry:
         self.keys = KeyDirectory(self._db, self._lock, clock)
         self._db.execute(_FAMILIES_SCHEMA)
         self.devices = Devices(self._db, self._lock, clock, self._device_owner)
+        self.requests = MemberRequests(self._db, self._lock, clock)
         # Databases from before ADR 0045: each client's token becomes its first device, once.
         for row in self._db.execute("SELECT name, token_sha256 FROM principals WHERE role = 'client'"
                                     ' AND token_sha256 IS NOT NULL').fetchall():
@@ -253,8 +255,10 @@ class Registry:
         with self._lock:
             self._db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('research', ?)", (str(int(research)),))
 
-    def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False, research=False):
-        """Register a principal. Returns its token, or None for a client its base acts for."""
+    def add(self, name, role, home=None, *, customer=None, external=False, service=False, hca=False, research=False,
+            token=True):
+        """Register a principal. Returns its token, or None for a client its base acts for, or with
+        `token=False`, a client whose first device comes by invite code (ADR 0045)."""
         check_name('name', name)
         role = Role(role)
         if home is not None:
@@ -268,7 +272,7 @@ class Registry:
         _check_flags(role, external, service, hca, research)
         if role is Role.CLIENT:
             self.claim_mode(research)
-        token = None if home else TOKEN_PREFIX + secrets.token_urlsafe(32)
+        token = None if home or not token else TOKEN_PREFIX + secrets.token_urlsafe(32)
         try:
             with self._lock:
                 self._db.execute(
@@ -384,6 +388,33 @@ class Registry:
         with self._lock:
             self._db.execute('UPDATE principals SET family = ?, title = ? WHERE name = ?', (family, title, name))
         return self.get(name)
+
+    # ----- a family asks to add a member (ADR 0045)
+
+    def ask_to_add(self, asker, name, title=None, household=None, note=None):
+        if asker.family is None:
+            raise RequestError('你還不屬於任何家族，不能提出加人申請')
+        if isinstance(name, str) and self.get(name.strip()) is not None:
+            raise RequestError(f'「{name.strip()}」這個名稱已經有人用了，請換一個')
+        return self.requests.file(asker.family, asker.name, name, title, household or asker.customer, note)
+
+    def approve_request(self, request_id, decided_by):
+        """Register the new member in the family, with no device yet, and make their first invite code."""
+        request = self.requests.get(request_id)
+        if request is None or request.status != 'pending':
+            raise RequestError('這筆申請不存在，或已經處理過了')
+        if request.family not in self.families():
+            raise RequestError(f'家族「{request.family}」已經不在了')
+        self.add(request.name, Role.CLIENT, customer=request.household, token=False)
+        self.place(request.name, family=request.family, title=request.title)
+        code, expires_at = self.devices.invite(request.name, seconds=FAMILY_INVITE_SECONDS)
+        self.requests.decide(request_id, APPROVED, decided_by, invite_code=code, invite_expires_at=expires_at)
+        return request.name, code, expires_at
+
+    def reject_request(self, request_id, decided_by, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise RequestError('退回要寫原因，申請的家人看得到')
+        self.requests.decide(request_id, REJECTED, decided_by, reason=reason.strip())
 
     def roster(self, family):
         """Everyone in a family, as its members and agents see it."""

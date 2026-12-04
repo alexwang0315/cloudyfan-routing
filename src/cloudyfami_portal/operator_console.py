@@ -35,6 +35,7 @@ from .envelope import EnvelopeError
 from .http_link import PortalError
 from .identity import Registry, RegistryError, Role
 from .keys import KeyStoreError
+from .member_requests import RequestError
 from .sealing import SealError, display_fingerprint
 
 DEFAULT_PORT = 8792
@@ -187,6 +188,15 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
             registry.keys.endorse(Endorsement.make(operator_key, name, published.public_key, published.sign_key,
                                                    int(time.time()), 'operator', OPERATOR))
             return 200, {'name': name, 'fingerprint': actual}
+        case 'GET', ['api', 'member-requests']:
+            return 200, {'pending': [item.to_json() for item in registry.requests.pending()],
+                         'recent': [item.to_json() for item in registry.requests.recent()]}
+        case 'POST', ['api', 'member-requests', request_id, 'approve']:
+            name, code, expires_at = registry.approve_request(request_id, '營運端')
+            return 200, {'name': name, 'code': code, 'expires_at': expires_at}
+        case 'POST', ['api', 'member-requests', request_id, 'reject']:
+            registry.reject_request(request_id, '營運端', data.get('reason'))
+            return 200, {'id': request_id}
         case 'POST', ['api', 'people', name, 'invite']:
             seconds = FAMILY_INVITE_SECONDS if data.get('long') is True else INVITE_SECONDS
             code, expires_at = registry.devices.invite(name, seconds=seconds)
@@ -250,7 +260,7 @@ class OperatorConsole:
                     status, body = act(registry, method, parts, data, asker, operator_key)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
-                except (RegistryError, EnvelopeError, DeviceError) as error:
+                except (RegistryError, EnvelopeError, DeviceError, RequestError) as error:
                     status, body = 400, {'error': _plain(str(error))}
                 self._answer(status, body)
 

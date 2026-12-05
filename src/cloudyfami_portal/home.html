@@ -878,6 +878,33 @@ function renderBlock(card, qa, block) {
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
   else if (block.type === 'meta') card.append(el('div', { class: 'meta' }, block.text));
+  const row = CONTENT.has(block.type) ? actions(qa, block) : null;
+  if (row) card.lastElementChild.append(row);
+}
+// Under an answer: what the person can do with it. Sharing hands the question and the answer to the phone's own
+// share sheet (on an iPhone: Notes, Reminders, Messages), so this page needs to know none of those apps (the
+// user, 2026-12-06). Where the browser has no share sheet the text is copied.
+function blockText(block) {
+  if (block.type === 'answer') return String(block.text || '');
+  if (block.type === 'hca') return String((block.reply || {}).text || '');
+  const reply = block.reply || {};
+  return [...(Array.isArray(reply.facts) ? reply.facts : []).map((fact) => `・${fact.text || ''}（${fact.source || '來源不明'}）`),
+    String(reply.note || '')].filter(Boolean).join('\n');
+}
+function actions(qa, block) {
+  const text = [qa.prompt, blockText(block)].filter(Boolean).join('\n\n');
+  const sheet = typeof navigator.share === 'function';
+  if (!blockText(block) || !(sheet || (navigator.clipboard && navigator.clipboard.writeText))) return null;
+  const status = el('span', { class: 'muted' });
+  const share = el('button', { class: 'ghost', style: 'font-size:15px', onclick: async () => {
+    try {
+      if (sheet) await navigator.share({ text });
+      else { await navigator.clipboard.writeText(text); status.textContent = '已複製，可以貼到備忘錄。'; }
+    } catch (error) {
+      if (error.name !== 'AbortError') status.textContent = '沒有分享成功，請再試一次。';  // AbortError: the sheet was closed
+    }
+  } }, sheet ? '分享／存到備忘錄' : '複製');
+  return el('div', { class: 'row', style: 'margin-top:6px' }, share, status);
 }
 // Send `body` to `worker` and wait for its reply, counting the seconds in `state`. Returns the reply parsed as
 // JSON in `reply` (or as text in `raw`) with the id and time of the message it came in, or { failed: plain words }.

@@ -31,14 +31,19 @@ def summarize(client, *, advisor=None):
             row = {'call_id': directory.name, 'cost_usd': None, 'generation_id': None,
                    'cost_unknown': True, 'evidence_status': 'incomplete'}
             try:
-                intent = json.loads((directory / 'intent.json').read_text())
-                record = client._load(directory)
-                info = usage(record)
+                if hasattr(client, '_receipt'):  # Client：收據摘要有快取，不必每次重讀整個目錄
+                    receipt = client._receipt(directory)
+                    intent, info, dispatched_not = receipt['intent'], receipt['info'], receipt['not_dispatched']
+                    record = {'duplicate_generation_id': True} if receipt['duplicate'] else {}
+                else:
+                    intent = json.loads((directory / 'intent.json').read_text())
+                    record = client._load(directory)
+                    info, dispatched_not = usage(record), not_dispatched(record)
                 row.update({k: info[k] for k in ('generation_id', 'model', 'provider', 'cost_usd', 'cost_source')})
                 row['endpoint'] = intent['url']
                 local = info.get('execution_kind') == 'local'
                 identity = info.get('local_call_id') if local else info['generation_id']
-                if not_dispatched(record):
+                if dispatched_not:
                     identity = 'not-dispatched:' + directory.name
                 identity_key = ('local' if local else 'cloud', identity)
                 if local:

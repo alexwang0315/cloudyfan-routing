@@ -174,6 +174,10 @@ class Client(ReceiptStore):
         self._inflight, self._inflight_lock = set(), threading.Lock()
         # 單次生成請求的等待上限；高推理強度的長答可調高（盲測用 600 秒），避免送出後才逾時留下未知費用。
         self.chat_timeout_s = chat_timeout_s
+        # 收據摘要快取（MRC 平台算力服務延遲修正）：每次付費呼叫前要掃整個 calls 目錄好幾次（已花費、未結呼叫、
+        # 重複 generation），每次都重讀全部收據，收據越多越慢。收據檔寫出後不再改，所以記住解析結果，
+        # 目錄有新增檔案（核帳、重複標記等）就重讀；判斷結果與每次重讀相同（見 ``_receipt``）。
+        self._receipts, self._receipts_lock = {}, threading.Lock()
 
     def _original_record(self, directory):
         record = super()._load(directory)
@@ -210,6 +214,26 @@ class Client(ReceiptStore):
             record['rejection_fee_evidence'] = evidence
         return record
 
+    def _receipt(self, directory):
+        """一筆呼叫的收據摘要：``{'intent', 'info', 'not_dispatched', 'duplicate'}``。讀不到或不完整時丟出與
+        直接讀檔相同的例外（``OSError``／``ValueError``／``TypeError``）。
+
+        快取依目錄本身的修改時間：收據檔都用獨佔建立一次寫完（``_immutable``）、之後不改，核帳等補充證據是新增
+        檔案，新增檔案就會改到目錄的修改時間。讀失敗（例如還在進行中的呼叫沒有 response.json）不快取，每次重讀。"""
+        info = directory.stat()
+        signature = (info.st_ino, info.st_mtime_ns)
+        with self._receipts_lock:
+            cached = self._receipts.get(directory.name)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        intent = _read(directory / "intent.json")
+        record = self._load(directory)
+        value = {"intent": intent, "info": usage(record), "not_dispatched": not_dispatched(record),
+                 "duplicate": bool(record.get("duplicate_generation_id"))}
+        with self._receipts_lock:
+            self._receipts[directory.name] = (signature, value)
+        return value
+
     def _assert_resolved(self):
         seen = set()
         with self._inflight_lock:
@@ -220,22 +244,35 @@ class Client(ReceiptStore):
             if not (directory / "intent.json").exists() or not (directory / "response.json").exists():
                 raise UnresolvedCallsError("Incomplete call evidence blocks a new paid request: " + directory.name)
             try:
-                _read(directory / "intent.json")
-                record = self._load(directory)
-                info = usage(record)
+                receipt = self._receipt(directory)
             except (ValueError, TypeError, OSError):
                 raise UnresolvedCallsError("Unreadable call evidence blocks a new paid request") from None
-            if not_dispatched(record):
+            if receipt["not_dispatched"]:
                 continue
+            info = receipt["info"]
             gid = info["generation_id"]
             if (info["cost_unknown"] or not gid) and self.bounded_unknown is not None \
-                    and self.bounded_unknown(_read(directory / "intent.json")):
+                    and self.bounded_unknown(receipt["intent"]):
                 continue
             if info["cost_unknown"] or not gid:
                 raise UnresolvedCallsError("Unknown cost or generation identity blocks a new paid request: " + directory.name)
-            if gid in seen or record.get("duplicate_generation_id"):
+            if gid in seen or receipt["duplicate"]:
                 raise UnresolvedCallsError("Duplicate generation identity blocks a new paid request")
             seen.add(gid)
+
+    def _generation_seen(self, gid, directory):
+        """別的呼叫的收據是否已有同一個 generation id（重複計費防線）。讀不到的收據照舊丟出例外。"""
+        for path in (self.root / "calls").glob("*/response.json"):
+            if path.parent == directory:
+                continue
+            try:
+                receipt = self._receipt(path.parent)
+            except (ValueError, TypeError, OSError):
+                # 這裡只需要收據本身：意向檔有問題的目錄照舊只讀 response.json 判斷（讀不到照舊丟出例外）
+                receipt = {"info": usage(self._load(path.parent))}
+            if receipt["info"]["generation_id"] == gid:
+                return True
+        return False
 
     def call(self, cid, url, payload, *, before_post=None, dispatch=None):
         if url not in (CHAT, DECISIONS):
@@ -317,8 +354,7 @@ class Client(ReceiptStore):
             _immutable(directory / "response.json", record)
             gid = usage(record)["generation_id"]
             if gid:
-                duplicate = any(usage(self._load(p.parent))["generation_id"] == gid
-                                for p in (self.root / "calls").glob("*/response.json") if p.parent != directory)
+                duplicate = self._generation_seen(gid, directory)
                 if duplicate:
                     _immutable(directory / "duplicate-generation.json", {"generation_id": gid})
                     record["duplicate_generation_id"] = True
@@ -367,8 +403,7 @@ class Client(ReceiptStore):
             with self._lock():
                 _immutable(directory / "response.json", record)
                 gid = usage(record)["generation_id"]
-                if gid and any(usage(self._load(p.parent))["generation_id"] == gid
-                               for p in (self.root / "calls").glob("*/response.json") if p.parent != directory):
+                if gid and self._generation_seen(gid, directory):
                     _immutable(directory / "duplicate-generation.json", {"generation_id": gid})
                     record["duplicate_generation_id"] = True
             return record

@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from cloudyfan_jev.client import CHAT, Client
+from cloudyfan_jev.client import CHAT, Client, UnresolvedCallsError
 from cloudyfan_jev.ledger import summarize
 
 
@@ -39,3 +39,37 @@ def test_empty_ledger_cost_zero_without_network(tmp_path):
     with httpx.Client(transport=httpx.MockTransport(lambda _: pytest.fail('Unexpected request'))) as http:
         result = summarize(Client(http, 'mock-only', tmp_path))
     assert result['total_api_usd'] == '0' and result['calls'] == 0
+
+
+def test_cached_receipts_follow_new_evidence_files(tmp_path):
+    """收據摘要有快取（MRC 延遲修正）：同一目錄新增核帳收據後，帳本與「未結呼叫」防線要立刻看到新結果。"""
+    def handler(req):
+        if req.method == 'GET':
+            return httpx.Response(200, json={'data': {'id': 'gen-late', 'total_cost': .02, 'model': 'example/model'}})
+        return httpx.Response(200, json={'id': 'gen-late', 'model': 'example/model'})
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        api = Client(http, 'mock-only', tmp_path)
+        api.call('late', CHAT, {})
+        before = summarize(api)
+        assert before['unknown_calls'] == 1 and before['known_unique_cost_usd'] == '0'
+        with pytest.raises(UnresolvedCallsError):
+            api.call('next', CHAT, {})
+        api.reconcile('late')
+        after = summarize(api)
+        assert after['unknown_calls'] == 0 and after['known_unique_cost_usd'] == '0.02'
+        api.call('next', CHAT, {})  # 核帳後不再擋
+        assert summarize(api)['calls'] == 2
+
+
+def test_cached_receipts_skip_rereading_unchanged_calls(tmp_path, monkeypatch):
+    """沒變動的收據不重讀：第二次算帳本不開任何收據檔。"""
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+            'id': 'gen-one', 'usage': {'cost': .01}}))) as http:
+        api = Client(http, 'mock-only', tmp_path)
+        api.call('one', CHAT, {})
+        first = summarize(api)
+        import cloudyfan_jev.client as client_module
+        monkeypatch.setattr(client_module, '_read', lambda path: pytest.fail(f'reread {path}'))
+        monkeypatch.setattr(api, '_load', lambda directory: pytest.fail(f'reread {directory}'))
+        assert summarize(api) == first
+        api._assert_resolved()

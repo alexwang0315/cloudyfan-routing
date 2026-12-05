@@ -82,10 +82,13 @@ DEFAULT_ADMINS = ('營運', '家人')
 HOME_COST_BASIS = 'home_compute_no_charge'
 BLOCKED = 'blocked'  # _ask_cloud：額度預扣不過，沒有送出
 # 同時處理的題數（#130 後續）：主控台可改 1～MAX_CONCURRENT_LIMIT；機器負載（1 分鐘平均 ÷ CPU 數）超過
-# max_load_per_cpu 時一次只做一題，避免把 Mac 拖垮（12-03 負載 310 事故）。
+# max_load_per_cpu 時一次只做一題，只當失控時的最後防線（12-03 負載 310 事故）。
+# 12-06 改：門檻從每 CPU 4 提高到 16。MRC 同時處理的題目幾乎都在等廠商或代測算力端回覆（網路等待），
+# 自己幾乎不吃 CPU；負載高多半是同一台 Mac 上的開發測試造成的，這時降成一次一題不會讓機器變輕，
+# 只會讓家人的題目排隊（12-06 開發測試把負載推到 22～32 時，正式呼叫來回變成 75～203 秒）。
 DEFAULT_MAX_CONCURRENT = 3
 MAX_CONCURRENT_LIMIT = 8
-DEFAULT_MAX_LOAD_PER_CPU = 4.0  # 這台 Mac 平常 4 核心負載 5～10；12-03 事故是 310
+DEFAULT_MAX_LOAD_PER_CPU = 16.0  # 4 核心＝負載 64 才降速；12-03 事故是 310
 log = logging.getLogger(__name__)
 
 

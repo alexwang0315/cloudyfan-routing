@@ -1256,7 +1256,9 @@ def test_high_machine_load_drops_to_one_question_at_a_time(tmp_path, monkeypatch
     monkeypatch.setattr(portal_compute.os, 'cpu_count', lambda: 4)
     monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (3.0, 0, 0))
     assert service.slots() == 4
-    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (40.0, 0, 0))
+    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (32.0, 0, 0))
+    assert service.slots() == 4  # 開發測試把機器弄忙（12-06 負載 32）時照樣同時處理
+    monkeypatch.setattr(portal_compute.os, 'getloadavg', lambda: (310.0, 0, 0))
     assert service.slots() == 1
 
 

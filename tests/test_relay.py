@@ -117,3 +117,32 @@ def test_another_link_adapter_works_without_changing_the_relay(relay):
     link.acknowledge('基地-乙', packet)
     assert {item['link'] for item in relay.transmissions()} == {'fake'}
     assert relay.status(sent.message_id)['state'] == 'acked'
+
+
+def test_idle_long_polls_do_not_keep_waking_each_other(relay):
+    """A look that finds nothing must not wake the other waiting clients: each wake made them look too,
+    which woke the first again, and a few idle long polls kept the relay busy without end."""
+    import threading
+    wakes, notify_all = [], relay._changed.notify_all
+    relay._changed.notify_all = lambda: (wakes.append(1), notify_all())[1]
+    waiting = [threading.Thread(target=relay.claim, args=(name, 'test'), kwargs={'wait': 1.2})
+               for name in ('甲', '乙', '丙')]
+    for thread in waiting:
+        thread.start()
+    for thread in waiting:
+        thread.join()
+    assert wakes == []
+
+
+def test_a_long_poll_is_woken_by_a_message_and_a_sender_by_its_hand_out(relay):
+    import threading
+    import time
+    sent, got, started = Envelope.new('甲', '乙', '你好'), [], time.monotonic()
+    poll = threading.Thread(target=lambda: got.extend(relay.claim('乙', 'test', wait=5)))
+    poll.start()
+    time.sleep(0.2)
+    relay.submit(sent, 'test')
+    record = relay.status(sent.message_id, wait_for=State.DELIVERED, wait=5)
+    poll.join()
+    assert got == [sent] and record['state'] == 'delivered'
+    assert time.monotonic() - started < 2

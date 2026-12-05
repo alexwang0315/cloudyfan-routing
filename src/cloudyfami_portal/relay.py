@@ -171,11 +171,12 @@ class Relay:
             self._db.close()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, wakes=None):
         """Run one write transaction under the relay's lock.
 
         Listeners in `settle_listeners` hear about every message that reached a final state, after
-        the transaction commits.
+        the transaction commits. Everyone waiting in `claim` or `status` is woken afterwards, unless
+        `wakes` (called after the commit) says this transaction changed nothing they wait for.
         """
         with self._changed:
             self._db.execute('BEGIN IMMEDIATE')
@@ -187,7 +188,8 @@ class Relay:
                 raise
             self._db.execute('COMMIT')
             settled, self._settled = self._settled, []
-            self._changed.notify_all()
+            if wakes is None or wakes():
+                self._changed.notify_all()
             for message_id, state in settled:
                 for listener in self.settle_listeners:
                     listener(message_id, state)
@@ -228,8 +230,12 @@ class Relay:
         """
         deadline = time.monotonic() + wait
         while True:
-            with self.transaction():
-                self._sweep()
+            # A look that finds nothing wakes nobody. It used to: every waiting client's look woke all the
+            # others, whose looks woke it again, so a few idle long polls kept the relay at one full core
+            # and every real request waited behind them (production, 2026-12-06).
+            swept, rows = 0, []
+            with self.transaction(wakes=lambda: bool(swept or rows)):
+                swept = self._sweep()
                 now = self._clock()
                 self._touch(recipient, link)
                 rows = (self._due_to_device(recipient, device, now, limit, accept) if device is not None
@@ -429,8 +435,9 @@ class Relay:
         """Return a message's delivery record, optionally waiting until it reaches `wait_for`."""
         deadline = time.monotonic() + wait
         while True:
-            with self.transaction():
-                self._sweep()
+            swept = 0
+            with self.transaction(wakes=lambda: bool(swept)):
+                swept = self._sweep()
                 row = self._row(message_id)
                 if row is None:
                     raise NotFound(f'no message {message_id.hex()}')

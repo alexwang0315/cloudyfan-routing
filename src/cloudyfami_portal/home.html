@@ -888,8 +888,6 @@ async function sendAndWait(worker, body, state, { timeout = 900, onIds = null } 
   const answerId = await replyId(id, worker, me);
   if (onIds) onIds(id, answerId);
   const who = shownName(worker);
-  try { await api('POST', '/v1/messages', await sealedEnvelope(id, me, worker, 'text', encoder.encode(body))); }
-  catch (error) { return { failed: plain(error, who), id }; }
   const started = Date.now();
   let stage = `交給${who}…`;
   const ticker = setInterval(async () => {
@@ -905,11 +903,14 @@ async function sendAndWait(worker, body, state, { timeout = 900, onIds = null } 
     } catch (_) { /* keep the last stage */ }
   }, 1000);
   let answer;
-  try { answer = await waitForAnswer(me, worker, answerId, timeout); }
-  catch (error) { answer = { error }; }
+  try {
+    // The seconds count from the tap, while the question is still on its way to the platform too.
+    await api('POST', '/v1/messages', await sealedEnvelope(id, me, worker, 'text', encoder.encode(body)));
+    answer = await waitForAnswer(me, worker, answerId, timeout);
+  } catch (error) { answer = { error }; }
   finally { clearInterval(ticker); }
   if (!answer) return { failed: `等了 ${Math.round(timeout / 60)} 分鐘還沒有回答。回答之後到了，會出現在這一頁。`, id };
-  if (answer.error) return { failed: plain(answer.error), id };
+  if (answer.error) return { failed: plain(answer.error, who), id };
   if (answer.refused) return { failed: '收到一個打不開的回答，請再問一次。', id };
   confirmedByOthers();
   const ack = () => acknowledge(me, answer.message.id).catch(() => {});

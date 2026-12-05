@@ -36,6 +36,8 @@ button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 10px
   background: var(--accent); color: var(--accent-ink); cursor: pointer; }
 button.ghost { background: transparent; color: var(--accent); }
 button.quiet { background: transparent; border-color: transparent; color: var(--muted); font-size: 14px; }
+button.thumb { background: transparent; border-color: var(--muted); color: var(--ink); font-size: 15px; }
+button.thumb[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 button:disabled { opacity: .5; cursor: default; }
 input[type=checkbox] { width: 22px; height: 22px; }
 .check { display: flex; gap: 10px; align-items: center; color: var(--ink); min-height: 44px; margin: 6px 0 0; }
@@ -817,8 +819,8 @@ function askCard(prompt, label = '', entry = null, more = {}) {
   // A card the person cleared keeps nothing more: a question still waiting then would come back after a reload.
   handle.keep = () => handle.gone ? Promise.resolve() : keepEntry(qa);
   // The line saying what is still coming stays under everything that has come.
-  const add = (block) => { qa.blocks.push(block); renderBlock(card, qa, block); if (state.isConnected) card.append(state); return handle.keep(); };
-  for (const block of qa.blocks) renderBlock(card, qa, block);
+  const add = (block) => { qa.blocks.push(block); renderBlock(card, qa, block, handle.keep); if (state.isConnected) card.append(state); return handle.keep(); };
+  for (const block of qa.blocks) renderBlock(card, qa, block, handle.keep);
   // One message from HCA (`id`, sent at `at`), or what this page concluded itself: shown, once, and the card goes
   // on waiting only if `reading.open` says more is coming. True if it put something new in front of the person.
   handle.take = async (reading, id = '', at = 0) => {
@@ -835,7 +837,7 @@ function askCard(prompt, label = '', entry = null, more = {}) {
       for (const other of asked) if (other !== handle && other.qa.to === qa.to && other.qa.open === 'working') other.take(GAVE_UP);
     }
     const content = !!reading.block && CONTENT.has(reading.block.type);
-    if (reading.block) await add(reading.block); else await handle.keep();
+    if (reading.block) await add(content && id ? { ...reading.block, msg: id } : reading.block); else await handle.keep();
     if (content) bump('ask');
     if (qa.open) { card.append(state); showOpen(handle); return content; }
     state.remove();
@@ -872,18 +874,19 @@ function dropCards() {
   unread.messages = unread.ask = 0;
   showUnread();
 }
-function renderBlock(card, qa, block) {
+function renderBlock(card, qa, block, keep = () => keepEntry(qa)) {
   if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text)));
   else if (block.type === 'facts') card.append(factsBlock(block.reply));
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
   else if (block.type === 'meta') card.append(el('div', { class: 'meta' }, block.text));
-  const row = CONTENT.has(block.type) ? actions(qa, block) : null;
+  const row = CONTENT.has(block.type) ? actions(qa, block, keep) : null;
   if (row) card.lastElementChild.append(row);
 }
-// Under an answer: what the person can do with it. Sharing hands the question and the answer to the phone's own
-// share sheet (on an iPhone: Notes, Reminders, Messages), so this page needs to know none of those apps (the
-// user, 2026-12-06). Where the browser has no share sheet the text is copied.
+// Under an answer: what the person can do with it, agreeing with it and sharing it.
+// Sharing hands the question and the answer to the phone's own share sheet (on an iPhone: Notes, Reminders,
+// Messages), so this page needs to know none of those apps (the user, 2026-12-06). Where the browser has no share
+// sheet the text is copied.
 function blockText(block) {
   if (block.type === 'answer') return String(block.text || '');
   if (block.type === 'hca') return String((block.reply || {}).text || '');
@@ -891,20 +894,54 @@ function blockText(block) {
   return [...(Array.isArray(reply.facts) ? reply.facts : []).map((fact) => `・${fact.text || ''}（${fact.source || '來源不明'}）`),
     String(reply.note || '')].filter(Boolean).join('\n');
 }
-function actions(qa, block) {
+function actions(qa, block, keep) {
+  const status = el('span', { class: 'muted' });
+  const buttons = [];
+  if (block.msg && !NOT_AN_ANSWER.test(block.text || '')) buttons.push(thumb(qa, block, keep, status));
   const text = [qa.prompt, blockText(block)].filter(Boolean).join('\n\n');
   const sheet = typeof navigator.share === 'function';
-  if (!blockText(block) || !(sheet || (navigator.clipboard && navigator.clipboard.writeText))) return null;
-  const status = el('span', { class: 'muted' });
-  const share = el('button', { class: 'ghost', style: 'font-size:15px', onclick: async () => {
+  if (blockText(block) && (sheet || (navigator.clipboard && navigator.clipboard.writeText))) {
+    buttons.push(el('button', { class: 'ghost', style: 'font-size:15px', onclick: async () => {
+      try {
+        if (sheet) await navigator.share({ text });
+        else { await navigator.clipboard.writeText(text); status.textContent = '已複製，可以貼到備忘錄。'; }
+      } catch (error) {
+        if (error.name !== 'AbortError') status.textContent = sheet ? '沒有分享成功，請再試一次。' : '沒有複製成功，請再試一次。';  // AbortError: the sheet was closed
+      }
+    } }, sheet ? '分享／存到備忘錄' : '複製'));
+  }
+  return buttons.length ? el('div', { class: 'row', style: 'margin-top:6px' }, ...buttons, status) : null;
+}
+// A thumbs-up under an answer (the user, 2026-12-06): the person agrees with it. It is kept on this phone with the
+// answer (`block.up`) and told to the HCA that sent the answer, which keeps it with its history:
+//   {"type": "cloudyfami.hca.feedback", "v": 1, "reply": the answer's message id, "request": the question's
+//    message id, when this phone asked it, "value": "up" | "none"}
+// The last one for a reply stands. HCA sends nothing back. An HCA from before this type takes it for something
+// said to it (hca-agent/0.1 answers any JSON it does not know), so this page goes live only after HCA knows it.
+// What only says a turn failed is not an answer to agree with (hca-agent: TRY_AGAIN, NOT_FINISHED, TOOK_TOO_LONG).
+const NOT_AN_ANSWER = /請再問一次。$/;
+function thumb(qa, block, keep, status) {
+  const button = el('button', { class: 'thumb', 'aria-label': '贊同這個回答' });
+  const show = () => {
+    button.setAttribute('aria-pressed', String(!!block.up));
+    button.textContent = block.up ? '👍 已贊同' : '👍';
+  };
+  button.addEventListener('click', async () => {
+    const up = !block.up;
+    const body = { type: 'cloudyfami.hca.feedback', v: 1, reply: block.msg, value: up ? 'up' : 'none' };
+    if (qa.request) body.request = qa.request;
+    button.disabled = true;
     try {
-      if (sheet) await navigator.share({ text });
-      else { await navigator.clipboard.writeText(text); status.textContent = '已複製，可以貼到備忘錄。'; }
-    } catch (error) {
-      if (error.name !== 'AbortError') status.textContent = sheet ? '沒有分享成功，請再試一次。' : '沒有複製成功，請再試一次。';  // AbortError: the sheet was closed
-    }
-  } }, sheet ? '分享／存到備忘錄' : '複製');
-  return el('div', { class: 'row', style: 'margin-top:6px' }, share, status);
+      await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, qa.to, 'text', encoder.encode(JSON.stringify(body))));
+      block.up = up;
+      status.textContent = '';
+      keep();
+    } catch (error) { status.textContent = '沒有送出，請再按一次。'; }
+    button.disabled = false;
+    show();
+  });
+  show();
+  return button;
 }
 // Send `body` to `worker` and wait for its reply, counting the seconds in `state`. Returns the reply parsed as
 // JSON in `reply` (or as text in `raw`) with the id and time of the message it came in, or { failed: plain words }.

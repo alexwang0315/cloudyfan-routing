@@ -901,7 +901,7 @@ function actions(qa, block) {
       if (sheet) await navigator.share({ text });
       else { await navigator.clipboard.writeText(text); status.textContent = '已複製，可以貼到備忘錄。'; }
     } catch (error) {
-      if (error.name !== 'AbortError') status.textContent = '沒有分享成功，請再試一次。';  // AbortError: the sheet was closed
+      if (error.name !== 'AbortError') status.textContent = sheet ? '沒有分享成功，請再試一次。' : '沒有複製成功，請再試一次。';  // AbortError: the sheet was closed
     }
   } }, sheet ? '分享／存到備忘錄' : '複製');
   return el('div', { class: 'row', style: 'margin-top:6px' }, share, status);

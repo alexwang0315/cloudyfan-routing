@@ -6,13 +6,17 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Cloudyfami</title>
 <style>
+/* Every colour that carries words reads at 4.5:1 or better on what it sits on, in light and in dark
+   (tests/test_home_look.py checks each pair): --tone-ink is the words on a --bad, --warn or --ok ground. */
 :root {
   --bg: #f6f7f9; --card: #ffffff; --ink: #1d2430; --muted: #5f6b7a; --line: #dde2e8;
-  --accent: #2f6fdb; --accent-ink: #ffffff; --ok: #1f8a4c; --warn: #9a5c00; --bad: #c23934; --mine: #e7efff;
+  --accent: #2a66cf; --accent-ink: #ffffff; --ok: #1a7a43; --warn: #8f5500; --bad: #b8322d; --mine: #e7efff;
+  --tone-ink: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #12161c; --card: #1b2028; --ink: #e6e9ee; --muted: #9aa5b3; --line: #2c333d;
-    --accent: #6b9cf0; --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f07070; --mine: #213252; }
+    --accent: #6b9cf0; --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f28080; --mine: #213252;
+    --tone-ink: #0d1117; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -23,8 +27,8 @@ header { position: sticky; top: 0; z-index: 2; background: var(--card); border-b
 header h1 { margin: 0; font-size: 18px; }
 #who { color: var(--muted); font-size: 14px; }
 #banner { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 10px 16px; font-size: 15px; }
-#banner.bad { background: var(--bad); color: #fff; } #banner.warn { background: var(--warn); color: #fff; }
-#banner.ok { background: var(--ok); color: #fff; }
+#banner.bad { background: var(--bad); color: var(--tone-ink); } #banner.warn { background: var(--warn); color: var(--tone-ink); }
+#banner.ok { background: var(--ok); color: var(--tone-ink); }
 main { max-width: 640px; margin: 0 auto; padding: 12px 16px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
 h2 { margin: 0 0 8px; font-size: 17px; }
@@ -72,7 +76,7 @@ nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 3; display: flex; 
   border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 nav button { flex: 1; border: 0; border-radius: 0; background: transparent; color: var(--muted); min-height: 60px; font-size: 15px; }
 nav button.on { color: var(--accent); font-weight: 600; }
-nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--bad); color: #fff; font-size: 12px; margin-left: 4px; }
+nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--bad); color: var(--tone-ink); font-size: 12px; margin-left: 4px; }
 [hidden] { display: none !important; }
 </style>
 </head>

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -176,7 +177,7 @@ class Client(ReceiptStore):
         self.chat_timeout_s = chat_timeout_s
         # 收據摘要快取（MRC 平台算力服務延遲修正）：每次付費呼叫前要掃整個 calls 目錄好幾次（已花費、未結呼叫、
         # 重複 generation），每次都重讀全部收據，收據越多越慢。收據檔寫出後不再改，所以記住解析結果，
-        # 目錄有新增檔案（核帳、重複標記等）就重讀；判斷結果與每次重讀相同（見 ``_receipt``）。
+        # 目錄裡有檔案新增或變動就重讀；判斷結果與每次重讀相同（見 ``_receipt``）。
         self._receipts, self._receipts_lock = {}, threading.Lock()
 
     def _original_record(self, directory):
@@ -218,10 +219,10 @@ class Client(ReceiptStore):
         """一筆呼叫的收據摘要：``{'intent', 'info', 'not_dispatched', 'duplicate'}``。讀不到或不完整時丟出與
         直接讀檔相同的例外（``OSError``／``ValueError``／``TypeError``）。
 
-        快取依目錄本身的修改時間：收據檔都用獨佔建立一次寫完（``_immutable``）、之後不改，核帳等補充證據是新增
-        檔案，新增檔案就會改到目錄的修改時間。讀失敗（例如還在進行中的呼叫沒有 response.json）不快取，每次重讀。"""
-        info = directory.stat()
-        signature = (info.st_ino, info.st_mtime_ns)
+        快取依目錄裡每個檔案的名稱、大小、修改時間：新增核帳等補充證據、或檔案被原地改寫（例如有人竄改
+        response.json），簽章都會變而重讀，不會沿用舊判斷。讀失敗（例如還在進行中的呼叫）不快取，每次重讀。"""
+        signature = frozenset((entry.name, info.st_ino, info.st_size, info.st_mtime_ns)
+                              for entry in os.scandir(directory) for info in (entry.stat(),))
         with self._receipts_lock:
             cached = self._receipts.get(directory.name)
         if cached is not None and cached[0] == signature:

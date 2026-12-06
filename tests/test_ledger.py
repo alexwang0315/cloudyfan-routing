@@ -73,3 +73,20 @@ def test_cached_receipts_skip_rereading_unchanged_calls(tmp_path, monkeypatch):
         monkeypatch.setattr(api, '_load', lambda directory: pytest.fail(f'reread {directory}'))
         assert summarize(api) == first
         api._assert_resolved()
+
+
+def test_rewritten_receipt_in_place_is_reread(tmp_path):
+    """原地改寫 response.json（目錄修改時間不變）後，帳本不可沿用快取裡的舊結果。"""
+    import json, os
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+            'id': 'gen-one', 'usage': {'cost': .01}}))) as http:
+        api = Client(http, 'mock-only', tmp_path)
+        api.call('one', CHAT, {})
+        assert summarize(api)['known_unique_cost_usd'] == '0.01'
+        path = tmp_path / 'calls/one/response.json'
+        directory_time = os.stat(path.parent).st_mtime_ns
+        record = json.loads(path.read_text())
+        record['raw'] = json.dumps({'id': 'gen-one', 'usage': {'cost': .03}})
+        path.chmod(0o600); path.write_text(json.dumps(record))
+        os.utime(path.parent, ns=(directory_time, directory_time))
+        assert summarize(api)['known_unique_cost_usd'] == '0.03'

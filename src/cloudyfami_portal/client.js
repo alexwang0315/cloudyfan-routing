@@ -636,14 +636,17 @@ const REFUSED = {
   401: '平台不認得這個憑證：沒填、填錯、已換新或已停用',
   403: '這個身分沒有權限做這件事',
 };
-async function api(method, url, body) {
-  const options = { method, headers: {} };
+async function api(method, url, body, signal = undefined) {
+  const options = { method, headers: {}, signal };
   if (myToken()) options.headers.Authorization = `Bearer ${myToken()}`;
   if (body instanceof Uint8Array) { options.body = body; options.headers['Content-Type'] = 'application/octet-stream'; }
   else if (body !== undefined) { options.body = JSON.stringify(body); options.headers['Content-Type'] = 'application/json'; }
   let response;
   try { response = await fetch(PLATFORM + url, options); }
-  catch (error) { setConnection(false); throw new Error('連不上平台'); }
+  catch (error) {
+    if (signal && signal.aborted) throw Object.assign(new Error('這個頁面不收了'), { cut: true });
+    setConnection(false); throw new Error('連不上平台');
+  }
   setConnection(true);
   if (!response.ok) {
     let data = {};
@@ -665,6 +668,34 @@ async function api(method, url, body) {
   return type.includes('json') ? response.json() : new Uint8Array(await response.arrayBuffer());
 }
 
+// ---- collecting this person's messages ----
+// Every long poll of the inbox goes through `pollInbox`. The platform counts a message handed out as delivered
+// and hands it out again only after its ack timeout (60 s), so a page that takes a message and never reads it
+// holds it back from every other page of the same person for that long: an iPhone freezes a page left in the
+// background, and on 2026-12-07 such a page took HCA's answer while the page asking waited 73 s more. A page
+// may therefore hold its polls while it is out of sight: `holdInbox()` cuts the poll in flight (the platform
+// sees the connection go and hands at once again what it had just given it) and holds the next ones until
+// `resumeInbox()`. `PAGE` names this page in the requests, so the platform's access log can tell pages apart.
+const PAGE = randomId().slice(0, 8);
+let inboxCut = new AbortController();
+let inboxHeld = null;
+let releaseInbox = () => {};
+function holdInbox() {
+  if (inboxHeld) return;
+  inboxHeld = new Promise((resolve) => { releaseInbox = resolve; });
+  inboxCut.abort();
+  inboxCut = new AbortController();
+}
+function resumeInbox() {
+  if (!inboxHeld) return;
+  inboxHeld = null;
+  releaseInbox();
+}
+async function pollInbox(name, query) {
+  while (inboxHeld) await inboxHeld;
+  return api('GET', `/v1/inbox/${path(name)}?${query}&page=${PAGE}`, undefined, inboxCut.signal);
+}
+
 // ---- waiting for a compute worker's reply (docs/compute.md) ----
 // reply id -> { worker, resolve }; the inbox loop may pick the reply up first. Anyone who learns the
 // question's id can derive the reply id, so only a reply whose sender is the worker settles it.
@@ -684,7 +715,7 @@ async function waitForAnswer(name, worker, replyId, timeout = ASK_TIMEOUT) {
   const poll = (async () => {
     while (pendingAnswers.has(replyId) && Date.now() < deadline) {
       try {
-        const data = await api('GET', `/v1/inbox/${path(name)}?wait=20&only=${replyId}`);
+        const data = await pollInbox(name, `wait=20&only=${replyId}`);
         if (data.messages.length) {
           const incoming = await openIncoming(name, data.messages[0]);
           if (settleAnswer(incoming)) return;
@@ -692,7 +723,7 @@ async function waitForAnswer(name, worker, replyId, timeout = ASK_TIMEOUT) {
         }
       } catch (error) {
         if (error.status === 401 || error.status === 403) { pendingAnswers.delete(replyId); throw error; }
-        await sleep(3000);
+        if (!error.cut) await sleep(3000);
       }
     }
   })();
@@ -764,6 +795,6 @@ function remember(name, id) {
   try { localStorage.setItem(`cloudyfami-acked${STORE}/${name}`, JSON.stringify(ids)); } catch (_) {}
 }
 async function acknowledge(name, id) {
-  await api('POST', `/v1/inbox/${path(name)}/${id}/ack`, {});
+  await api('POST', `/v1/inbox/${path(name)}/${id}/ack?page=${PAGE}`, {});
   remember(name, id);
 }

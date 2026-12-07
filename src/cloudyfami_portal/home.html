@@ -955,8 +955,45 @@ function takeLook(message) {
     banner(`${called || '家人'}請${HCA} 改了家裡的畫面：${changes.join('；')}。想改回來，跟${HCA} 說一聲。`, 'ok', 15000);
   }
 }
+// ---- pages of one person in one browser ----
+// Pages in one browser share its records but not what the platform hands out: an answer one page waits for may
+// be taken by another page in sight too (two windows on a computer). Each page lists the answers it waits for,
+// and a page that takes one of them passes it, unread and not acknowledged, to the page that waits. A page out
+// of sight lists none, as it may be frozen; then what comes is read where it lands.
+const WAITING = () => `cloudyfami-waiting${STORE}/${me}`;
+const WAIT_LISTED = 60000;     // how long a listing holds unless renewed (WAIT_RENEW): a page closed takes it along
+const WAIT_RENEW = 20000;
+const waits = new Set();       // the ids of the answers this page waits for
+const pages = typeof BroadcastChannel === 'function' ? new BroadcastChannel(`cloudyfami-pages${STORE}`) : null;
+function waitingList() {
+  try { const list = JSON.parse(localStorage.getItem(WAITING()) || '{}'); return list && typeof list === 'object' ? list : {}; }
+  catch (_) { return {}; }
+}
+function listWaits(gone = false) {
+  if (!me) return;
+  const list = waitingList();
+  const now = Date.now();
+  for (const [id, entry] of Object.entries(list)) if (!entry || entry.page === PAGE || !(entry.until > now)) delete list[id];
+  if (!gone && document.visibilityState === 'visible') for (const id of waits) list[id] = { page: PAGE, until: now + WAIT_LISTED };
+  try { localStorage.setItem(WAITING(), JSON.stringify(list)); } catch (_) { /* the other pages read it as they come */ }
+}
+function passedOn(message) {
+  if (!pages || pendingAnswers.has(message.id)) return false;
+  const entry = waitingList()[message.id];
+  if (!entry || entry.page === PAGE || !(entry.until > Date.now())) return false;
+  pages.postMessage({ to: entry.page, me, message });
+  return true;
+}
+if (pages) pages.onmessage = async ({ data }) => {
+  if (!data || data.to !== PAGE || data.me !== me || !token) return;
+  try {
+    if (!settleAnswer(await openIncoming(me, data.message))) await handle(data.message);
+  } catch (_) { /* not acknowledged: the platform hands it out again */ }
+};
+setInterval(() => { if (waits.size) listWaits(); }, WAIT_RENEW);
 async function handle(message) {
   if (message.kind === 'receipt') { await acknowledge(me, message.id); return; }
+  if (passedOn(message)) return;
   if (pendingAnswers.get(message.id)?.worker !== message.sender) {
     if (ackedSet(me).has(message.id)) { await acknowledge(me, message.id); return; }  // its receipt was lost
     const shown = cards.get(message.id);
@@ -1064,12 +1101,12 @@ async function receive() {
   while (mine === receiving && token) {
     try {
       await publishedIdentity(me);
-      const data = await api('GET', `/v1/inbox/${path(me)}?wait=20&limit=10`);
+      const data = await pollInbox(me, 'wait=20&limit=10');
       for (const message of data.messages) await handle(message);
       if (data.messages.length < 10) closeStale();
     } catch (error) {
       if (error.status === 401 || error.status === 403) { signOut(plain(error)); return; }
-      await sleep(3000);
+      if (!error.cut) await sleep(3000);
     }
   }
 }
@@ -1264,15 +1301,19 @@ async function sendAndWait(worker, body, state, { timeout = 900, onIds = null } 
       if (record.state === 'queued') stage = seconds >= 15 ? `${who} 還沒拿到，可能正在回答別的問題或沒有開機；拿到後就會回答` : `交給${who}…`;
       else if (record.state === 'delivered') stage = seconds >= 240 ? `${who} 還在處理，比平常久；回答到了會出現在這裡`
         : `${who} 收到了，正在處理，通常要 1～2 分鐘`;
+      // HCA acknowledges a question once its answer is out: the answer is on its way to this page.
+      else if (record.state === 'acked') stage = `${who} 已經回答，正在取回`;
     } catch (_) { /* keep the last stage */ }
   }, 1000);
   let answer;
+  waits.add(answerId);
+  listWaits();
   try {
     // The seconds count from the tap, while the question is still on its way to the platform too.
     await api('POST', '/v1/messages', await sealedEnvelope(id, me, worker, 'text', encoder.encode(body)));
     answer = await waitForAnswer(me, worker, answerId, timeout);
   } catch (error) { answer = { error }; }
-  finally { clearInterval(ticker); }
+  finally { clearInterval(ticker); waits.delete(answerId); listWaits(); }
   if (!answer) return { failed: `等了 ${Math.round(timeout / 60)} 分鐘還沒有回答。回答之後到了，會出現在這一頁。`, id };
   if (answer.error) return { failed: plain(answer.error, who), id };
   if (answer.refused) return { failed: '收到一個打不開的回答，請再問一次。', id };
@@ -2092,10 +2133,19 @@ $('#forget').addEventListener('click', async () => {
 });
 $('#logout').addEventListener('click', () => { if (confirm('登出這支手機？')) signOut(); });
 for (const button of document.querySelectorAll('nav button')) button.addEventListener('click', () => show(button.dataset.go));
+// Out of sight this page takes nothing from the inbox: an iPhone freezes it there, and what a frozen page takes
+// waits a minute for the platform to hand it out again (2026-12-07). In sight again, it collects what came.
+function inSight() {
+  if (document.visibilityState === 'visible') { listWaits(); resumeInbox(); } else { holdInbox(); listWaits(); }
+}
+inSight();
 document.addEventListener('visibilitychange', () => {
   seen();
+  inSight();
   if (document.visibilityState === 'visible' && token) { applyLook(); loadPeople().catch(() => {}).then(lookDue); }
 });
+window.addEventListener('pagehide', () => { holdInbox(); listWaits(true); });
+window.addEventListener('pageshow', inSight);
 $('#lookOff').addEventListener('change', () => { keepLookOff($('#lookOff').checked); applyLook(); });
 let lookAsked = 0;
 $('#lookAgain').addEventListener('click', async () => {

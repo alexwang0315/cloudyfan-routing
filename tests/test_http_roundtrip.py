@@ -191,4 +191,6 @@ def test_a_message_handed_to_a_connection_already_gone_is_due_again_at_once(port
     started = time.monotonic()
     received = bob.receive(wait=3)
     assert received == [sent] and time.monotonic() - started < 2
-    assert alice.status(sent.id)['attempts'] == 2  # the lost hand-out still counts
+    # The hand-out on the dead connection reached no one, so it does not use up one of the message's attempts
+    # (2026-12-07: pages cutting their polls used three of five on one answer); its time to live still ends it.
+    assert alice.status(sent.id)['attempts'] == 1

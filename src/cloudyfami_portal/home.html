@@ -18,6 +18,19 @@
     --accent: #6b9cf0; --accent-ink: #0d1117; --ok: #4cc283; --warn: #e0a040; --bad: #f28080; --mine: #213252;
     --tone-ink: #0d1117; }
 }
+/* A household's look (ADR 0047): its HCA picks a theme by name and this page knows only the ones here. A theme is
+   colours for light and for dark, a mark beside the name and a greeting (THEMES in the script); nothing moves,
+   nothing changes size, nothing is animated. In a red theme what went wrong is purple, so it is not the buttons' red. */
+:root[data-theme=lunar-new-year] {
+  --bg: #fbf4ec; --card: #fffdfa; --ink: #2a1c18; --muted: #6b574f; --line: #ead8c6;
+  --accent: #b3261e; --accent-ink: #ffffff; --ok: #1a7a43; --warn: #8f5500; --bad: #8c1d6b; --mine: #fdebe6;
+  --tone-ink: #ffffff; --head: #a81f18; --head-ink: #fff6e0; --trim: #c9962c; --mark: "春";
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme=lunar-new-year] { --bg: #17100e; --card: #221816; --ink: #f2e9e3; --muted: #bda89e; --line: #3b2a25;
+    --accent: #ff8f78; --accent-ink: #2a0d08; --ok: #4cc283; --warn: #e0a040; --bad: #f08ad0; --mine: #3a1c17;
+    --tone-ink: #2a0d08; --head: #7a1712; --head-ink: #ffe9b8; --trim: #d9a441; }
+}
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
   font: 16px/1.5 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
@@ -26,6 +39,15 @@ header { position: sticky; top: 0; z-index: 2; background: var(--card); border-b
   padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 header h1 { margin: 0; font-size: 18px; }
 #who { color: var(--muted); font-size: 14px; }
+:root[data-theme] header { background: var(--head); border-bottom: 2px solid var(--trim); }
+:root[data-theme] header h1, :root[data-theme] #who { color: var(--head-ink); }
+:root[data-theme] header h1::before { content: var(--mark); display: inline-block; width: 26px; height: 26px; line-height: 24px;
+  margin-right: 8px; text-align: center; font-size: 16px; font-weight: 400; border: 1px solid var(--trim); border-radius: 6px;
+  vertical-align: 1px; }
+#greet { margin: 0 0 12px; padding: 10px 12px; text-align: center; font-size: 17px; font-weight: 600; color: var(--accent);
+  background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--trim, var(--line)); border-radius: 12px; }
+#more { margin: 14px 0 0; text-align: center; color: var(--muted); font-size: 14px; }
+#more button { text-decoration: underline; }
 #banner { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 10px 16px; font-size: 15px; }
 #banner.bad { background: var(--bad); color: var(--tone-ink); } #banner.warn { background: var(--warn); color: var(--tone-ink); }
 #banner.ok { background: var(--ok); color: var(--tone-ink); }
@@ -149,15 +171,18 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
     </div>
 
     <div data-tab="ask">
+      <p id="greet" hidden></p>
       <section>
         <h2>問問題</h2>
         <p id="whoHint" class="muted" style="margin:6px 0 0">家裡的 HCA 會回答你。它認得這個家：可以查家裡發生過的事、上網查資料或幫你辦事；要送出、購買這類有後果的事，會先問你。通常要 1～2 分鐘。</p>
+        <div id="quick" class="row" hidden></div>
         <label for="question">問題</label>
         <textarea id="question" placeholder="例如：備用鑰匙上次收在哪裡？這週末適合去陽明山嗎？"></textarea>
         <div class="row"><button id="askGo">問</button></div>
         <div id="askNote" class="note"></div>
       </section>
       <div id="answers" class="list"></div>
+      <p id="more" hidden></p>
     </div>
 
     <div data-tab="family" hidden>
@@ -244,6 +269,14 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <label class="check" id="vouchRow" hidden><input type="checkbox" id="trustVouch"> 他換了手機，我是當面看著他的新手機核對的，也替他向其他家人擔保</label>
         <div class="row"><button id="trustGo">確認</button></div>
         <div id="trustNote" class="note"></div>
+      </section>
+      <section>
+        <h2>家裡的畫面</h2>
+        <p class="muted" style="margin:0">這個家的畫面可以請家裡的 HCA 改，例如在「問問題」跟它說「畫面只留問問題和訊息」或「換成過年的樣子」。改了之後全家的手機一起換；字的大小是每個人各自的。</p>
+        <p id="lookNow" style="margin:8px 0 0"></p>
+        <label class="check"><input type="checkbox" id="lookOff"> 這支手機不套用家裡的畫面</label>
+        <div class="row"><button id="lookAgain" class="ghost">重新讀取家裡的畫面</button></div>
+        <div id="lookNote" class="note"></div>
       </section>
       <section>
         <h2>這支手機上的紀錄</h2>
@@ -368,6 +401,7 @@ const shownName = (name) => !name ? name : name === asking ? 'Cloudyfami'
   : name === helpers.assistant || name === helpers.record ? HCA : name;
 async function loadPeople() {
   const listing = await api('GET', `/v1/contacts/${path(me)}`);
+  askedMe = listing.asked_me.length;
   const services = listing.contacts.filter((item) => item.reason === 'service').map((item) => item.name);
   asking = services.includes('mrc') ? 'mrc' : services[0] || '';
   // Compute workers only answer questions (docs/compute.md names them `<base>-compute`); a plain message to one
@@ -392,6 +426,7 @@ async function loadPeople() {
   options($('#trustWho'), people.map((item) => item.name).concat(helpers.record ? [helpers.record] : []));
   for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
   if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
+  showNav();
   const RELATION = { phase_one_open: '全開', same_household: '同一戶', same_family: '同一家族', bonded: '連起來的家族',
     mutual: '已互相加入', research: '研究用' };
   $('#people').replaceChildren(
@@ -664,6 +699,7 @@ function showUnread() {
   for (const [tab, count] of Object.entries(unread)) { $(DOTS[tab]).textContent = String(count); $(DOTS[tab]).hidden = !count; }
   const total = unread.messages + unread.ask;
   document.title = total ? `(${total}) Cloudyfami` : 'Cloudyfami';
+  showNav();
 }
 function bump(tab = 'messages') {
   if (looking(tab)) return;
@@ -673,6 +709,200 @@ function bump(tab = 'messages') {
 function seen() {
   for (const tab of Object.keys(unread)) if (looking(tab)) unread[tab] = 0;
   showUnread();
+}
+
+// ---- the household's look (ADR 0047, the settings layer) ----
+// A family member tells HCA how this household's page should look, and HCA sends every member's phone the whole of
+// it: {"type": "cloudyfami.hca.settings", "v": 1, "rev": n, "at": seconds, "by": who asked, "settings": {...}}.
+// It is data, never code: this page takes only the values listed here and shows the words in it as plain text, and
+// what it does not know it leaves at the plain look. The phone keeps the last one, so the look holds with HCA away,
+// and tells HCA which it has: {"type": "cloudyfami.hca.settings.have", "v": 1, "rev": n | 0, "catalog": CATALOG,
+// "ignored": [the fields it could not use]}; HCA answers with the settings when `rev` is not its own, and sends
+// changes only to phones that have said this. An HCA from before these types takes `have` for something said to
+// it, so this page goes live only after HCA knows it.
+const CATALOG = 1;
+const TABS = { ask: '問問題', messages: '訊息', family: '家人', device: '我的手機' };
+// A theme's greeting never says a home is safe or well: on this page that would read as HCA reporting on the home.
+const THEMES = { 'lunar-new-year': { name: '過年', greet: { before: '快過年了，祝新年快樂', after: '新年快樂，闔家團圓' } } };
+const TEXT_SIZES = { normal: { name: '一般', zoom: 1 }, large: { name: '大', zoom: 1.15 }, xlarge: { name: '特大', zoom: 1.3 } };
+const QUICK = { max: 6, label: 12, ask: 100 };
+const EXAMPLES = { max: 3, text: 30 };
+const PLAIN = Object.freeze({ tabs: Object.keys(TABS), theme: null, size: 'normal', quick: [], examples: [], ignored: [] });
+const listed = (table, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(table, key);
+const seconds = (value) => Number.isFinite(value) && value > 0 ? value : 0;
+// Words from a setting: one line of plain text without control or direction marks, at most `max` characters.
+const words = (value, max) => typeof value !== 'string' ? ''
+  : [...value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, max).join('');
+// What this page makes of `settings`: every field at its plain value unless it holds a value this page lists.
+function readLook(settings) {
+  const look = { ...PLAIN, ignored: [] };
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return look;
+  for (const [field, value] of Object.entries(settings).slice(0, 20)) {
+    let used = false;
+    if (field === 'tabs' && Array.isArray(value)) {
+      look.tabs = Object.keys(TABS).filter((tab) => tab === 'ask' || value.includes(tab));  // 問問題 is where it is changed back
+      used = value.every((tab) => listed(TABS, tab));
+    } else if (field === 'theme' && value && typeof value === 'object') {
+      used = value.id === 'default' || listed(THEMES, value.id);
+      if (listed(THEMES, value.id)) look.theme = { id: value.id, day: seconds(value.day), until: seconds(value.until) };
+    } else if (field === 'text_size' && listed(TEXT_SIZES, value)) {
+      look.size = value;
+      used = true;
+    } else if (field === 'quick' && Array.isArray(value)) {
+      look.quick = [];
+      for (const item of value.slice(0, 50)) {
+        const label = words(item && item.label, QUICK.label);
+        if (label && look.quick.length < QUICK.max && !look.quick.some((other) => other.label === label)) {
+          look.quick.push({ label, ask: words(item.ask, QUICK.ask) || label });
+        }
+      }
+      used = true;
+    } else if (field === 'examples' && Array.isArray(value)) {
+      look.examples = value.slice(0, 50).map((text) => words(text, EXAMPLES.text)).filter(Boolean).slice(0, EXAMPLES.max);
+      used = true;
+    }
+    if (!used) look.ignored.push(words(field, 40));
+  }
+  return look;
+}
+// Kept on this phone: { from: the HCA it came from, rev, at, settings, told: when HCA was last told what is here },
+// or, with none yet, { from, rev: 0, told, asked: when this phone first asked for them }.
+const LOOK = { kept: () => `cloudyfami-look${STORE}/${me}`, off: () => `cloudyfami-look-off${STORE}/${me}` };
+function keptLook() {
+  try {
+    const value = JSON.parse(kept(LOOK.kept()) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch (_) { return {}; }
+}
+const keepLook = (value) => keep(LOOK.kept(), value ? JSON.stringify(value) : '');
+// The look to show now: plain when signed out, when this phone opted out, and for a theme past its time, which
+// goes back on its own with HCA away.
+function lookNow() {
+  if (!token || kept(LOOK.off()) === '1') return PLAIN;
+  const look = readLook(keptLook().settings);
+  if (look.theme && look.theme.until && Date.now() / 1000 >= look.theme.until) look.theme = null;
+  return look;
+}
+// The look in words, a phrase for each part of it, for telling the person what changed and what is on now.
+const quoted = (names) => names.map((name) => `「${name}」`).reduce((all, name, at) => all + (at === names.length - 1 ? '和' : '、') + name);
+function lookParts(look) {
+  return {
+    tabs: look.tabs.length === Object.keys(TABS).length ? '分頁全部顯示' : `只顯示${quoted(look.tabs.map((tab) => TABS[tab]))}`,
+    theme: look.theme ? `「${THEMES[look.theme.id].name}」的樣子` : '原本的樣子',
+    size: `字的大小「${TEXT_SIZES[look.size].name}」`,
+    quick: look.quick.length ? `快捷按鈕${quoted(look.quick.map((item) => item.label))}` : '沒有快捷按鈕',
+    examples: look.examples.length ? `範例句${quoted(look.examples)}` : '原本的範例句',
+  };
+}
+const lookChanges = (was, now) => Object.keys(now).filter((part) => now[part] !== was[part]).map((part) => now[part]);
+// The tabs along the bottom: the ones the look keeps, the one being looked at, and any that holds something to do
+// (an unread message, a code to compare, someone asking to connect), so hiding a tab hides nothing that needs the
+// person. 「其他頁面」 under the questions leads to the rest.
+let askedMe = 0;
+const refusedShown = () => [...cards.values()].some((card) => card.isConnected && card.dataset.refused);
+const NEEDS = { messages: () => unread.messages > 0 || refusedShown(), family: () => askedMe > 0, device: () => moved() || refusedShown() };
+function showNav(look = lookNow()) {
+  let shown = 0;
+  for (const button of document.querySelectorAll('nav button')) {
+    const tab = button.dataset.go;
+    button.hidden = !(tab === 'ask' || look.tabs.includes(tab) || !$(`[data-tab=${tab}]`).hidden || NEEDS[tab]());
+    if (!button.hidden) shown++;
+  }
+  $('#nav').hidden = $('#app').hidden || shown < 2;
+}
+const EXAMPLE = $('#question').placeholder;
+// A quick button asks at one touch, and waits out its question: until that one is answered it cannot ask again.
+const quickBusy = new Set();
+const quickWaits = (item) => quickBusy.has(item.label) || asked.some(({ qa }) => qa.prompt === item.ask && !!qa.open);
+function quickButton(item) {
+  const button = el('button', { class: 'ghost', onclick: async () => {
+    if (quickWaits(item)) return;
+    quickBusy.add(item.label);
+    applyLook();
+    try { await ask(item.ask); } finally { quickBusy.delete(item.label); applyLook(); }
+  } }, item.label);
+  button.disabled = quickWaits(item);
+  return button;
+}
+let painted = '';
+function paintLook(look) {
+  const theme = look.theme ? THEMES[look.theme.id] : null;
+  const greet = !theme ? '' : look.theme.day && Date.now() / 1000 < look.theme.day ? theme.greet.before : theme.greet.after;
+  const off = kept(LOOK.off()) === '1';
+  showNav(look);
+  const sign = JSON.stringify([look, greet, off, look.quick.map(quickWaits)]);
+  if (sign === painted) return;
+  const root = document.documentElement;
+  if (theme) root.dataset.theme = look.theme.id; else delete root.dataset.theme;
+  root.style.zoom = TEXT_SIZES[look.size].zoom === 1 ? '' : String(TEXT_SIZES[look.size].zoom);
+  $('#greet').textContent = greet;
+  $('#greet').hidden = !greet;
+  $('#question').placeholder = look.examples.length ? `例如：${look.examples.join('　')}` : EXAMPLE;
+  $('#quick').replaceChildren(...look.quick.map(quickButton));
+  $('#quick').hidden = !look.quick.length;
+  const more = Object.keys(TABS).filter((tab) => !look.tabs.includes(tab));
+  $('#more').replaceChildren(...(more.length ? ['其他頁面：', ...more.map((tab) => el('button', { class: 'quiet', onclick: () => show(tab) }, TABS[tab]))] : []));
+  $('#more').hidden = !more.length;
+  const until = look.theme && look.theme.until ? new Date(look.theme.until * 1000) : null;
+  const parts = lookChanges(lookParts(PLAIN), lookParts(look));
+  $('#lookNow').textContent = off ? '這支手機用的是原本的樣子，沒有套用家裡的畫面。'
+    : !parts.length ? '現在是原本的樣子。'
+    : `現在：${parts.join('；')}。${until ? `${until.getMonth() + 1} 月 ${until.getDate()} 日會自動換回原本的樣子。` : ''}`;
+  $('#lookOff').checked = off;
+  painted = sign;
+}
+// A look is never worth a broken page: what cannot be shown falls back to the plain look, or is left as it is.
+function applyLook() {
+  try { paintLook(lookNow()); } catch (_) { try { paintLook(PLAIN); } catch (_) { /* as it is */ } }
+}
+// HCA is told which settings this phone has: when it has none from this HCA, a day after it last said, after it
+// took new ones, and when the person asks for them anew (`anew`: as if it had none, so HCA sends its own).
+async function tellLook(anew = false) {
+  const hca = helpers.record;
+  if (!hca || !token) return false;
+  const have = keptLook();
+  const mine = have.from === hca && have.rev >= 1;
+  const body = { type: 'cloudyfami.hca.settings.have', v: 1, rev: mine && !anew ? have.rev : 0, catalog: CATALOG,
+    ignored: mine ? readLook(have.settings).ignored : [] };
+  try {
+    await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, hca, 'text', encoder.encode(JSON.stringify(body))));
+  } catch (_) { return false; }
+  const now = keptLook();  // new settings may have come meanwhile
+  keepLook(now.from === hca ? { ...now, told: Date.now() } : { from: hca, rev: 0, told: Date.now(), asked: Date.now() });
+  return true;
+}
+function lookDue() {
+  if (!helpers.record || !token) return;
+  const have = keptLook();
+  if (have.from && have.from !== helpers.record) { keepLook(null); applyLook(); }  // another household's look
+  if (have.from !== helpers.record || !(Date.now() - have.told < 86400000)) tellLook();
+}
+let lookAnew = false;  // the person asked for the settings anew: the next ones are taken whatever their number
+function takeLook(message) {
+  const { rev, settings } = message;
+  const at = seconds(message.at);
+  if (message.v !== 1 || !Number.isSafeInteger(rev) || rev < 1 || !settings || typeof settings !== 'object' || Array.isArray(settings)
+    || JSON.stringify(settings).length > 20000) return;
+  const have = keptLook();
+  // An HCA that was set up again counts from one: its settings are later, not higher.
+  const newer = have.from !== helpers.record || !(have.rev >= 1) || rev > have.rev || at > seconds(have.at);
+  if (!newer && !lookAnew) return;
+  // Settings this phone asked for (a new phone, its records cleared, 「重新讀取」) are not a change someone just
+  // made: they were there before it asked.
+  const fetched = lookAnew || have.from !== helpers.record || (!(have.rev >= 1) && at * 1000 < have.asked);
+  const was = lookParts(lookNow());
+  keepLook({ from: helpers.record, rev, at, settings, told: have.from === helpers.record ? have.told : 0 });
+  applyLook();
+  tellLook();
+  if (lookAnew) note('#lookNote', '已換上家裡現在的畫面。', 'ok');
+  lookAnew = false;
+  // Someone else changed it: said once, in this page's own words, or the screen changing would look like a fault.
+  const by = words(message.by, 100);
+  const changes = lookChanges(was, lookParts(lookNow()));
+  if (!fetched && by && by !== me && changes.length) {
+    const called = (familyInfo.members.find((member) => member.name === by) || {}).title || shownName(by);
+    banner(`${called}請${HCA} 改了家裡的畫面：${changes.join('；')}。想改回來，跟${HCA} 說一聲。`, 'ok', 15000);
+  }
 }
 async function handle(message) {
   if (message.kind === 'receipt') { await acknowledge(me, message.id); return; }
@@ -702,6 +932,7 @@ async function handle(message) {
       card.dataset.refused = '1';
       cards.set(message.id, card);
       place(card);
+      showNav();
     }
     return;
   }
@@ -835,7 +1066,7 @@ function askCard(prompt, label = '', entry = null, more = {}) {
     }
     const was = qa.open;
     if (reading.open) qa.open = reading.open; else delete qa.open;
-    if (qa.open !== was) qa.changed = Date.now() / 1000;
+    if (qa.open !== was) { qa.changed = Date.now() / 1000; applyLook(); }  // a quick button waits on its question
     // HCA takes one message at a time: when it says it is working on this question, it no longer is on another.
     if (qa.open === 'working') {
       for (const other of asked) if (other !== handle && other.qa.to === qa.to && other.qa.open === 'working') other.take(GAVE_UP);
@@ -1074,13 +1305,14 @@ function hcaReplyBlock(card, reply, qa, from) {
   }
   card.append(block);
 }
-async function ask() {
-  const prompt = $('#question').value.trim();
+// `said`: the words of a quick button; without it, what is in the box.
+async function ask(said = null) {
+  const prompt = said === null ? $('#question').value.trim() : said;
   if (!prompt) { note('#askNote', '請先寫問題。', 'bad'); $('#question').focus(); return; }
   const hca = hcaName();
   if (!hca) { note('#askNote', `這一戶還沒有接上${HCA}，請告訴 Cloudyfami。`, 'bad'); return; }
   note('#askNote', moved() ? `你換了手機，${HCA} 要先認得這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。` : '');
-  $('#question').value = '';
+  if (said === null) $('#question').value = '';
   const card = askCard(prompt, `問${HCA}`, null, { to: hca, open: 'sent' });
   card.busy = true;
   const result = await sendAndWait(hca, JSON.stringify({ type: 'cloudyfami.hca.request', v: 1, text: prompt }), card.state,
@@ -1180,6 +1412,11 @@ async function lateHca(sender, plainBytes, at, id) {
   let reply = null;
   try { reply = JSON.parse(raw); } catch (_) { /* plain text */ }
   if (reply && reply.type === 'cloudyfami.hca.request') return;  // an errand the home record handed the assistant
+  if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.settings')) {
+    // The household's look, from the home record only; anything else about it (a later version's) is never a card.
+    if (reply.type === 'cloudyfami.hca.settings' && sender === helpers.record) takeLook(reply);
+    return;
+  }
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
   // The answer to a question asked here, or a further part of it, goes on that question's card. A note HCA sends
   // on its own gets a card of its own. All under 問問題, where people talk with HCA.
@@ -1268,6 +1505,7 @@ async function start() {
   $('#setup').hidden = true;
   $('#app').hidden = false;
   $('#nav').hidden = false;
+  applyLook();  // the look kept on this phone, before anything is fetched
   $('#who').textContent = '';
   $('#pairMyName').textContent = me;
   show('ask');  // the user's choice (2026-12-02): asking comes first, messages after
@@ -1282,7 +1520,9 @@ async function start() {
   banner('');
   aboutMe();
   await loadPeople().catch((error) => banner(plain(error), 'bad'));
+  lookDue();
   await restoreKept();
+  applyLook();  // a quick button whose question still waits
   receive();
 }
 // The header shows what the family calls this person, never the identity name (ADR 0045 decision six).
@@ -1433,6 +1673,7 @@ function signOut(reason = '') {
   token = '';
   keep(SLOTS.token, '');
   forgetInvites();
+  keepLook(null);
   $('#app').hidden = true;
   $('#nav').hidden = true;
   $('#setup').hidden = false;
@@ -1440,6 +1681,7 @@ function signOut(reason = '') {
   stopApproving();
   $('#who').textContent = '';
   note('#setupNote', reason, reason ? 'bad' : '');
+  applyLook();  // signed out, the page is the plain one
 }
 // ---- a new device joins (ADR 0045) ----
 function showSetup(part) { for (const id of ['setupChoose', 'pairing', 'already']) $(`#${id}`).hidden = id !== part; }
@@ -1776,6 +2018,9 @@ $('#forget').addEventListener('click', async () => {
     await forgetKept();
     forgetInvites();
     dropCards();
+    keepLook(null);  // the household's look is asked for again
+    applyLook();
+    lookDue();
     note('#forgetNote', '已清除。', 'ok');
   } catch (_) { note('#forgetNote', '沒有清除成功，請再試一次。', 'bad'); }
 });
@@ -1783,8 +2028,22 @@ $('#logout').addEventListener('click', () => { if (confirm('登出這支手機�
 for (const button of document.querySelectorAll('nav button')) button.addEventListener('click', () => show(button.dataset.go));
 document.addEventListener('visibilitychange', () => {
   seen();
-  if (document.visibilityState === 'visible' && token) loadPeople().catch(() => {});
+  if (document.visibilityState === 'visible' && token) { loadPeople().catch(() => {}); applyLook(); lookDue(); }
 });
+$('#lookOff').addEventListener('change', () => { keep(LOOK.off(), $('#lookOff').checked ? '1' : ''); applyLook(); });
+let lookAsked = 0;
+$('#lookAgain').addEventListener('click', async () => {
+  if (!helpers.record) { note('#lookNote', `這一戶還沒有接上${HCA}。`, 'bad'); return; }
+  if (Date.now() - lookAsked < 60000) { note('#lookNote', '剛剛要過了，請稍等一下。'); return; }
+  $('#lookAgain').disabled = true;
+  lookAnew = true;
+  const sent = await tellLook(true);
+  if (sent) lookAsked = Date.now(); else lookAnew = false;
+  if (!sent) note('#lookNote', '沒有送出，請再試一次。', 'bad');
+  else if (lookAnew) note('#lookNote', `已向${HCA} 要一份，收到就會換上。`);  // unless they are here already
+  $('#lookAgain').disabled = false;
+});
+setInterval(() => { if (token) applyLook(); }, 60000);  // a theme's day comes, and its time runs out
 
 checkSealing().then((problem) => {
   if (problem) {

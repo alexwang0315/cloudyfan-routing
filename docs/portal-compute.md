@@ -77,6 +77,22 @@ anthropic:claude-sonnet-5-5 作答」；`mrc` 的記錄檔也有同一行。
 
 程式：`ComputeService.handle_chat`；轉換在 `chat_to_openai`／`openai_to_turn`。
 
+### 對話裡的圖片（ADR 0050 附照片第二段，2026-12-08）
+
+格式與錯誤代碼見平台 `docs/compute.md`；MRC 這邊的做法（程式 `chat_images.py`）：
+
+- **檢查**：收到對話先檢查圖片（只在 `user` 訊息、JPEG／PNG／WebP 且檔頭對得上、base64 能解碼、最多 4 張、
+  每張解碼後 ≤ 2 MiB）；不合格回 `image_unsupported`／`image_too_many`／`image_too_large`，不呼叫模型、記 0 元。
+- **送出**：只走 Anthropic API，轉成 Messages API 的 `{"type": "image", "source": {"type": "base64", ...}}`。
+  不走 Anthropic 的雲端模型（OpenRouter）不送圖片；本機算力端要在設定檔標 `"images": true` 才會收到帶圖的對話
+  （代測算力端背後是 Anthropic，可以標；Scout 本機小模型的斷線備援只收文字，不標）。都沒有就回 `image_unsupported`。
+- **估價**：依 Anthropic 官方 Vision 文件，Claude 4.7 以後的模型（Haiku 5.5、Sonnet 5.5、Fable 5.2）屬高解析度一級，
+  長邊最多 2,576 像素、每張最多 4,784 個視覺 token，更大的圖會先縮小。所以送出前每張一律以 4,784 個輸入 token 計入上限
+  （不必解碼量尺寸），base64 本身不計入；其他內容照舊以位元組計。費用上限與付費總額度照現有規則擋。
+- **帳本與日誌**：帳本的意向檔存去圖後的訊息，每張圖只留媒體類型、位元組數與 SHA-256；帳本每列有 `images`（張數）；
+  日誌只記張數與總位元組數。圖片內容不寫進任何日誌、帳本或稽核紀錄。費用不明的呼叫用去圖後的意向檔算上限，
+  結果與送出前相同（圖片照樣每張 4,784 token）。
+
 ## 代測算力端（`proxy_compute.py`，ADR 0042、#130）
 
 機房強主機到位前的替身：在平台上是另一個客戶端（預設 `proxy-compute`），登記進 MRC 設定的 `local`，所以照護題照正式路徑

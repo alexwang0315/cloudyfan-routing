@@ -1282,3 +1282,42 @@ def test_a_crashed_runs_unfinished_call_still_blocks_new_paid_calls(tmp_path):
         'model': HAIKU.address, 'max_tokens': 16, 'messages': [{'role': 'user', 'content': 'x'}]}}))
     reply = service.handle(compute.ComputeRequest('一加一', prefer='cloud', max_cost_usd=1.0), SimpleNamespace(id='79' * 16))
     assert reply.status == 'refused' and '結果不明' in reply.reason
+
+
+def _portal_takes_images():
+    try:
+        compute.ChatRequest([{'role': 'user', 'content': [{'type': 'text', 'text': 'x'}]}])
+    except compute.ComputeError:
+        return False
+    return True
+
+
+def test_an_image_chat_crosses_the_portal_and_bad_images_come_back_with_codes(link, tmp_path, stops):
+    """ADR 0050：帶圖片的對話經平台（端對端加密）送到 MRC，再以 Anthropic 圖片內容送出；
+    不合格的圖片經平台拿回固定錯誤代碼。需要放行內容串的平台版本（claude/compute-chat-images）。"""
+    needs_chat()
+    if not _portal_takes_images():
+        pytest.skip('這個平台版本的對話內容只收文字')
+    import base64 as b64
+    seen = []
+
+    def anthropic(request):
+        body = json.loads(request.read())
+        seen.append(body['messages'][0]['content'])
+        return httpx.Response(200, json={'type': 'message', 'id': 'msg_img', 'model': body['model'],
+                                         'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': '一桌年菜'}],
+                                         'usage': {'input_tokens': 1600, 'output_tokens': 10}})
+    mrc_service = build_service(link.client('mrc'), (), (HAIKU,), tmp_path / 'mrc', spend_cap_usd='1',
+                                anthropic_key='test-anthropic', transports={'anthropic': httpx.MockTransport(anthropic)})
+    serve_in_background(link, 'mrc', mrc_service, stops)
+    asker = link.client('hca')
+    photo = {'type': 'image', 'media_type': 'image/jpeg',
+             'data': b64.b64encode(b'\xff\xd8\xff\xe0' + b'\1' * 50_000).decode()}
+    ok = compute.ask_chat(asker, 'mrc', compute.ChatRequest(
+        [{'role': 'user', 'content': [{'type': 'text', 'text': '這是什麼菜？'}, photo]}], max_cost_usd=0.05),
+        timeout=20, poll=1)
+    assert ok.status == 'ok' and ok.message['content'] == '一桌年菜'
+    assert seen[0][1]['type'] == 'image' and seen[0][1]['source']['media_type'] == 'image/jpeg'
+    many = compute.ask_chat(asker, 'mrc', compute.ChatRequest(
+        [{'role': 'user', 'content': [photo] * 5}], max_cost_usd=0.05), timeout=20, poll=1)
+    assert (many.status, many.code, many.cost_usd) == ('error', 'image_too_many', 0.0) and len(seen) == 1

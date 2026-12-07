@@ -275,13 +275,15 @@ class Client(ReceiptStore):
                 return True
         return False
 
-    def call(self, cid, url, payload, *, before_post=None, dispatch=None):
+    def call(self, cid, url, payload, *, before_post=None, dispatch=None, stored_payload=None):
+        """``stored_payload``：意向檔改存這一份（例如圖片換成張數與雜湊，ADR 0050），送出的仍是 ``payload``；
+        核對續跑用的 ``request_sha256`` 照舊以實際送出的內容計算。"""
         if url not in (CHAT, DECISIONS):
             raise ValueError("Unexpected paid endpoint")
         directory = self._directory(cid)
         request_hash = hashlib.sha256(_encoded({"url": url, "payload": payload})).hexdigest()
         if self.concurrent and before_post is None and dispatch is None:
-            return self._call_concurrently(cid, url, payload, directory, request_hash)
+            return self._call_concurrently(cid, url, payload, directory, request_hash, stored_payload)
         with self._lock():
             intent = directory / "intent.json"
             if intent.exists():
@@ -299,7 +301,8 @@ class Client(ReceiptStore):
                 capacity = dispatch.prepare(cid, prepared)
             directory.mkdir(exist_ok=True, mode=0o700)
             _fsync_dir(directory.parent)
-            _immutable(intent, {"call_id": cid, "url": url, "payload": payload,
+            _immutable(intent, {"call_id": cid, "url": url,
+                                "payload": payload if stored_payload is None else stored_payload,
                                 "request_sha256": request_hash, "started_at": _now(),
                                 **({"dispatch": capacity} if dispatch is not None else {})})
             started = perf_counter()
@@ -363,7 +366,7 @@ class Client(ReceiptStore):
                 dispatch.complete(record)
             return record
 
-    def _call_concurrently(self, cid, url, payload, directory, request_hash):
+    def _call_concurrently(self, cid, url, payload, directory, request_hash, stored_payload=None):
         """同時呼叫：握鎖寫意向 → 放鎖送出 → 握鎖寫結果。意向與結果的寫法與 ``call`` 相同。"""
         with self._lock():
             intent = directory / "intent.json"
@@ -376,7 +379,8 @@ class Client(ReceiptStore):
             self._assert_resolved()
             directory.mkdir(exist_ok=True, mode=0o700)
             _fsync_dir(directory.parent)
-            _immutable(intent, {"call_id": cid, "url": url, "payload": payload,
+            _immutable(intent, {"call_id": cid, "url": url,
+                                "payload": payload if stored_payload is None else stored_payload,
                                 "request_sha256": request_hash, "started_at": _now()})
             with self._inflight_lock:
                 self._inflight.add(cid)

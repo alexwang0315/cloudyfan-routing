@@ -73,7 +73,13 @@ def _system_and_turns(messages):
             continue
         leading = False
         if role == 'user':
-            turns.append({'role': 'user', 'content': message['content']})
+            content = message['content']
+            if isinstance(content, list):  # 對話通道的圖片（ADR 0050）：轉成 Messages API 的 base64 圖片內容
+                content = [{'type': 'image', 'source': {'type': 'base64', 'media_type': block['media_type'],
+                                                        'data': block['data']}}
+                           if block.get('type') == 'image' else {'type': 'text', 'text': block['text']}
+                           for block in content]
+            turns.append({'role': 'user', 'content': content})
         elif role == 'assistant':
             blocks = []
             if isinstance(message.get('content'), str) and message['content']:

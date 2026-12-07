@@ -3,6 +3,7 @@ from decimal import Decimal
 import json
 
 from .advisor import ROLES, role_of
+from .chat_images import image_count
 from .client import not_dispatched, usage
 
 
@@ -41,6 +42,9 @@ def summarize(client, *, advisor=None):
                     info, dispatched_not = usage(record), not_dispatched(record)
                 row.update({k: info[k] for k in ('generation_id', 'model', 'provider', 'cost_usd', 'cost_source')})
                 row['endpoint'] = intent['url']
+                messages = (intent.get('payload') or {}).get('messages')
+                if isinstance(messages, list):  # 對話通道的圖片張數（ADR 0050）；圖片內容不進帳本
+                    row['images'] = image_count([m for m in messages if isinstance(m, dict)])
                 local = info.get('execution_kind') == 'local'
                 identity = info.get('local_call_id') if local else info['generation_id']
                 if dispatched_not:

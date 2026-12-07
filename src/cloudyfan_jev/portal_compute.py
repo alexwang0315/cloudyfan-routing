@@ -47,6 +47,7 @@ from types import SimpleNamespace
 
 import httpx
 
+from . import chat_images
 from .client import CHAT, Client, UnresolvedCallsError, usage
 from .ledger import summarize
 from .model_quality import QualityRegistry, QualityRules
@@ -128,11 +129,14 @@ class LocalUnavailable(RuntimeError):
 @dataclass(frozen=True)
 class LocalModel:
     """在家裡跑的模型，透過平台上的算力端 ``worker`` 使用。``address`` 如 ``scout:qwen3:4b``。
-    ``care_only`` 為 True 時只接照護題與指定只用本機的題（例如代測算力端），一般題不會先問它。"""
+    ``care_only`` 為 True 時只接照護題與指定只用本機的題（例如代測算力端），一般題不會先問它。
+    ``images`` 為 True 表示它收得下對話通道的圖片（ADR 0050）；預設 False，帶圖的對話不會交給它
+    （例如 Scout 本機小模型的斷線備援只收文字）。"""
     address: str
     worker: str
     timeout: float = 120.0
     care_only: bool = False
+    images: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,8 +198,9 @@ class CloudModel:
         return payload
 
     def chat_ceiling(self, messages, tools, max_tokens):
+        # 圖片每張以官方的視覺 token 上限計，base64 不計入位元組（chat_images）
         bounds = ListPriceBounds({self.address: self.price},
-                                 max_input_bytes=len(_encoded({'messages': messages, 'tools': tools})),
+                                 max_input_bytes=chat_images.ceiling_input_tokens(messages, {'tools': tools}),
                                  max_output_tokens=max_tokens)
         return Decimal(bounds.ceiling(self.address))
 
@@ -206,21 +211,31 @@ def chat_to_openai(chat):
     for message in chat.messages:
         role = message['role']
         if role == 'assistant':
-            turn = {'role': 'assistant', 'content': message.get('content') or None}
+            turn = {'role': 'assistant', 'content': _text_only(message) or None}
             if message.get('tool_calls'):
                 turn['tool_calls'] = [{'id': call['id'], 'type': 'function',
                                        'function': {'name': call['name'],
                                                     'arguments': json.dumps(call['arguments'], ensure_ascii=False)}}
                                       for call in message['tool_calls']]
         elif role == 'tool':
-            turn = {'role': 'tool', 'tool_call_id': message['tool_call_id'], 'content': message.get('content', '')}
+            turn = {'role': 'tool', 'tool_call_id': message['tool_call_id'], 'content': _text_only(message)}
+        elif role == 'user':
+            turn = {'role': role, 'content': message.get('content', '')}  # 可含圖片（ADR 0050），內部照對接格式
         else:
-            turn = {'role': role, 'content': message.get('content', '')}
+            turn = {'role': role, 'content': _text_only(message)}
         messages.append(turn)
     tools = [{'type': 'function', 'function': {
         'name': tool['name'], **({'description': tool['description']} if tool.get('description') else {}),
         'parameters': tool.get('parameters') or {'type': 'object', 'properties': {}}}} for tool in chat.tools]
     return messages, tools
+
+
+def _text_only(message):
+    """非 user 訊息的內容：字串照舊；一串內容時只會有 text（chat_images.check 已擋掉別處的圖片），接成一段。"""
+    content = message.get('content', '')
+    if isinstance(content, list):
+        return ''.join(block['text'] for block in content)
+    return content
 
 
 def openai_to_turn(message):
@@ -608,6 +623,13 @@ class ComputeService:
             code = fields.pop('code', '')
             return compute.ChatReply(envelope.id, status, **fields, **({'code': code} if code else {}))
 
+        try:  # 圖片（ADR 0050）：不合格就回固定錯誤代碼，不呼叫模型、記 0 元
+            images, image_bytes = chat_images.check(chat.messages)
+        except chat_images.ImageError as error:
+            log.info('%s chat 圖片不合格：%s', envelope.id, error.code)
+            return reply('error', reason=f'{error}（{error.code}）', code=error.code, cost_usd=0.0)
+        if images:
+            log.info('%s chat 帶 %d 張圖片，共 %d 位元組', envelope.id, images, image_bytes)
         home_only = chat.data_class == 'care' or chat.prefer == 'local'
         why_home = ('照護資料只交給 MRC 登記的本機算力端（ADR 0003、0042）' if chat.data_class == 'care'
                     else '提問者指定只用本機模型')
@@ -621,9 +643,16 @@ class ComputeService:
         for model in self._local():
             if model.care_only and not home_only:
                 continue
+            if images and not model.images:
+                notes.append(f'本機算力端 {model.worker} 不收圖片')
+                continue
             blocked = self._quality_skip(model.address)
             (notes.append(blocked) if blocked else local.append(model))
         if home_only and not local:
+            if images and any('不收圖片' in note for note in notes):
+                return reply('error', reason='；'.join([why_home + '，但能用的本機算力端都不收圖片', *notes])
+                             + f'（{chat_images.IMAGE_UNSUPPORTED}）', code=chat_images.IMAGE_UNSUPPORTED,
+                             cost_usd=0.0)
             return reply('refused', reason='；'.join([why_home + '，但目前沒有可用的本機算力端', *notes]),
                          code='no_home_worker')
         steps = ('local',) if home_only else ('cloud', 'local') if chat.prefer == 'cloud' else ('local', 'cloud')
@@ -655,6 +684,9 @@ class ComputeService:
             return reply('refused', reason=why_home + '，不改送雲端；' + '；'.join(notes))
         if attempted:
             return reply('error', reason='；'.join(notes))
+        if images:  # 沒有任何收得下圖片的模型：明確回錯誤，不丟掉圖片照樣回答
+            return reply('error', reason='沒有收得下圖片的模型：' + '；'.join(notes)
+                         + f'（{chat_images.IMAGE_UNSUPPORTED}）', code=chat_images.IMAGE_UNSUPPORTED, cost_usd=0.0)
         return reply('refused', reason='沒有符合規則的模型：' + '；'.join(notes))
 
     def _chat_in_cloud(self, chat, request_id, notes, overrides):
@@ -668,10 +700,15 @@ class ComputeService:
         if 'max_usd' in overrides:
             limit = min(limit, overrides['max_usd'])
         messages, tools = chat_to_openai(chat)
+        images = chat_images.image_count(messages)
+        stored = None
         attempted = False
         for role in roles:
             model = slots.get(role)
             if model is None:
+                continue
+            if images and split_address(model.address, {OPENROUTER, ANTHROPIC})[0] != ANTHROPIC:
+                notes.append(f'{model.address} 不走 Anthropic API，不送圖片')
                 continue
             ceiling = model.chat_ceiling(messages, tools, chat.max_output_tokens)
             if ceiling > limit:
@@ -686,9 +723,11 @@ class ComputeService:
                 notes.append(blocked)
                 continue
             started = self.clock()
+            payload = model.chat_payload(messages, tools, chat.max_output_tokens)
+            if images:  # 帳本的意向檔不存圖片內容，只存媒體類型、位元組數與雜湊
+                stored = {**payload, 'messages': chat_images.redact(payload['messages'])}
             try:
-                record = self.client.call(_call_id(request_id, model), CHAT,
-                                          model.chat_payload(messages, tools, chat.max_output_tokens))
+                record = self.client.call(_call_id(request_id, model), CHAT, payload, stored_payload=stored)
             except UnresolvedCallsError:
                 notes.append(f'{model.address} 有一筆呼叫結果不明，MRC 暫停付費派工直到核帳')
                 continue
@@ -995,7 +1034,8 @@ class ComputeService:
             known = self._known()
             address = payload['model']
             price = known[address].price if address in known else self.ledger_prices[address]
-            bounds = ListPriceBounds({address: price}, max_input_bytes=len(_encoded(payload['messages'])),
+            bounds = ListPriceBounds({address: price},
+                                     max_input_bytes=chat_images.ceiling_input_tokens(payload['messages']),
                                      max_output_tokens=payload['max_tokens'])
             return Decimal(bounds.ceiling(address))
         except (KeyError, TypeError, ValueError):
@@ -1457,7 +1497,8 @@ def load_config(path):
     即開源先答）；``catalog`` 是沒有角色、可從主控台換上去的模型；``route`` 是預設路徑。"""
     data = json.loads(Path(path).read_text())
     local = tuple(LocalModel(item['address'], item['worker'], float(item.get('timeout', 120)),
-                             bool(item.get('care_only', False))) for item in data.get('local', []))
+                             bool(item.get('care_only', False)), bool(item.get('images', False)))
+                  for item in data.get('local', []))
     cloud = tuple(_cloud_model(item, item.get('role') or item['tier']) for item in data.get('cloud', []))
     catalog = tuple(_cloud_model(item, 'low') for item in data.get('catalog', []))
     return Config(local, cloud, catalog, data.get('route', 'open_first'), str(data.get('answer_note', '')),

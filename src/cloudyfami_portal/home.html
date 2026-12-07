@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="cloudyfami-build" content="{{BUILD}}">
 <title>Cloudyfami</title>
 <style>
 /* Every colour that carries words reads at 4.5:1 or better on what it sits on, in light and in dark
@@ -51,6 +52,10 @@ header h1 { margin: 0; font-size: 18px; }
 #banner { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 10px 16px; font-size: 15px; }
 #banner.bad { background: var(--bad); color: var(--tone-ink); } #banner.warn { background: var(--warn); color: var(--tone-ink); }
 #banner.ok { background: var(--ok); color: var(--tone-ink); }
+#newer { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 8px 16px; font-size: 15px; background: var(--accent);
+  color: var(--accent-ink); display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+#newer[hidden] { display: none; }
+#newer button { background: var(--accent-ink); color: var(--accent); min-height: 40px; }
 main { max-width: 640px; margin: 0 auto; padding: 12px 16px; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
 h2 { margin: 0 0 8px; font-size: 17px; }
@@ -113,6 +118,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
 <body>
 <header><h1>Cloudyfami</h1><span id="who"></span></header>
 <p id="banner" hidden></p>
+<p id="newer" hidden><span>Cloudyfami 有新的版本。</span><button id="newerGo">更新</button></p>
 
 <main>
   <div id="setup" hidden>
@@ -2514,6 +2520,51 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && token) { applyLook(); loadPeople().catch(() => {}).then(lookDue); }
 });
 window.addEventListener('pagehide', () => { holdInbox(); listWaits(true); });
+
+// ---- a page left open from an earlier version (2026-12-07: an iPhone kept a page from before a fix open in the
+// background, and it went on holding answers back) ----
+// The platform puts the page's build in it and says which is current (GET /v1/build). This page asks when it
+// comes back in sight and every ten minutes. A newer one is taken at once only when nothing would be lost and
+// nobody is reading: on coming back in sight or going out of it, with nothing written, picked, sent or heard
+// half way. Otherwise a line offers it. A page from the console on a computer (PLATFORM) is not the platform's.
+const BUILD = document.querySelector('meta[name="cloudyfami-build"]')?.content || '';
+const BUILD_EVERY = 10 * 60000;
+const RELOADED = 'cloudyfami-reloaded-for';
+let newerBuild = '';
+let buildAsked = 0;
+function untouched() {
+  if (picked.length || voice.on || $('#attach').disabled) return false;
+  if (asked.some((handle) => handle.busy)) return false;
+  return [...document.querySelectorAll('main textarea, main input[type=text], main input:not([type])')]
+    .every((field) => field.readOnly || !field.value.trim());
+}
+function takeNewer() {
+  // Once for each build: should the platform still serve the old page, the line stays and nothing loops.
+  try { if (sessionStorage.getItem(RELOADED) === newerBuild) return false; sessionStorage.setItem(RELOADED, newerBuild); } catch (_) { return false; }
+  location.reload();
+  return true;
+}
+async function checkBuild(moment = 'later') {
+  if (PLATFORM || !/^[0-9a-f]{12}$/.test(BUILD)) return;
+  if (!newerBuild && Date.now() - buildAsked > 5000) {  // a page shown and hidden quickly asks once
+    buildAsked = Date.now();
+    try {
+      const response = await fetch('/v1/build', { cache: 'no-store' });
+      const data = response.ok ? await response.json() : {};
+      if (typeof data.home === 'string' && /^[0-9a-f]{12}$/.test(data.home) && data.home !== BUILD) newerBuild = data.home;
+    } catch (_) { return; }
+  }
+  if (!newerBuild) return;
+  if (moment !== 'later' && untouched() && takeNewer()) return;
+  $('#newer').hidden = false;
+}
+$('#newerGo').addEventListener('click', () => location.reload());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') checkBuild('back');
+  else if (newerBuild && untouched()) takeNewer();
+});
+setInterval(() => { if (document.visibilityState === 'visible') checkBuild(); }, BUILD_EVERY);
+checkBuild();
 window.addEventListener('pageshow', inSight);
 $('#lookOff').addEventListener('change', () => { keepLookOff($('#lookOff').checked); applyLook(); });
 let lookAsked = 0;

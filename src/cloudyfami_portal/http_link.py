@@ -52,16 +52,31 @@ HOME = Path(__file__).with_name('home.html')
 CLIENT = Path(__file__).with_name('client.js')
 
 
+BUILD_MARK = b'{{BUILD}}'
+
+
 def page_bytes(page):
-    """A page as it is served: one file, with the code both pages share put in where it asks for it."""
-    return page.read_bytes().replace(b'/*{{CLIENT}}*/', CLIENT.read_bytes(), 1)
+    """A page as it is served: one file, with the code both pages share put in where it asks for it, and its
+    build (`page_build`) where it asks for that, so a page left open can tell it is from an earlier one."""
+    whole = page.read_bytes().replace(b'/*{{CLIENT}}*/', CLIENT.read_bytes(), 1)
+    return whole.replace(BUILD_MARK, _build(whole).encode('ascii'))
+
+
+def _build(whole):
+    return hashlib.sha256(whole).hexdigest()[:12]
+
+
+def page_build(page):
+    """Twelve hex digits that change whenever the page or the code it shares changes (2026-12-07: a phone kept
+    a page open from before a fix, and it went on holding answers back)."""
+    return _build(page.read_bytes().replace(b'/*{{CLIENT}}*/', CLIENT.read_bytes(), 1))
 # Pages from these may call the platform across sites (#107): the console served from the user's own
 # computer (`cloudyfami-portal console`), at any port. Only a bearer token authorises a request, never a
 # cookie, so letting a page call does not let it act as anyone.
 _LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?')
 CORS_METHODS = 'GET, POST, PUT, DELETE'
 CORS_HEADERS = 'Authorization, Content-Type'
-OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)),
+OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)), ('GET', ('v1', 'build')),
                # ADR 0045: a new device has no token yet. Starting a pairing and redeeming an invite are limited
                # to PAIRING_PER_MINUTE a minute for each address; following a pairing takes its secret instead.
                ('POST', ('v1', 'pairings')), ('POST', ('v1', 'invites', 'redeem'))}
@@ -457,6 +472,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     return 200, _Page(page_bytes(CONSOLE))
                 case 'GET', ['home']:
                     return 200, _Page(page_bytes(HOME))
+                case 'GET', ['v1', 'build']:
+                    return 200, {'home': page_build(HOME)}
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
                     if envelope.kind is Kind.TRANSFER:

@@ -297,6 +297,13 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 record = {'at': time.time(), 'ip': _client_address(self), 'method': method,
                           'path': parse.unquote(url.path), 'status': status,
                           'principal': principal.name if principal else None}
+                # Which page of a person's (/home sends a random `page`), and whether the poll waited for one
+                # answer only: two pages taking from one inbox are told apart this way (2026-12-07).
+                page = query.get('page', [''])[0]
+                if re.fullmatch(r'[0-9a-f]{8}', page):
+                    record['page'] = page
+                if 'only' in query:
+                    record['only'] = True
                 if refused:
                     record['not_permitted'] = refused
                 if over:

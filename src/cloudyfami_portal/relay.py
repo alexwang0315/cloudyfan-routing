@@ -296,17 +296,25 @@ class Relay:
 
     def release(self, recipient, message_ids, device=None):
         """Make messages just handed out due again at once: the connection they went out on was gone before
-        they reached it (a client restarted while its old long poll was still open). The hand-out still
-        counts as an attempt, so a client that keeps vanishing cannot make a message go round forever."""
+        they reached it (a client restarted while its old long poll was still open, or a page out of sight
+        cut its poll). Such a hand-out never reached anyone, so it does not count as an attempt: a person
+        switching between pages would otherwise use up a message's attempts (2026-12-07: one answer used
+        three of five). A message still ends with its time to live."""
         with self.transaction():
+            now = self._clock()
             if device is not None:
                 self._db.executemany(
-                    'UPDATE deliveries SET next_attempt_at = ? WHERE message_id = ? AND device = ? AND state = ?',
-                    [(self._clock(), message_id, device, State.DELIVERED.value) for message_id in message_ids])
+                    'UPDATE deliveries SET next_attempt_at = ?, attempts = max(attempts - 1, 0)'
+                    ' WHERE message_id = ? AND device = ? AND state = ?',
+                    [(now, message_id, device, State.DELIVERED.value) for message_id in message_ids])
+                self._db.executemany(
+                    'UPDATE messages SET attempts = max(attempts - 1, 0) WHERE message_id = ? AND recipient = ?',
+                    [(message_id, recipient) for message_id in message_ids])
                 return
             self._db.executemany(
-                'UPDATE messages SET next_attempt_at = ? WHERE message_id = ? AND recipient = ? AND state = ?',
-                [(self._clock(), message_id, recipient, State.DELIVERED.value) for message_id in message_ids])
+                'UPDATE messages SET next_attempt_at = ?, attempts = max(attempts - 1, 0)'
+                ' WHERE message_id = ? AND recipient = ? AND state = ?',
+                [(now, message_id, recipient, State.DELIVERED.value) for message_id in message_ids])
 
     def ack(self, recipient, message_id, link, device=None):
         """Record the recipient's receipt, from one of its devices if given. Acknowledging twice is harmless."""

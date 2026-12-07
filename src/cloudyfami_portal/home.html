@@ -997,6 +997,8 @@ function passedOn(message) {
   return true;
 }
 if (pages) pages.onmessage = async ({ data }) => {
+  // What HCA read on photos asked about on another page of this person: the page that asked shows it.
+  if (data && data.photosRead && data.me === me && token) { photosRead(data.photosRead, String(data.id || '')); return; }
   if (!data || data.to !== PAGE || data.me !== me || !token) return;
   try {
     if (!settleAnswer(await openIncoming(me, data.message))) await handle(data.message);
@@ -1154,7 +1156,8 @@ function askCard(prompt, label = '', entry = null, more = {}) {
   const qa = entry || { kind: 'qa', id: randomId(), at: Date.now() / 1000, label, prompt, blocks: [], ...more };
   if (!OPEN_TEXT[qa.open]) delete qa.open;
   // The page went away while its photos were being sent: the question was never asked, and no answer is coming.
-  if (entry && qa.open === 'preparing') {
+  const sending = waitingList()[`prep:${qa.id}`];
+  if (entry && qa.open === 'preparing' && !(sending && sending.page !== PAGE && sending.until > Date.now())) {
     delete qa.open;
     qa.blocks.push({ type: 'fail', text: '照片還在傳的時候頁面被關掉了，問題沒有送出。請再問一次。' });
   }
@@ -1445,7 +1448,7 @@ const PHOTO_STATES = {
   no_text: `這張照片上${HCA} 讀不到字。`,
   unreadable: `${HCA} 沒有讀到這張照片，請再傳一次。`,
   missing: `${HCA} 沒有收到這張照片，請再傳一次。`,
-  unread: `${HCA} 這次沒有讀這張照片（可能還沒更新）。請直接打字告訴它照片上寫了什麼。`,
+  unread: `${HCA} 這次沒有讀這張照片（可能還沒更新，或這一戶沒有開放附照片）。請直接打字告訴它照片上寫了什麼。`,
 };
 let picked = [];   // { file, url } for the next question asked from the box
 function showPicked() {
@@ -1472,47 +1475,87 @@ function dropPicked() {
 }
 // A photo is drawn again before it goes: smaller than the several megabytes a phone takes, turned the way it was
 // held, and without where and when it was taken, which the person did not choose to send. One this browser
-// cannot draw (a HEIC it does not open) is not sent as it is. Null then.
+// cannot draw (a HEIC it does not open) is not sent as it is: { failed: why }.
+// Safari before 15 has no createImageBitmap, and Safari 15 refuses `imageOrientation: 'from-image'`; there an
+// <img> is drawn instead, which iOS 13.4 and later turns the way the photo was held.
+async function openPicture(file) {
+  if (typeof createImageBitmap === 'function') {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch (_) { /* the next way */ }
+    try { return await createImageBitmap(file); } catch (_) { /* the next way */ }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const picture = new Image();
+    picture.src = url;
+    await picture.decode();
+    return { width: picture.naturalWidth, height: picture.naturalHeight, image: picture, close: () => {} };
+  } finally { URL.revokeObjectURL(url); }
+}
 async function readyPhoto(file) {
   let picture = null;
+  const canvas = el('canvas', {});
   try {
-    picture = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    try { picture = await openPicture(file); } catch (_) {
+      return { failed: typeof createImageBitmap === 'function' || typeof Image.prototype.decode === 'function'
+        ? '讀不出來。請改用截圖或重拍，或拿掉它再問' : '這支手機的瀏覽器太舊，不能附照片' };
+    }
     const scale = Math.min(1, PHOTO_SIDE / Math.max(picture.width, picture.height));
-    const canvas = el('canvas', { width: Math.round(picture.width * scale), height: Math.round(picture.height * scale) });
+    canvas.width = Math.round(picture.width * scale);
+    canvas.height = Math.round(picture.height * scale);
     const pen = canvas.getContext('2d');
     pen.imageSmoothingQuality = 'high';  // small print on a menu or a receipt stays readable
     pen.fillStyle = '#fff';              // a see-through picture gets a white ground, not a black one
     pen.fillRect(0, 0, canvas.width, canvas.height);
-    pen.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    pen.drawImage(picture.image || picture, 0, 0, canvas.width, canvas.height);
     const drawn = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', PHOTO_QUALITY));
-    if (!drawn) return null;
+    if (!drawn) return { failed: '讀不出來。請改用截圖或重拍，或拿掉它再問' };
     const bytes = new Uint8Array(await drawn.arrayBuffer());
-    if (bytes.length > PHOTO_MAX) return null;
+    if (bytes.length > PHOTO_MAX) return { failed: '太大了。請改用截圖，或拿掉它再問' };
     const sha256 = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
     return { bytes, width: canvas.width, height: canvas.height, sha256 };
-  } catch (_) { return null; }
-  finally { if (picture) picture.close(); }  // a photo opened is some hundred megabytes
+  } catch (_) { return { failed: '讀不出來。請改用截圖或重拍，或拿掉它再問' }; }
+  finally {
+    if (picture) picture.close();          // a photo opened is some hundred megabytes
+    canvas.width = canvas.height = 0;      // and Safari counts every canvas against a small allowance
+  }
 }
 // One photo on a question's card: the picture as kept on this phone, and what HCA read on it, which the person
 // may put right. `photo`: { id, size, width, height, sha256, read: null | { state, text }, fixed }.
+// The picture is opened once, when its card first shows; what was read is shown in a slot of its own.
 function photoView(handle, photo) {
   const picture = el('img', { alt: '附上的照片' });
   keptFile(`${handle.qa.id}/${photo.id}`).then((bytes) => {
-    if (bytes) picture.src = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
-    else picture.replaceWith(el('div', { class: 'muted' }, '（照片沒有留在這支手機上）'));
+    if (bytes) {
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+      picture.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
+      picture.src = url;
+    } else picture.replaceWith(el('div', { class: 'muted' }, '（照片沒有留在這支手機上）'));
   });
-  const view = el('div', { class: 'photo' }, picture);
+  const slot = el('div', {});
+  handle.reads = handle.reads || new Map();
+  handle.reads.set(photo.id, slot);
+  showRead(handle, photo);
+  return el('div', { class: 'photo' }, picture, slot);
+}
+// The words shown for what was read: the first two lines, or 30 letters, and the rest when opened.
+function readGlance(text) {
+  const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
+  const glance = [...lines.slice(0, 2).join('　')];
+  return glance.length > 30 || lines.length > 2 ? `${glance.slice(0, 30).join('')}…（點開看全部）` : glance.join('');
+}
+function showRead(handle, photo) {
+  const slot = handle.reads && handle.reads.get(photo.id);
+  if (!slot) return;
   const read = photo.read;
-  if (!read) return view;
+  if (!read) { slot.replaceChildren(); return; }
   if (read.state !== 'read') {
-    view.append(el('div', { class: 'muted' }, PHOTO_STATES[read.state] || PHOTO_STATES.unreadable));
-    return view;
+    slot.replaceChildren(el('div', { class: 'muted' }, PHOTO_STATES[read.state] || PHOTO_STATES.unreadable));
+    return;
   }
   const words = el('div', { class: 'read' }, read.text);
   const status = el('div', { class: 'muted' }, photo.fixed ? `已照你改的告訴${HCA}。` : '');
   const fix = el('button', { class: 'ghost', style: 'font-size:15px' }, '改正');
-  const first = read.text.split('\n')[0].slice(0, 16);
-  const shown = el('details', {}, el('summary', {}, `${HCA} 讀到的字：${first}…（點開看全部）`), words, el('div', { class: 'row' }, fix), status);
+  const glance = el('summary', {}, `${HCA} 讀到的字：${readGlance(read.text)}`);
   fix.addEventListener('click', () => {
     const box = el('textarea', {});
     box.value = read.text;
@@ -1540,31 +1583,33 @@ function photoView(handle, photo) {
       photo.fixed = true;
       handle.keep();
       words.textContent = text;
+      glance.textContent = `${HCA} 讀到的字：${readGlance(text)}`;
       editing.replaceWith(words);
       fix.hidden = false;
       status.textContent = `已照你改的告訴${HCA}。`;
     });
   });
-  view.append(shown);
-  return view;
+  slot.replaceChildren(el('details', {}, glance, words, el('div', { class: 'row' }, fix), status));
 }
-function showPhotos(handle) {
-  handle.shelf.replaceChildren(...(handle.qa.photos || []).map((photo) => photoView(handle, photo)));
-}
-// What HCA read on the photos of a question asked here. One for a question no longer on this page is let go.
-function photosRead(reply) {
+// What HCA read on the photos of a question asked here (message `id`). Each message is taken once, and what the
+// person put right stays. True if it was for a question on this page; one that is not is passed to the other
+// pages of this person in this browser, which may be the one that asked.
+function photosRead(reply, id = '') {
   const handle = asked.find(({ qa }) => qa.request && qa.request === String(reply.request || ''));
-  if (!handle || !Array.isArray(reply.photos)) return;
+  if (!handle || !Array.isArray(reply.photos)) return false;
+  if (id && (handle.qa.took || []).includes(id)) return true;
+  if (id) handle.qa.took = [...(handle.qa.took || []), id];
   for (const item of reply.photos) {
     const photo = (handle.qa.photos || []).find((one) => one.id === String((item && item.id) || ''));
-    if (!photo) continue;
+    if (!photo || photo.fixed) continue;
     const state = String(item.state || '');
     photo.read = state === 'read' && String(item.text || '').trim()
       ? { state, text: String(item.text).slice(0, READ_TEXT_MAX) }
       : { state: PHOTO_STATES[state] ? state : 'unreadable' };
+    showRead(handle, photo);
   }
   handle.keep();
-  showPhotos(handle);
+  return true;
 }
 // `said`: the words of a quick button; without it, what is in the box, with the photos picked for it.
 async function ask(said = null) {
@@ -1582,18 +1627,24 @@ async function ask(said = null) {
   const notAsked = async (text) => {
     card.busy = false;
     if (card.gone) return;
+    waits.delete(`prep:${card.qa.id}`);
+    listWaits();
     await card.take({ block: { type: 'fail', text } });
     if (!$('#question').value && !picked.length) { $('#question').value = prompt; picked = photos; showPicked(); }
     else for (const item of photos) URL.revokeObjectURL(item.url);
   };
+  // Cleared or signed out meanwhile: what was picked is let go, and the other pages stop waiting on it.
+  const gone = () => { for (const item of photos) URL.revokeObjectURL(item.url); waits.delete(`prep:${card.qa.id}`); listWaits(); };
   const body = { type: 'cloudyfami.hca.request', v: 1, text: prompt };
+  // Another page of this person that opens meanwhile sees this card from the records: it is still being got ready.
+  if (photos.length) { waits.add(`prep:${card.qa.id}`); listWaits(); }
   // Every photo is drawn before any is sent, so one that cannot be leaves none behind at HCA.
   const ready = [];
   for (const [index, item] of photos.entries()) {
     card.state.textContent = `準備第 ${index + 1} 張照片…`;
     const photo = await readyPhoto(item.file);
-    if (card.gone) return;
-    if (!photo) { await notAsked(`第 ${index + 1} 張照片讀不出來，問題沒有送出。請改用截圖或重拍，或拿掉它再問。`); return; }
+    if (card.gone) { gone(); return; }
+    if (photo.failed) { await notAsked(`第 ${index + 1} 張照片${photo.failed}。問題沒有送出。`); return; }
     ready.push(photo);
   }
   for (const [index, photo] of ready.entries()) {
@@ -1605,13 +1656,14 @@ async function ask(said = null) {
       await notAsked(`第 ${index + 1} 張照片沒有傳成功，問題沒有送出。${plain(error, HCA)}`);
       return;
     }
-    if (card.gone) return;
+    if (card.gone) { gone(); return; }
     await keepFile(`${card.qa.id}/${id}`, card.qa.at, photo.bytes);
     const kept = { id, size: photo.bytes.length, width: photo.width, height: photo.height, sha256: photo.sha256, read: null };
     card.qa.photos.push(kept);
     card.shelf.append(photoView(card, kept));
   }
   for (const item of photos) URL.revokeObjectURL(item.url);
+  waits.delete(`prep:${card.qa.id}`);
   if ((card.qa.photos || []).length) {
     body.photos = card.qa.photos.map(({ id, size, width, height, sha256 }) => ({ id, size, type: 'image/jpeg', width, height, sha256 }));
     Object.assign(card.qa, { open: 'sent', changed: Date.now() / 1000 });
@@ -1628,9 +1680,8 @@ async function ask(said = null) {
   // HCA says what it read before it answers; an HCA that did not read them says nothing about them.
   if ((card.qa.photos || []).length) setTimeout(() => {
     if (card.gone || card.qa.photos.every((photo) => photo.read)) return;
-    for (const photo of card.qa.photos) if (!photo.read) photo.read = { state: 'unread' };
+    for (const photo of card.qa.photos) if (!photo.read) { photo.read = { state: 'unread' }; showRead(card, photo); }
     card.keep();
-    showPhotos(card);
   }, PHOTO_READ_WAIT);
 }
 
@@ -1732,7 +1783,11 @@ async function lateHca(sender, plainBytes, at, id) {
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
   if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.photo')) {
     // What HCA read on photos asked about here; anything else about photos (a later version's) is never a card.
-    try { if (reply.type === 'cloudyfami.hca.photo.read' && sender === helpers.record) photosRead(reply); } catch (_) { /* nothing else stops */ }
+    try {
+      if (reply.type === 'cloudyfami.hca.photo.read' && sender === helpers.record && !photosRead(reply, id) && pages) {
+        pages.postMessage({ photosRead: reply, id, me });
+      }
+    } catch (_) { /* nothing else stops */ }
     return;
   }
   // The answer to a question asked here, or a further part of it, goes on that question's card. A note HCA sends

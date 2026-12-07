@@ -1191,7 +1191,10 @@ function askCard(prompt, label = '', entry = null, more = {}) {
       qa.took = [...(qa.took || []), id];
     }
     const was = qa.open;
-    if (reading.open) qa.open = reading.open; else delete qa.open;
+    // An older word on how the question stands (a lower `seq`) does not undo a newer one.
+    const stale = !!reading.seq && reading.seq < (qa.seq || 0);
+    if (reading.seq && !stale) qa.seq = reading.seq;
+    if (!stale) { if (reading.open) qa.open = reading.open; else delete qa.open; }
     if (qa.open !== was) { qa.changed = Date.now() / 1000; applyLook(); }  // a quick button waits on its question
     // HCA takes one message at a time: when it says it is working on this question, it no longer is on another.
     if (qa.open === 'working') {
@@ -1236,7 +1239,8 @@ function dropCards() {
   showUnread();
 }
 function renderBlock(card, qa, block, save = () => keepEntry(qa)) {
-  if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text)));
+  if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text),
+    (block.cites || []).length ? el('div', { class: 'muted' }, `根據：${block.cites.join('、')}`) : null));
   else if (block.type === 'facts') card.append(factsBlock(block.reply));
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
@@ -1285,7 +1289,7 @@ function actions(qa, block, save) {
 const NOT_AN_ANSWER = /請再問一次。$/;
 function agreeable(block) {
   const reply = block.type === 'hca' ? block.reply || {} : {};
-  return !!blockText(block) && !NOT_AN_ANSWER.test(blockText(block)) && reply.status !== 'error' && !reply.confirm;
+  return !!blockText(block) && !block.plain && !NOT_AN_ANSWER.test(blockText(block)) && reply.status !== 'error' && !reply.confirm;
 }
 function thumb(qa, block, save, status) {
   const button = el('button', { class: 'thumb', 'aria-label': '贊同這個回答' });
@@ -1377,18 +1381,35 @@ function hcaBlock(reply, raw, from) {
 }
 // What a message from HCA is to the question it belongs to: { block: what to show, if anything; open: what is still
 // coming, if anything; request: the question's id, when HCA names it }.
-// HCA is to say this itself: {"type": "cloudyfami.hca.say", "v": 1, "request": id, "text": "...", "state":
-// "working" | "handed"}. Until it does it sends plain text, and the two sentences that mean more is coming are
-// its fixed ones (hca-agent home_record.py: STILL_WORKING, FORWARDED), after what the family calls the person.
+// HCA says it itself (hca-agent home_record.py, docs/hca-capability-interface-design 6.1):
+//   {"type": "cloudyfami.hca.say", "v": 1, "request": the question's message id, "seq": 1, 2, … for that question,
+//    "final": true when nothing more comes, "state": received | working | handed | busy | answered | refused | failed,
+//    "text": "...", "cites": [{"ref", "kind", "who", "at", "source", "label"?}], "via": "home"}
+// `working`, `handed` and `busy` (put off, taken up again later) mean more is coming, unless `final`. A message
+// with a lower `seq` than one already taken changes nothing about that (two pages, a late delivery). The fixed
+// sentences that only say how it stands are not shown as answers. An HCA from before `say` sends plain text, and
+// the two sentences that mean more is coming are its fixed ones (STILL_WORKING, FORWARDED), after what the family
+// calls the person.
 const STILL_WORKING = '還在查，請稍等一下。';
 const FORWARDED = '這件事已交給家裡的助理處理，有結果會再告訴你。';
 const ASSISTANT_SAYS = '家裡的助理：';
+const SAY_OPEN = { working: 'working', handed: 'handed', busy: 'working' };
 const says = (text, sentence) => text === sentence || (text.endsWith(`，${sentence}`) && text.length - sentence.length <= 13);
 function hcaReading(reply, raw, from) {
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.say') {
     const text = String(reply.text || '');
-    return { block: text ? { type: 'answer', text } : null, open: ['working', 'handed'].includes(reply.state) ? reply.state : '',
-      request: typeof reply.request === 'string' ? reply.request : '' };
+    const state = String(reply.state || '');
+    const request = typeof reply.request === 'string' ? reply.request : '';
+    const seq = Number.isSafeInteger(reply.seq) && reply.seq > 0 ? reply.seq : 0;
+    const open = reply.final === true ? '' : SAY_OPEN[state] || '';
+    if (!text || (state === 'working' && says(text, STILL_WORKING)) || (state === 'handed' && says(text, FORWARDED))) {
+      return { block: null, open, request, seq };
+    }
+    const cites = (Array.isArray(reply.cites) ? reply.cites : []).map((cite) => cite && typeof cite.label === 'string' ? cite.label.trim() : '')
+      .filter(Boolean).slice(0, 5);
+    const block = state === 'failed' ? { type: 'fail', text } : state === 'busy' ? { type: 'meta', text }
+      : { type: 'answer', text, ...(state === 'refused' || state === 'received' ? { plain: true } : {}), ...(cites.length ? { cites } : {}) };
+    return { block, open, request, seq };
   }
   if (reply && typeof reply === 'object') return { block: hcaBlock(reply, raw, from), open: '', request: '' };
   if (says(raw, STILL_WORKING)) return { block: null, open: 'working', request: '' };

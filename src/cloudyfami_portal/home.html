@@ -189,6 +189,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <div id="askPhotos" class="photos"></div>
         <div class="row">
           <button id="askGo">問</button>
+          <button id="askVoice" class="ghost" aria-pressed="false">🎤 按這裡說話</button>
           <button id="askAttach" class="ghost">附照片</button>
           <input type="file" id="askFile" accept="image/*" multiple hidden>
         </div>
@@ -2043,6 +2044,7 @@ function signOut(reason = '') {
   closeKeeping();
   dropCards();
   // What the person had written and picked for a next question leaves with them.
+  stopVoice();
   $('#question').value = '';
   dropPicked();
   token = '';
@@ -2375,7 +2377,100 @@ $('#file').addEventListener('change', async () => {
   $('#file').value = '';
   if (file) { $('#attach').disabled = true; await sendFile(file); $('#attach').disabled = false; }
 });
-$('#askGo').addEventListener('click', () => ask());
+// ---- saying a question instead of typing it (the user, 2026-12-07: 「我還以為開始支援語音輸入了」) ----
+// The browser's own speech recognition writes what is said into the box; nothing is asked until the person taps
+// 「問」. On an iPhone that is Apple's speech service, as with the keyboard's dictation; on Android, Google's.
+// Safari ends a piece at a pause, so another is begun at once until the person taps 「說完了」 or a minute has
+// gone, and each piece's words go into the box as it ends (iOS 18 dropped words held across a pause). Where the
+// browser has none, or it fails, the button teaches the keyboard's microphone instead.
+const VOICE_LONGEST = 60000;
+const VOICE_TOLD = () => `cloudyfami-voice-told${STORE}/${me}`;
+const VOICE_FAILED = {
+  'not-allowed': '這支手機沒有允許這個頁面使用麥克風或語音辨識。',
+  'service-not-allowed': '這支手機現在不能在網頁上用語音辨識（可能沒有開 Siri 或聽寫）。',
+  'audio-capture': '找不到可以用的麥克風。',
+  network: '語音辨識現在連不上。',
+  'language-not-supported': '這支手機的語音辨識不支援國語。',
+};
+const VOICE_QUICK = 1000;      // a piece ended this soon with nothing heard, three times running: it is not listening
+const voice = { on: false, recognizer: null, until: 0, kept: '', failed: '', quick: 0 };
+const recognizerKind = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
+function voiceHelp(why = '') {
+  note('#askNote', `${why}請點一下問題格子，再按鍵盤上的麥克風 🎤 說話。說完看一下字對不對，再按「問」。`, why ? 'bad' : '');
+}
+function showVoice() {
+  $('#askVoice').textContent = voice.on ? '說完了' : '🎤 按這裡說話';
+  $('#askVoice').className = voice.on ? '' : 'ghost';
+  $('#askVoice').setAttribute('aria-pressed', String(voice.on));
+}
+function stopVoice() {
+  if (!voice.on) return;
+  voice.on = false;
+  try { if (voice.recognizer) voice.recognizer.abort(); } catch (_) { /* already ended */ }
+  voice.recognizer = null;
+  showVoice();
+}
+function listenOnce() {
+  const Kind = recognizerKind();
+  const recognizer = new Kind();
+  recognizer.lang = 'zh-TW';
+  recognizer.interimResults = true;
+  recognizer.continuous = false;
+  recognizer.maxAlternatives = 1;
+  let heard = '';
+  const began = Date.now();
+  recognizer.onresult = (event) => {
+    let done = '', coming = '';
+    for (const result of event.results) {
+      if (result.isFinal) done += result[0].transcript; else coming += result[0].transcript;
+    }
+    heard = done + coming;
+    $('#question').value = voice.kept + heard;
+  };
+  recognizer.onerror = (event) => { voice.failed = String(event.error || ''); };
+  recognizer.onend = () => {
+    if (voice.recognizer !== recognizer) return;  // stopped by the person: what was heard stays as it is
+    voice.kept += heard;
+    $('#question').value = voice.kept;
+    const failed = voice.failed;
+    voice.failed = '';
+    if (failed && failed !== 'no-speech' && failed !== 'aborted') {
+      stopVoice();
+      voiceHelp(VOICE_FAILED[failed] || '這次沒有聽成功。');
+      return;
+    }
+    voice.quick = !heard && Date.now() - began < VOICE_QUICK ? voice.quick + 1 : 0;
+    if (voice.quick >= 3) {
+      stopVoice();
+      voiceHelp('這支手機的語音辨識一開就停。');
+      return;
+    }
+    if (voice.on && Date.now() < voice.until) {
+      try { listenOnce(); } catch (_) { stopVoice(); voiceHelp('這次沒有聽成功。'); }
+    } else {
+      stopVoice();
+      note('#askNote', '請看一下字對不對，再按「問」。');
+    }
+  };
+  voice.recognizer = recognizer;
+  recognizer.start();
+}
+$('#askVoice').addEventListener('click', () => {
+  if (voice.on) { stopVoice(); note('#askNote', '請看一下字對不對，再按「問」。'); return; }
+  if (!recognizerKind()) { voiceHelp(); return; }
+  voice.on = true;
+  voice.until = Date.now() + VOICE_LONGEST;
+  voice.kept = $('#question').value;
+  voice.failed = '';
+  voice.quick = 0;
+  showVoice();
+  const told = kept(VOICE_TOLD()) === '1';
+  note('#askNote', told ? '正在聽…說完請按「說完了」。'
+    : '正在聽…說完請按「說完了」。聲音由手機和 Apple（Android 手機是 Google）變成文字，Cloudyfami 只收到格子裡的字。');
+  keep(VOICE_TOLD(), '1');
+  try { listenOnce(); } catch (_) { stopVoice(); voiceHelp('這支手機現在不能在網頁上用語音辨識。'); }
+});
+$('#askGo').addEventListener('click', () => { stopVoice(); ask(); });
 $('#askAttach').addEventListener('click', () => $('#askFile').click());
 $('#askFile').addEventListener('change', () => { pick([...$('#askFile').files]); $('#askFile').value = ''; });
 $('#addGo').addEventListener('click', async () => {
@@ -2410,7 +2505,7 @@ for (const button of document.querySelectorAll('nav button')) button.addEventLis
 // Out of sight this page takes nothing from the inbox: an iPhone freezes it there, and what a frozen page takes
 // waits a minute for the platform to hand it out again (2026-12-07). In sight again, it collects what came.
 function inSight() {
-  if (document.visibilityState === 'visible') { listWaits(); resumeInbox(); } else { holdInbox(); listWaits(); }
+  if (document.visibilityState === 'visible') { listWaits(); resumeInbox(); } else { holdInbox(); listWaits(); stopVoice(); }
 }
 inSight();
 document.addEventListener('visibilitychange', () => {

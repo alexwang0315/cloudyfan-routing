@@ -262,3 +262,22 @@ def test_ask_chat_gets_the_workers_turn_and_a_worker_without_chat_says_so(link, 
     assert done.message['content'] == '結果：有一人'
     refused = ask_chat(asker, '只會單題', ChatRequest(CONVERSATION), timeout=20, poll=1)
     assert refused.status == 'error' and refused.code == 'chat_not_supported'
+
+
+def test_chat_content_may_be_text_and_image_blocks():
+    """ADR 0050 附照片第二段：內容可以是一串 text／image 區塊；平台只檢查形狀，
+    圖片的格式、張數、大小與位置由算力端檢查並回錯誤代碼。"""
+    blocks = [{'type': 'text', 'text': '這是什麼菜？'},
+              {'type': 'image', 'media_type': 'image/jpeg', 'data': '/9j/4AAQ'}]
+    chat = ChatRequest([{'role': 'user', 'content': blocks}])
+    assert ChatRequest.from_body(chat.to_body()) == chat
+    # 平台不替算力端判斷張數與格式：五張、未支援的格式照樣送到，由算力端回 image_too_many／image_unsupported
+    many = [{'type': 'image', 'media_type': 'image/gif', 'data': 'R0lG'}] * 5
+    assert ChatRequest([{'role': 'user', 'content': many}]).messages[0]['content'] == many
+    bad_shapes = [[], [{'type': 'video', 'data': 'x'}], [{'type': 'text'}], [{'type': 'text', 'text': 1}],
+                  [{'type': 'image', 'media_type': 'image/png'}],
+                  [{'type': 'image', 'media_type': 'image/png', 'data': 'x', 'url': 'https://example.com/a.png'}],
+                  ['純文字'], [{'text': 'x'}]]
+    for bad in bad_shapes:
+        with pytest.raises(ComputeError):
+            ChatRequest([{'role': 'user', 'content': bad}])

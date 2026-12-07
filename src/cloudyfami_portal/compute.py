@@ -123,6 +123,27 @@ def _check_tool_calls(calls):
             raise ComputeError('each tool call needs id and name (text) and arguments (an object)')
 
 
+def _check_content_blocks(blocks):
+    """對話內容可以是一串內容（ADR 0050 附照片第二段）：``{"type": "text", "text": ...}`` 與
+    ``{"type": "image", "media_type": ..., "data": "<base64>"}``。平台只檢查形狀；圖片的格式、張數、大小與
+    只能放在 user 訊息這些規則由算力端（MRC）檢查並回固定錯誤代碼（image_unsupported、image_too_large、
+    image_too_many），提問端才拿得到代碼。整則訊息照舊受平台單則訊息的大小上限管。"""
+    if not blocks:
+        raise ComputeError('a content list needs at least one block')
+    for block in blocks:
+        if not isinstance(block, dict) or not isinstance(block.get('type'), str):
+            raise ComputeError('each content block needs a type')
+        if block['type'] == 'text':
+            if set(block) != {'type', 'text'} or not isinstance(block['text'], str):
+                raise ComputeError('a text block is {"type": "text", "text": ...}')
+        elif block['type'] == 'image':
+            if set(block) != {'type', 'media_type', 'data'} or not all(
+                    isinstance(block[key], str) for key in ('media_type', 'data')):
+                raise ComputeError('an image block is {"type": "image", "media_type": ..., "data": "<base64>"}')
+        else:
+            raise ComputeError('content blocks are text or image')
+
+
 def _check_message(message):
     if not isinstance(message, dict) or message.get('role') not in ROLES:
         raise ComputeError(f'each message needs a role, one of {", ".join(ROLES)}')
@@ -131,8 +152,11 @@ def _check_message(message):
         | ({'tool_call_id'} if role == 'tool' else set())
     if set(message) - allowed:
         raise ComputeError(f'a {role} message may only have ' + ', '.join(sorted(allowed)))
-    if not isinstance(message.get('content', ''), str):
-        raise ComputeError('message content must be text')
+    content = message.get('content', '')
+    if isinstance(content, list):
+        _check_content_blocks(content)
+    elif not isinstance(content, str):
+        raise ComputeError('message content must be text or a list of content blocks')
     if role == 'assistant' and 'tool_calls' in message:
         _check_tool_calls(message['tool_calls'])
     if role == 'tool' and not (isinstance(message.get('tool_call_id'), str) and message['tool_call_id']):

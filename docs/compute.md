@@ -126,3 +126,16 @@ python3 -m cloudyfami_portal ask "長輩夜裡跌倒要注意什麼？" --max-co
 - `data_class`、`prefer`、`max_cost_usd`、`max_output_tokens`、`overrides` 的意思與單題請求相同。
 - 回覆代號照舊由請求代號算出，重送只留一份。不支援對話的算力端回 `error`、`code` 為 `chat_not_supported`。
 - 程式：`ChatRequest`、`ChatReply`、`ask_chat`；`serve(..., chat=處理函式)` 讓算力端同時收兩種請求。
+
+### 對話裡的圖片（ADR 0050 附照片第二段，2026-12-08）
+
+白話：家人主動附給 HCA 的照片，在那一戶的開關打開時，可以放進對話交給模型看（例如一桌菜、沒有字的照片）。
+
+- `content` 可以是字串（照舊），或一串內容：`{"type": "text", "text": "…"}` 與
+  `{"type": "image", "media_type": "image/jpeg|image/png|image/webp", "data": "<base64>"}`。
+- 平台只檢查形狀（區塊種類與欄位）。下面這些規則由算力端（MRC）檢查，不合格回 `status` 為 `error`、`cost_usd` 為 0，
+  不呼叫模型：圖片只能在 `user` 訊息、格式只收上面三種且內容要對得上、base64 要能解碼（`image_unsupported`）；
+  一次最多 4 張（`image_too_many`）；每張解碼後不超過 2 MiB（`image_too_large`）。
+  沒有收得下圖片的模型時（例如只收文字的本機算力端）也回 `image_unsupported`，不會丟掉圖片照樣回答。
+- 整則訊息照舊受平台單則訊息上限管（客戶端預設 1 MiB，管理員可改）。base64 與加密封裝會讓大小變成約 1.33 倍，
+  所以預設上限下，一則對話裡所有圖片原始大小合計要在約 750 KB 以內；提問端應先把照片縮小（長邊 1,568 像素、JPEG）。

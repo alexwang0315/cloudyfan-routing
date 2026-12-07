@@ -75,6 +75,13 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .list { display: flex; flex-direction: column; gap: 10px; }
 .msg { border-radius: 12px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); }
 .msg.mine { background: var(--mine); }
+.photos { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.photos:empty { display: none; }
+.photo { display: flex; flex-direction: column; gap: 4px; max-width: 100%; }
+.photo img { width: 96px; height: 96px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); background: var(--card); }
+.photo .read { white-space: pre-wrap; word-break: break-word; }
+.photo textarea { min-height: 120px; }
+.msg .photos .photo { flex: 1 1 100%; }
 .msg .meta { font-size: 13px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
 .msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
 .msg .state { font-size: 13px; }
@@ -179,7 +186,12 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <div id="quick" class="row" hidden></div>
         <label for="question">問題</label>
         <textarea id="question" placeholder="例如：備用鑰匙上次收在哪裡？這週末適合去陽明山嗎？"></textarea>
-        <div class="row"><button id="askGo">問</button></div>
+        <div id="askPhotos" class="photos"></div>
+        <div class="row">
+          <button id="askGo">問</button>
+          <button id="askAttach" class="ghost">附照片</button>
+          <input type="file" id="askFile" accept="image/*" multiple hidden>
+        </div>
         <div id="askNote" class="note"></div>
       </section>
       <p id="more" hidden></p>
@@ -552,7 +564,7 @@ async function keptFile(id) {
   catch (_) { return null; }
 }
 // Every entry still within the limits, oldest first. Older than 30 days, or beyond the newest 500, is deleted, and
-// files no entry points to. A row that does not open is left alone (the key may only be unreadable for now) and
+// files no entry points to (a file is kept under its entry's id, or under `<entry id>/<more>`: a question's photos). A row that does not open is left alone (the key may only be unreadable for now) and
 // goes when it is 30 days old.
 async function keptEntries() {
   if (!keeping.db) return [];
@@ -573,7 +585,7 @@ async function keptEntries() {
   entries.sort((a, b) => a.at - b.at);
   drop.push(...entries.splice(0, Math.max(0, entries.length - KEEP_MAX)).map((entry) => entry.id));
   const alive = new Set([...entries.map((entry) => entry.id), ...unopened]);
-  const orphans = files.filter((id) => !alive.has(id));
+  const orphans = files.filter((id) => !alive.has(String(id).split('/')[0]));
   if (drop.length) keepingCall('items', 'readwrite', (store) => { drop.forEach((id) => store.delete(id)); return store.count(); }).catch(() => {});
   if (orphans.length) keepingCall('files', 'readwrite', (store) => { orphans.forEach((id) => store.delete(id)); return store.count(); }).catch(() => {});
   return entries;
@@ -1124,11 +1136,11 @@ function plainRefusal(reply) {
 // have, so what HCA sends for it lands on this card, after a reload too; `took` are the messages already on it.
 // `open` says more is coming: 'sent' (no answer yet), 'working' (HCA said it is still at it) or 'handed' (HCA
 // passed it to the household's assistant), since `changed`. It is absent once nothing more is expected.
-const OPEN_TEXT = { sent: `已送出，等${HCA} 回答`, working: `${HCA} 還在查`, handed: '已交給家裡的助理去查，通常要 1～3 分鐘' };
+const OPEN_TEXT = { preparing: '準備照片', sent: `已送出，等${HCA} 回答`, working: `${HCA} 還在查`, handed: '已交給家裡的助理去查，通常要 1～3 分鐘' };
 const WAITED_LONG = 600;  // seconds after which an open card stops counting
 // Seconds in one state after which a card stops expecting more, so that it does not take what belongs to a later
 // question. HCA's own turn is short; the assistant's errand and a question HCA has not taken yet may run long.
-const GIVE_UP = { sent: 1800, working: 600, handed: 1800 };
+const GIVE_UP = { preparing: 1800, sent: 1800, working: 600, handed: 1800 };
 const GAVE_UP = { block: { type: 'meta', text: '沒有等到回答。回答之後到了，會出現在這一頁。' } };
 const CONTENT = new Set(['answer', 'facts', 'hca']);
 const span = (seconds) => seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
@@ -1141,12 +1153,20 @@ function showOpen({ qa, state }) {
 function askCard(prompt, label = '', entry = null, more = {}) {
   const qa = entry || { kind: 'qa', id: randomId(), at: Date.now() / 1000, label, prompt, blocks: [], ...more };
   if (!OPEN_TEXT[qa.open]) delete qa.open;
+  // The page went away while its photos were being sent: the question was never asked, and no answer is coming.
+  if (entry && qa.open === 'preparing') {
+    delete qa.open;
+    qa.blocks.push({ type: 'fail', text: '照片還在傳的時候頁面被關掉了，問題沒有送出。請再問一次。' });
+  }
   const state = el('div', { class: 'state warn' }, '想一下…');
-  const card = el('div', { class: qa.prompt ? 'msg mine' : 'msg' }, el('div', { class: 'meta' }, qa.label, when(qa.at)),
-    qa.prompt ? el('div', { class: 'text' }, qa.prompt) : null, state);
+  const shelf = el('div', { class: 'photos' });
+  const mine = !!qa.prompt || Array.isArray(qa.photos);  // photos alone are a question too
+  const card = el('div', { class: mine ? 'msg mine' : 'msg' }, el('div', { class: 'meta' }, qa.label, when(qa.at)),
+    qa.prompt ? el('div', { class: 'text' }, qa.prompt) : null, shelf, state);
   $('#answers').prepend(card);
   const kept = entry ? Promise.resolve() : keepEntry(qa);
-  const handle = { card, state, qa, kept, busy: false, gone: false };
+  const handle = { card, state, qa, kept, busy: false, gone: false, shelf };
+  for (const photo of qa.photos || []) shelf.append(photoView(handle, photo));
   // A card the person cleared keeps nothing more: a question still waiting then would come back after a reload.
   handle.keep = () => handle.gone ? Promise.resolve() : keepEntry(qa);
   // The line saying what is still coming stays under everything that has come.
@@ -1284,12 +1304,12 @@ function thumb(qa, block, save, status) {
 // JSON in `reply` (or as text in `raw`) with the id and time of the message it came in, or { failed: plain words }.
 // HCA acknowledges a message only once its reply is out, and a turn takes a minute or two (Hermes starts
 // first), so "taken but not acknowledged" means it is working, not that it refused this phone.
-async function sendAndWait(worker, body, state, { timeout = 900, onIds = null } = {}) {
+async function sendAndWait(worker, body, state, { timeout = 900, onIds = null, since = 0 } = {}) {
   const id = randomId();
   const answerId = await replyId(id, worker, me);
   if (onIds) onIds(id, answerId);
   const who = shownName(worker);
-  const started = Date.now();
+  const started = since || Date.now();  // `since`: when the person tapped, if sending the photos took a while
   let stage = `交給${who}…`;
   const ticker = setInterval(async () => {
     const seconds = Math.floor((Date.now() - started) / 1000);
@@ -1405,24 +1425,213 @@ function hcaReplyBlock(card, reply, qa, from) {
   }
   card.append(block);
 }
-// `said`: the words of a quick button; without it, what is in the box.
+// ---- photos with a question (ADR 0050, first part: the household's HCA reads the words on them, at home) ----
+//   {"type": "cloudyfami.hca.request", "v": 1, "text": what the person wrote, or "" for photos alone,
+//    "photos": [{"id": the file transfer's message id, "size", "type": "image/jpeg", "width", "height", "sha256"}]}
+// The photos go first, as file transfers to the household's HCA, so it holds them when the question names them.
+// HCA first says what it read on each, as a message of its own naming the question:
+//   {"type": "cloudyfami.hca.photo.read", "v": 1, "request": the question's message id,
+//    "photos": [{"id", "state": "read" | "no_text" | "unreadable" | "missing", "text"}]}
+// and then answers as to any question. The person may put right what it read:
+//   {"type": "cloudyfami.hca.photo.fix", "v": 1, "photo": its id, "text": the words as they are}
+// Photos only, for now: position and other files wait (2026-12-07, the main thread).
+const ASK_PHOTOS = 3;
+const PHOTO_SIDE = 2048;              // the longer side as sent: words read better with more pixels to a letter
+const PHOTO_QUALITY = 0.85;
+const PHOTO_MAX = 10 * 1024 * 1024;   // HCA reads none larger; a photo drawn as above is far smaller
+const PHOTO_READ_WAIT = 10000;        // after the answer, how long what HCA read may still be on its way
+const READ_TEXT_MAX = 4000;
+const PHOTO_STATES = {
+  no_text: `這張照片上${HCA} 讀不到字。`,
+  unreadable: `${HCA} 沒有讀到這張照片，請再傳一次。`,
+  missing: `${HCA} 沒有收到這張照片，請再傳一次。`,
+  unread: `${HCA} 這次沒有讀這張照片（可能還沒更新）。請直接打字告訴它照片上寫了什麼。`,
+};
+let picked = [];   // { file, url } for the next question asked from the box
+function showPicked() {
+  $('#askPhotos').replaceChildren(...picked.map((item) => el('div', { class: 'photo' },
+    el('img', { src: item.url, alt: '要附上的照片' }),
+    el('button', { class: 'quiet', onclick: () => { URL.revokeObjectURL(item.url); picked = picked.filter((other) => other !== item); showPicked(); } }, '拿掉'))));
+  $('#askAttach').textContent = picked.length ? '再附一張' : '附照片';
+}
+function pick(files) {
+  const refused = [];
+  for (const file of files) {
+    if (picked.length >= ASK_PHOTOS) { refused.push(`一題最多附 ${ASK_PHOTOS} 張照片。`); break; }
+    if (!/^image\//.test(file.type)) refused.push(`「${file.name}」不是照片，現在只能附照片。`);
+    else if (file.size < 1) refused.push(`「${file.name}」是空的，沒有加上。`);
+    else picked.push({ file, url: URL.createObjectURL(file) });
+  }
+  note('#askNote', refused.join(''), refused.length ? 'bad' : '');
+  showPicked();
+}
+function dropPicked() {
+  for (const item of picked) URL.revokeObjectURL(item.url);
+  picked = [];
+  showPicked();
+}
+// A photo is drawn again before it goes: smaller than the several megabytes a phone takes, turned the way it was
+// held, and without where and when it was taken, which the person did not choose to send. One this browser
+// cannot draw (a HEIC it does not open) is not sent as it is. Null then.
+async function readyPhoto(file) {
+  let picture = null;
+  try {
+    picture = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const scale = Math.min(1, PHOTO_SIDE / Math.max(picture.width, picture.height));
+    const canvas = el('canvas', { width: Math.round(picture.width * scale), height: Math.round(picture.height * scale) });
+    const pen = canvas.getContext('2d');
+    pen.imageSmoothingQuality = 'high';  // small print on a menu or a receipt stays readable
+    pen.fillStyle = '#fff';              // a see-through picture gets a white ground, not a black one
+    pen.fillRect(0, 0, canvas.width, canvas.height);
+    pen.drawImage(picture, 0, 0, canvas.width, canvas.height);
+    const drawn = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', PHOTO_QUALITY));
+    if (!drawn) return null;
+    const bytes = new Uint8Array(await drawn.arrayBuffer());
+    if (bytes.length > PHOTO_MAX) return null;
+    const sha256 = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+    return { bytes, width: canvas.width, height: canvas.height, sha256 };
+  } catch (_) { return null; }
+  finally { if (picture) picture.close(); }  // a photo opened is some hundred megabytes
+}
+// One photo on a question's card: the picture as kept on this phone, and what HCA read on it, which the person
+// may put right. `photo`: { id, size, width, height, sha256, read: null | { state, text }, fixed }.
+function photoView(handle, photo) {
+  const picture = el('img', { alt: '附上的照片' });
+  keptFile(`${handle.qa.id}/${photo.id}`).then((bytes) => {
+    if (bytes) picture.src = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+    else picture.replaceWith(el('div', { class: 'muted' }, '（照片沒有留在這支手機上）'));
+  });
+  const view = el('div', { class: 'photo' }, picture);
+  const read = photo.read;
+  if (!read) return view;
+  if (read.state !== 'read') {
+    view.append(el('div', { class: 'muted' }, PHOTO_STATES[read.state] || PHOTO_STATES.unreadable));
+    return view;
+  }
+  const words = el('div', { class: 'read' }, read.text);
+  const status = el('div', { class: 'muted' }, photo.fixed ? `已照你改的告訴${HCA}。` : '');
+  const fix = el('button', { class: 'ghost', style: 'font-size:15px' }, '改正');
+  const first = read.text.split('\n')[0].slice(0, 16);
+  const shown = el('details', {}, el('summary', {}, `${HCA} 讀到的字：${first}…（點開看全部）`), words, el('div', { class: 'row' }, fix), status);
+  fix.addEventListener('click', () => {
+    const box = el('textarea', {});
+    box.value = read.text;
+    const send = el('button', {}, '送出改正');
+    const cancel = el('button', { class: 'quiet' }, '取消');
+    const editing = el('div', {}, box, el('div', { class: 'row' }, send, cancel));
+    words.replaceWith(editing);
+    fix.hidden = true;
+    box.focus();
+    cancel.addEventListener('click', () => { editing.replaceWith(words); fix.hidden = false; });
+    send.addEventListener('click', async () => {
+      const text = box.value.trim();
+      if (!text) { status.textContent = '請寫下照片上的字再送出。'; box.focus(); return; }
+      send.disabled = cancel.disabled = true;
+      status.textContent = '送出中…';
+      const body = { type: 'cloudyfami.hca.photo.fix', v: 1, photo: photo.id, text };
+      try {
+        await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, handle.qa.to, 'text', encoder.encode(JSON.stringify(body))));
+      } catch (error) {
+        status.textContent = `沒有送出，請再按一次。${plain(error, HCA)}`;
+        send.disabled = cancel.disabled = false;
+        return;
+      }
+      read.text = text;
+      photo.fixed = true;
+      handle.keep();
+      words.textContent = text;
+      editing.replaceWith(words);
+      fix.hidden = false;
+      status.textContent = `已照你改的告訴${HCA}。`;
+    });
+  });
+  view.append(shown);
+  return view;
+}
+function showPhotos(handle) {
+  handle.shelf.replaceChildren(...(handle.qa.photos || []).map((photo) => photoView(handle, photo)));
+}
+// What HCA read on the photos of a question asked here. One for a question no longer on this page is let go.
+function photosRead(reply) {
+  const handle = asked.find(({ qa }) => qa.request && qa.request === String(reply.request || ''));
+  if (!handle || !Array.isArray(reply.photos)) return;
+  for (const item of reply.photos) {
+    const photo = (handle.qa.photos || []).find((one) => one.id === String((item && item.id) || ''));
+    if (!photo) continue;
+    const state = String(item.state || '');
+    photo.read = state === 'read' && String(item.text || '').trim()
+      ? { state, text: String(item.text).slice(0, READ_TEXT_MAX) }
+      : { state: PHOTO_STATES[state] ? state : 'unreadable' };
+  }
+  handle.keep();
+  showPhotos(handle);
+}
+// `said`: the words of a quick button; without it, what is in the box, with the photos picked for it.
 async function ask(said = null) {
   const prompt = said === null ? $('#question').value.trim() : said;
-  if (!prompt) { note('#askNote', '請先寫問題。', 'bad'); $('#question').focus(); return; }
+  const photos = said === null ? picked : [];
+  if (!prompt && !photos.length) { note('#askNote', '請先寫問題，或附一張照片。', 'bad'); $('#question').focus(); return; }
   const hca = hcaName();
   if (!hca) { note('#askNote', `這一戶還沒有接上${HCA}，請告訴 Cloudyfami。`, 'bad'); return; }
   note('#askNote', moved() ? `你換了手機，${HCA} 要先認得這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。` : '');
-  if (said === null) $('#question').value = '';
-  const card = askCard(prompt, `問${HCA}`, null, { to: hca, open: 'sent' });
+  if (said === null) { $('#question').value = ''; picked = []; showPicked(); }
+  const card = askCard(prompt, `問${HCA}`, null, { to: hca, open: photos.length ? 'preparing' : 'sent', ...(photos.length ? { photos: [] } : {}) });
   applyLook();  // a quick button with these words waits with it
   card.busy = true;
-  const result = await sendAndWait(hca, JSON.stringify({ type: 'cloudyfami.hca.request', v: 1, text: prompt }), card.state,
-    { onIds: (request, reply) => { Object.assign(card.qa, { request, reply }); card.keep(); } });
+  // Nothing was asked: what the person wrote and picked goes back in the box, unless they have begun another.
+  const notAsked = async (text) => {
+    card.busy = false;
+    if (card.gone) return;
+    await card.take({ block: { type: 'fail', text } });
+    if (!$('#question').value && !picked.length) { $('#question').value = prompt; picked = photos; showPicked(); }
+    else for (const item of photos) URL.revokeObjectURL(item.url);
+  };
+  const body = { type: 'cloudyfami.hca.request', v: 1, text: prompt };
+  // Every photo is drawn before any is sent, so one that cannot be leaves none behind at HCA.
+  const ready = [];
+  for (const [index, item] of photos.entries()) {
+    card.state.textContent = `準備第 ${index + 1} 張照片…`;
+    const photo = await readyPhoto(item.file);
+    if (card.gone) return;
+    if (!photo) { await notAsked(`第 ${index + 1} 張照片讀不出來，問題沒有送出。請改用截圖或重拍，或拿掉它再問。`); return; }
+    ready.push(photo);
+  }
+  for (const [index, photo] of ready.entries()) {
+    let id;
+    try {
+      id = await sendFileBytes(me, hca, `照片${index + 1}.jpg`, photo.bytes,
+        (step, done, total) => { card.state.textContent = `傳送第 ${index + 1} 張照片… ${Math.round(done / total * 100)}%`; });
+    } catch (error) {
+      await notAsked(`第 ${index + 1} 張照片沒有傳成功，問題沒有送出。${plain(error, HCA)}`);
+      return;
+    }
+    if (card.gone) return;
+    await keepFile(`${card.qa.id}/${id}`, card.qa.at, photo.bytes);
+    const kept = { id, size: photo.bytes.length, width: photo.width, height: photo.height, sha256: photo.sha256, read: null };
+    card.qa.photos.push(kept);
+    card.shelf.append(photoView(card, kept));
+  }
+  for (const item of photos) URL.revokeObjectURL(item.url);
+  if ((card.qa.photos || []).length) {
+    body.photos = card.qa.photos.map(({ id, size, width, height, sha256 }) => ({ id, size, type: 'image/jpeg', width, height, sha256 }));
+    Object.assign(card.qa, { open: 'sent', changed: Date.now() / 1000 });
+  }
+  card.keep();
+  const result = await sendAndWait(hca, JSON.stringify(body), card.state,
+    { since: card.qa.at * 1000, onIds: (request, reply) => { Object.assign(card.qa, { request, reply }); card.keep(); } });
   card.busy = false;
+  if (card.gone) return;
   // A reply that comes after this gave up waiting still lands on the card, by its id.
   if (result.failed) { await card.take({ block: { type: 'fail', text: result.failed } }); return; }
   await card.take(hcaReading(result.reply, result.raw, hca), result.messageId, result.at, hca);
   await result.ack();
+  // HCA says what it read before it answers; an HCA that did not read them says nothing about them.
+  if ((card.qa.photos || []).length) setTimeout(() => {
+    if (card.gone || card.qa.photos.every((photo) => photo.read)) return;
+    for (const photo of card.qa.photos) if (!photo.read) photo.read = { state: 'unread' };
+    card.keep();
+    showPhotos(card);
+  }, PHOTO_READ_WAIT);
 }
 
 // The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
@@ -1521,6 +1730,11 @@ async function lateHca(sender, plainBytes, at, id) {
     return;
   }
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
+  if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.photo')) {
+    // What HCA read on photos asked about here; anything else about photos (a later version's) is never a card.
+    try { if (reply.type === 'cloudyfami.hca.photo.read' && sender === helpers.record) photosRead(reply); } catch (_) { /* nothing else stops */ }
+    return;
+  }
   // The answer to a question asked here, or a further part of it, goes on that question's card. A note HCA sends
   // on its own gets a card of its own. All under 問問題, where people talk with HCA.
   const reading = hcaReading(reply, raw, sender);
@@ -1773,6 +1987,9 @@ function signOut(reason = '') {
   receiving++;
   closeKeeping();
   dropCards();
+  // What the person had written and picked for a next question leaves with them.
+  $('#question').value = '';
+  dropPicked();
   token = '';
   keep(SLOTS.token, '');
   forgetInvites();
@@ -2104,6 +2321,8 @@ $('#file').addEventListener('change', async () => {
   if (file) { $('#attach').disabled = true; await sendFile(file); $('#attach').disabled = false; }
 });
 $('#askGo').addEventListener('click', () => ask());
+$('#askAttach').addEventListener('click', () => $('#askFile').click());
+$('#askFile').addEventListener('change', () => { pick([...$('#askFile').files]); $('#askFile').value = ''; });
 $('#addGo').addEventListener('click', async () => {
   const peer = $('#addName').value.trim();
   if (!peer) { note('#familyNote', '請填對方的名稱。', 'bad'); return; }

@@ -39,14 +39,14 @@ header { position: sticky; top: 0; z-index: 2; background: var(--card); border-b
   padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 header h1 { margin: 0; font-size: 18px; }
 #who { color: var(--muted); font-size: 14px; }
-:root[data-theme] header { background: var(--head); border-bottom: 2px solid var(--trim); }
+:root[data-theme] header { background: var(--head); border-bottom: 2px solid var(--trim); padding-bottom: 9px; }
 :root[data-theme] header h1, :root[data-theme] #who { color: var(--head-ink); }
-:root[data-theme] header h1::before { content: var(--mark); display: inline-block; width: 26px; height: 26px; line-height: 24px;
-  margin-right: 8px; text-align: center; font-size: 16px; font-weight: 400; border: 1px solid var(--trim); border-radius: 6px;
+:root[data-theme] header h1::before { content: var(--mark); display: inline-block; width: 24px; height: 24px; line-height: 22px;
+  margin-right: 8px; text-align: center; font-size: 15px; font-weight: 400; border: 1px solid var(--trim); border-radius: 6px;
   vertical-align: 1px; }
 #greet { margin: 0 0 12px; padding: 10px 12px; text-align: center; font-size: 17px; font-weight: 600; color: var(--accent);
   background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--trim, var(--line)); border-radius: 12px; }
-#more { margin: 14px 0 0; text-align: center; color: var(--muted); font-size: 14px; }
+#more { margin: 0 0 12px; text-align: center; color: var(--muted); font-size: 14px; }
 #more button { text-decoration: underline; }
 #banner { position: sticky; top: 49px; z-index: 2; margin: 0; padding: 10px 16px; font-size: 15px; }
 #banner.bad { background: var(--bad); color: var(--tone-ink); } #banner.warn { background: var(--warn); color: var(--tone-ink); }
@@ -58,6 +58,7 @@ label { display: block; font-size: 15px; color: var(--muted); margin: 10px 0 4px
 input[type=text], input[type=password], textarea, select { width: 100%; min-height: 44px; padding: 10px 12px;
   border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); font: inherit; font-size: 16px; }
 textarea { min-height: 88px; resize: vertical; }
+textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
 button { font: inherit; min-height: 44px; padding: 8px 16px; border-radius: 10px; border: 1px solid var(--accent);
   background: var(--accent); color: var(--accent-ink); cursor: pointer; }
 button.ghost { background: transparent; color: var(--accent); }
@@ -181,8 +182,8 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <div class="row"><button id="askGo">問</button></div>
         <div id="askNote" class="note"></div>
       </section>
-      <div id="answers" class="list"></div>
       <p id="more" hidden></p>
+      <div id="answers" class="list"></div>
     </div>
 
     <div data-tab="family" hidden>
@@ -383,7 +384,7 @@ function showDeviceState() {
     : '這台裝置已登入。';
   $('#deviceState').className = moved() || signConflict ? 'state warn' : '';
 }
-function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDeviceState(); } }
+function confirmedByOthers() { if (moved()) { keep(SLOTS.moved(), ''); showDeviceState(); showNav(); } }
 
 // ---- people this person may write to ----
 let people = [];  // [{ name, reason }] from /v1/contacts, services left out
@@ -426,6 +427,7 @@ async function loadPeople() {
   options($('#trustWho'), people.map((item) => item.name).concat(helpers.record ? [helpers.record] : []));
   for (const option of $('#trustWho').options) option.textContent = shownName(option.value);
   if (!people.length) $('#to').replaceChildren(el('option', { value: '' }, '還沒有可以傳的對象'));
+  peopleKnown = true;
   showNav();
   const RELATION = { phase_one_open: '全開', same_household: '同一戶', same_family: '同一家族', bonded: '連起來的家族',
     mutual: '已互相加入', research: '研究用' };
@@ -729,22 +731,27 @@ const QUICK = { max: 6, label: 12, ask: 100 };
 const EXAMPLES = { max: 3, text: 30 };
 const PLAIN = Object.freeze({ tabs: Object.keys(TABS), theme: null, size: 'normal', quick: [], examples: [], ignored: [] });
 const listed = (table, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(table, key);
-const seconds = (value) => Number.isFinite(value) && value > 0 ? value : 0;
-// Words from a setting: one line of plain text without control or direction marks, at most `max` characters.
+// A time in seconds, this century: milliseconds sent by mistake are no time at all.
+const seconds = (value) => Number.isFinite(value) && value > 0 && value < 4102444800 ? value : 0;
+// Words from a setting: one line of plain text, at most `max` characters, with nothing in it that does not show
+// (control, direction and zero-width marks, blank letters), so two labels that look alike are alike.
 const words = (value, max) => typeof value !== 'string' ? ''
-  : [...value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim()].slice(0, max).join('');
+  : [...value.normalize('NFC').replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/[\p{Cf}\p{Co}\p{Cn}\p{Cs}\u115f\u1160\u2800\u3164\uffa0]/gu, '').replace(/\s+/g, ' ').trim()].slice(0, max).join('');
 // What this page makes of `settings`: every field at its plain value unless it holds a value this page lists.
 function readLook(settings) {
   const look = { ...PLAIN, ignored: [] };
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return look;
   for (const [field, value] of Object.entries(settings).slice(0, 20)) {
     let used = false;
-    if (field === 'tabs' && Array.isArray(value)) {
+    if (field === 'tabs' && Array.isArray(value) && value.every((tab) => listed(TABS, tab))) {
       look.tabs = Object.keys(TABS).filter((tab) => tab === 'ask' || value.includes(tab));  // 問問題 is where it is changed back
-      used = value.every((tab) => listed(TABS, tab));
+      used = true;
     } else if (field === 'theme' && value && typeof value === 'object') {
-      used = value.id === 'default' || listed(THEMES, value.id);
-      if (listed(THEMES, value.id)) look.theme = { id: value.id, day: seconds(value.day), until: seconds(value.until) };
+      // A day or an end this page cannot read leaves the theme off: one that never ends is not what was asked.
+      const timed = ['day', 'until'].every((key) => value[key] === undefined || seconds(value[key]));
+      used = value.id === 'default' || (listed(THEMES, value.id) && timed);
+      if (used && value.id !== 'default') look.theme = { id: value.id, day: seconds(value.day), until: seconds(value.until) };
     } else if (field === 'text_size' && listed(TEXT_SIZES, value)) {
       look.size = value;
       used = true;
@@ -767,18 +774,31 @@ function readLook(settings) {
 }
 // Kept on this phone: { from: the HCA it came from, rev, at, settings, told: when HCA was last told what is here },
 // or, with none yet, { from, rev: 0, told, asked: when this phone first asked for them }.
+// What is kept is held here while the page is open: a phone that cannot write it down (storage full) still shows
+// it and tells HCA the truth about it, and only loses it at the next visit.
 const LOOK = { kept: () => `cloudyfami-look${STORE}/${me}`, off: () => `cloudyfami-look-off${STORE}/${me}` };
-function keptLook() {
-  try {
-    const value = JSON.parse(kept(LOOK.kept()) || '{}');
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  } catch (_) { return {}; }
+const held = { whose: null, look: {}, off: false };
+function heldLook() {
+  if (held.whose === me) return held;
+  let look = {};
+  try { look = JSON.parse(kept(LOOK.kept()) || '{}'); } catch (_) { /* unreadable: none, and asked for again */ }
+  const sound = look && typeof look === 'object' && !Array.isArray(look) && typeof look.from === 'string'
+    && (!(look.rev >= 1) || (look.settings && typeof look.settings === 'object' && !Array.isArray(look.settings)));
+  return Object.assign(held, { whose: me, look: sound ? look : {}, off: kept(LOOK.off()) === '1' });
 }
-const keepLook = (value) => keep(LOOK.kept(), value ? JSON.stringify(value) : '');
+const keptLook = () => heldLook().look;
+function keepLook(value) {
+  heldLook().look = value || {};
+  keep(LOOK.kept(), value ? JSON.stringify(value) : '');
+}
+function keepLookOff(off) {
+  heldLook().off = off;
+  keep(LOOK.off(), off ? '1' : '');
+}
 // The look to show now: plain when signed out, when this phone opted out, and for a theme past its time, which
 // goes back on its own with HCA away.
 function lookNow() {
-  if (!token || kept(LOOK.off()) === '1') return PLAIN;
+  if (!token || heldLook().off) return PLAIN;
   const look = readLook(keptLook().settings);
   if (look.theme && look.theme.until && Date.now() / 1000 >= look.theme.until) look.theme = null;
   return look;
@@ -828,7 +848,7 @@ let painted = '';
 function paintLook(look) {
   const theme = look.theme ? THEMES[look.theme.id] : null;
   const greet = !theme ? '' : look.theme.day && Date.now() / 1000 < look.theme.day ? theme.greet.before : theme.greet.after;
-  const off = kept(LOOK.off()) === '1';
+  const off = heldLook().off;
   showNav(look);
   const sign = JSON.stringify([look, greet, off, look.quick.map(quickWaits)]);
   if (sign === painted) return;
@@ -853,55 +873,86 @@ function paintLook(look) {
 }
 // A look is never worth a broken page: what cannot be shown falls back to the plain look, or is left as it is.
 function applyLook() {
-  try { paintLook(lookNow()); } catch (_) { try { paintLook(PLAIN); } catch (_) { /* as it is */ } }
+  try { paintLook(lookNow()); } catch (_) { painted = ''; try { paintLook(PLAIN); } catch (_) { /* as it is */ } }
 }
 // HCA is told which settings this phone has: when it has none from this HCA, a day after it last said, after it
-// took new ones, and when the person asks for them anew (`anew`: as if it had none, so HCA sends its own).
+// took new ones (once for several that came together), and when the person asks for them anew (`anew`: as if it
+// had none, so HCA sends its own). One at a time: what is due while one is on its way goes after it.
+const aboutLook = (plainBytes) => {
+  try {
+    const type = plainBytes.length < 100000 ? JSON.parse(new TextDecoder().decode(plainBytes)).type : '';
+    return typeof type === 'string' && type.startsWith('cloudyfami.hca.settings');
+  } catch (_) { return false; }
+};
+let telling = false;
+let tellNext = false;
 async function tellLook(anew = false) {
   const hca = helpers.record;
   if (!hca || !token) return false;
-  const have = keptLook();
-  const mine = have.from === hca && have.rev >= 1;
-  const body = { type: 'cloudyfami.hca.settings.have', v: 1, rev: mine && !anew ? have.rev : 0, catalog: CATALOG,
-    ignored: mine ? readLook(have.settings).ignored : [] };
+  if (telling) { tellNext = true; return false; }
+  telling = true;
   try {
+    const have = keptLook();
+    const mine = have.from === hca && have.rev >= 1;
+    const body = { type: 'cloudyfami.hca.settings.have', v: 1, rev: mine && !anew ? have.rev : 0, catalog: CATALOG,
+      ignored: mine ? readLook(have.settings).ignored : [] };
     await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, hca, 'text', encoder.encode(JSON.stringify(body))));
-  } catch (_) { return false; }
-  const now = keptLook();  // new settings may have come meanwhile
-  keepLook(now.from === hca ? { ...now, told: Date.now() } : { from: hca, rev: 0, told: Date.now(), asked: Date.now() });
-  return true;
+    const now = keptLook();  // new settings may have come meanwhile
+    if (helpers.record === hca && token) {
+      keepLook(now.from === hca ? { ...now, told: Date.now() } : { from: hca, rev: 0, told: Date.now(), asked: Date.now() });
+    }
+    return true;
+  } catch (_) { return false; } finally {
+    telling = false;
+    if (tellNext) { tellNext = false; tellLookSoon(); }
+  }
 }
+let tellTimer = null;
+function tellLookSoon() {
+  clearTimeout(tellTimer);
+  tellTimer = setTimeout(() => tellLook(), 1500);
+}
+// Called once the people of this household are known (`peopleKnown`), and from time to time after.
+let peopleKnown = false;
 function lookDue() {
-  if (!helpers.record || !token) return;
+  if (!token || !peopleKnown) return;
   const have = keptLook();
-  if (have.from && have.from !== helpers.record) { keepLook(null); applyLook(); }  // another household's look
-  if (have.from !== helpers.record || !(Date.now() - have.told < 86400000)) tellLook();
+  // The look of a household this person is no longer in, or whose HCA is gone, goes: nobody could change it back.
+  if (have.from && have.from !== helpers.record) { keepLook(null); applyLook(); }
+  if (helpers.record && (have.from !== helpers.record || !(Date.now() - have.told < 86400000))) tellLook();
 }
-let lookAnew = false;  // the person asked for the settings anew: the next ones are taken whatever their number
+// The person asked for the settings anew: for a short while the next ones are taken whatever their number, and
+// if none come the note says so (HCA sends none when it has none, or is away).
+let lookAnew = 0;
+const askedAnew = () => Date.now() - lookAnew < 30000;
 function takeLook(message) {
   const { rev, settings } = message;
   const at = seconds(message.at);
-  if (message.v !== 1 || !Number.isSafeInteger(rev) || rev < 1 || !settings || typeof settings !== 'object' || Array.isArray(settings)
-    || JSON.stringify(settings).length > 20000) return;
+  if (!token || message.v !== 1 || !Number.isSafeInteger(rev) || rev < 0 || !settings || typeof settings !== 'object'
+    || Array.isArray(settings) || JSON.stringify(settings).length > 20000) return;
   const have = keptLook();
-  // An HCA that was set up again counts from one: its settings are later, not higher.
-  const newer = have.from !== helpers.record || !(have.rev >= 1) || rev > have.rev || at > seconds(have.at);
-  if (!newer && !lookAnew) return;
+  // An HCA that was set up again counts from the start: its settings are later, not higher. With none of its own
+  // it says so with number 0, which is taken only when the person asked.
+  const newer = have.from !== helpers.record || (rev >= 1 && (!(have.rev >= 1) || rev > have.rev || at > seconds(have.at)));
+  const anew = askedAnew();
+  if (!newer && !anew) return;
   // Settings this phone asked for (a new phone, its records cleared, 「重新讀取」) are not a change someone just
   // made: they were there before it asked.
-  const fetched = lookAnew || have.from !== helpers.record || (!(have.rev >= 1) && at * 1000 < have.asked);
+  const fetched = anew || have.from !== helpers.record || (!(have.rev >= 1) && at * 1000 < have.asked);
   const was = lookParts(lookNow());
   keepLook({ from: helpers.record, rev, at, settings, told: have.from === helpers.record ? have.told : 0 });
   applyLook();
-  tellLook();
-  if (lookAnew) note('#lookNote', '已換上家裡現在的畫面。', 'ok');
-  lookAnew = false;
+  tellLookSoon();
+  if (anew) note('#lookNote', '已換上家裡現在的畫面。', 'ok');
+  lookAnew = 0;
   // Someone else changed it: said once, in this page's own words, or the screen changing would look like a fault.
-  const by = words(message.by, 100);
+  // Who is named only as this family knows them: a name it does not know could say anything.
+  const by = typeof message.by === 'string' ? message.by : '';
   const changes = lookChanges(was, lookParts(lookNow()));
   if (!fetched && by && by !== me && changes.length) {
-    const called = (familyInfo.members.find((member) => member.name === by) || {}).title || shownName(by);
-    banner(`${called}請${HCA} 改了家裡的畫面：${changes.join('；')}。想改回來，跟${HCA} 說一聲。`, 'ok', 15000);
+    const member = familyInfo.members.find((one) => one.name === by);
+    const called = member ? words(member.title || member.name, 20) : people.some((one) => one.name === by) ? words(by, 20) : '';
+    banner(`${called || '家人'}請${HCA} 改了家裡的畫面：${changes.join('；')}。想改回來，跟${HCA} 說一聲。`, 'ok', 15000);
   }
 }
 async function handle(message) {
@@ -937,6 +988,7 @@ async function handle(message) {
     return;
   }
   cards.get(message.id)?.remove();  // a refused card, now that it opens
+  showNav();
   if (message.kind === 'text' && (message.sender === helpers.assistant || message.sender === helpers.record)) {
     // An HCA reply nobody here waits for any more (the page was reloaded, or the errand ran long), or a
     // note the home record sends on its own: shown under the questions, or as a message with its sources.
@@ -957,6 +1009,13 @@ async function handle(message) {
     place(card);
     bump();
     return;  // acknowledged, and kept, once opened
+  }
+  if (message.kind === 'text' && isHca(message.sender) && aboutLook(incoming.plain)) {
+    // The household's look, come before this page knew which HCA is this household's (the people did not load):
+    // not a message to show. It is asked for again once they are known.
+    if (keptLook().from) keepLook({ ...keptLook(), told: 0 });
+    await acknowledge(me, message.id);
+    return;
   }
   const entry = { kind: 'in', id: message.id, at: message.created_at, sender: message.sender };
   if (message.kind === 'file') {
@@ -1314,6 +1373,7 @@ async function ask(said = null) {
   note('#askNote', moved() ? `你換了手機，${HCA} 要先認得這支手機才收得到問題。如果一直沒有回答，請告訴 Cloudyfami 你的確認碼。` : '');
   if (said === null) $('#question').value = '';
   const card = askCard(prompt, `問${HCA}`, null, { to: hca, open: 'sent' });
+  applyLook();  // a quick button with these words waits with it
   card.busy = true;
   const result = await sendAndWait(hca, JSON.stringify({ type: 'cloudyfami.hca.request', v: 1, text: prompt }), card.state,
     { onIds: (request, reply) => { Object.assign(card.qa, { request, reply }); card.keep(); } });
@@ -1414,7 +1474,9 @@ async function lateHca(sender, plainBytes, at, id) {
   if (reply && reply.type === 'cloudyfami.hca.request') return;  // an errand the home record handed the assistant
   if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.settings')) {
     // The household's look, from the home record only; anything else about it (a later version's) is never a card.
-    if (reply.type === 'cloudyfami.hca.settings' && sender === helpers.record) takeLook(reply);
+    try {
+      if (reply.type === 'cloudyfami.hca.settings' && sender === helpers.record) takeLook(reply);
+    } catch (_) { /* settings this page cannot take stop nothing else from arriving */ }
     return;
   }
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
@@ -1674,6 +1736,10 @@ function signOut(reason = '') {
   keep(SLOTS.token, '');
   forgetInvites();
   keepLook(null);
+  clearTimeout(tellTimer);
+  Object.assign(held, { whose: null, look: {}, off: false });
+  peopleKnown = false;
+  lookAnew = 0;
   $('#app').hidden = true;
   $('#nav').hidden = true;
   $('#setup').hidden = false;
@@ -2028,22 +2094,30 @@ $('#logout').addEventListener('click', () => { if (confirm('登出這支手機�
 for (const button of document.querySelectorAll('nav button')) button.addEventListener('click', () => show(button.dataset.go));
 document.addEventListener('visibilitychange', () => {
   seen();
-  if (document.visibilityState === 'visible' && token) { loadPeople().catch(() => {}); applyLook(); lookDue(); }
+  if (document.visibilityState === 'visible' && token) { applyLook(); loadPeople().catch(() => {}).then(lookDue); }
 });
-$('#lookOff').addEventListener('change', () => { keep(LOOK.off(), $('#lookOff').checked ? '1' : ''); applyLook(); });
+$('#lookOff').addEventListener('change', () => { keepLookOff($('#lookOff').checked); applyLook(); });
 let lookAsked = 0;
 $('#lookAgain').addEventListener('click', async () => {
   if (!helpers.record) { note('#lookNote', `這一戶還沒有接上${HCA}。`, 'bad'); return; }
   if (Date.now() - lookAsked < 60000) { note('#lookNote', '剛剛要過了，請稍等一下。'); return; }
   $('#lookAgain').disabled = true;
-  lookAnew = true;
+  lookAnew = Date.now();
   const sent = await tellLook(true);
-  if (sent) lookAsked = Date.now(); else lookAnew = false;
+  if (sent) lookAsked = Date.now(); else lookAnew = 0;
   if (!sent) note('#lookNote', '沒有送出，請再試一次。', 'bad');
-  else if (lookAnew) note('#lookNote', `已向${HCA} 要一份，收到就會換上。`);  // unless they are here already
+  else if (lookAnew) {  // unless they are here already
+    note('#lookNote', `已向${HCA} 要一份，收到就會換上。`);
+    setTimeout(() => { if (lookAnew && !askedAnew()) { lookAnew = 0; note('#lookNote', `${HCA} 沒有送來別的設定：現在的畫面就是最新的，或是它現在沒有開著。`); } }, 31000);
+  }
   $('#lookAgain').disabled = false;
 });
-setInterval(() => { if (token) applyLook(); }, 60000);  // a theme's day comes, and its time runs out
+// A theme's day comes and its time runs out; HCA is told again a day after; the people are fetched if they never were.
+setInterval(() => {
+  if (!token) return;
+  applyLook();
+  if (peopleKnown) lookDue(); else loadPeople().catch(() => {}).then(lookDue);
+}, 60000);
 
 checkSealing().then((problem) => {
   if (problem) {

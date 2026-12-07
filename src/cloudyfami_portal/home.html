@@ -1394,6 +1394,23 @@ const STILL_WORKING = '還在查，請稍等一下。';
 const FORWARDED = '這件事已交給家裡的助理處理，有結果會再告訴你。';
 const ASSISTANT_SAYS = '家裡的助理：';
 const SAY_OPEN = { working: 'working', handed: 'handed', busy: 'working' };
+// A request HCA refuses: {"type": "cloudyfami.hca.error", "v": 1, "request", "code", "text"}, its answer. The words
+// are HCA's; these, its catalog's (hca-agent capabilities_catalog.json 0.2, ErrorCode x-text), only stand in when
+// it sends none. A code not listed gets the last line.
+const ERROR_TEXT = {
+  not_approved: '這項功能還沒開通，請用 Cloudyfami 的頁面。',
+  household_off: '這一戶目前沒有開這項功能。',
+  role: '這項功能沒有開放給這個客戶端。',
+  human_only: '這件事要由本人在 Cloudyfami 的頁面上做，代理不能代做。',
+  no_consent: '這件事要先問過本人，已代你去問。',
+  module_missing: '這一戶沒有裝這項功能。',
+  unsupported_version: '程式版本對不上，請更新。',
+  bad_request: '這則請求看不懂。',
+  declined: '目前無法送達。',
+  not_found: '找不到這一筆。',
+  conflict: '設定已經有新的版本，請重新讀取後再改。',
+};
+const ERROR_OTHER = `${HCA} 這次沒有處理這個請求。`;
 const says = (text, sentence) => text === sentence || (text.endsWith(`，${sentence}`) && text.length - sentence.length <= 13);
 function hcaReading(reply, raw, from) {
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.say') {
@@ -1401,7 +1418,15 @@ function hcaReading(reply, raw, from) {
     const state = String(reply.state || '');
     const request = typeof reply.request === 'string' ? reply.request : '';
     const seq = Number.isSafeInteger(reply.seq) && reply.seq > 0 ? reply.seq : 0;
+    // `closing`: the message only ends the question, after 「記下來了」 (asked of hca-agent, 2026-12-07):
+    // `nothing_more` ends the wait and shows nothing; any other (`kept_rest_failed`) shows its words small.
+    if (typeof reply.closing === 'string' && reply.closing) {
+      return { block: reply.closing !== 'nothing_more' && text ? { type: 'meta', text } : null, open: '', request, seq };
+    }
     const open = reply.final === true ? '' : SAY_OPEN[state] || '';
+    if (!text && (state === 'refused' || state === 'failed') && typeof reply.code === 'string') {
+      return { block: { type: state === 'failed' ? 'fail' : 'answer', text: ERROR_TEXT[reply.code] || ERROR_OTHER, plain: true }, open, request, seq };
+    }
     if (!text || (state === 'working' && says(text, STILL_WORKING)) || (state === 'handed' && says(text, FORWARDED))) {
       return { block: null, open, request, seq };
     }
@@ -1410,6 +1435,10 @@ function hcaReading(reply, raw, from) {
     const block = state === 'failed' ? { type: 'fail', text } : state === 'busy' ? { type: 'meta', text }
       : { type: 'answer', text, ...(state === 'refused' || state === 'received' ? { plain: true } : {}), ...(cites.length ? { cites } : {}) };
     return { block, open, request, seq };
+  }
+  if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.error') {
+    const text = String(reply.text || '').trim() || ERROR_TEXT[reply.code] || ERROR_OTHER;
+    return { block: { type: 'answer', text, plain: true }, open: '', request: typeof reply.request === 'string' ? reply.request : '' };
   }
   if (reply && typeof reply === 'object') return { block: hcaBlock(reply, raw, from), open: '', request: '' };
   if (says(raw, STILL_WORKING)) return { block: null, open: 'working', request: '' };

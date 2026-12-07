@@ -108,6 +108,13 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .trip-head { font-size: 15px; font-weight: 600; margin-top: 8px; }
 .trip-head.cancel { color: var(--bad); }
 .trip-to { margin-top: 10px; padding: 8px 10px; border: 2px solid var(--accent); border-radius: 10px; font-size: 17px; }
+.booking { border: 2px solid var(--warn); }
+.booking.done { border-color: var(--line); }
+.booking .yours { margin-top: 8px; padding: 8px 10px; border: 2px solid var(--warn); border-radius: 10px; font-size: 17px; font-weight: 600; }
+.booking .notices { margin: 0; padding: 0; list-style: none; }
+.booking .notices li { margin-bottom: 6px; }
+.booking .link { display: block; color: var(--muted); font-size: 14px; word-break: break-all; }
+.booking .row button, .booking .row a.save { flex: 1 1 40%; justify-content: center; }
 .msg .text .older { color: var(--muted); }
 .msg .text .older-head { display: inline-block; width: 100%; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); color: var(--muted); font-size: 14px; }
 .msg .text .mark { color: var(--muted); font-size: 14px; }
@@ -1253,7 +1260,9 @@ function dropCards() {
 }
 function renderBlock(card, qa, block, save = () => keepEntry(qa)) {
   if (block.type === 'answer') card.append(answerBlock(answerText(block.text),
-    (block.cites || []).length ? el('div', { class: 'muted' }, `根據：${block.cites.join('、')}`) : null));
+    (block.cites || []).length ? el('div', { class: 'muted' }, `根據：${block.cites.join('、')}`) : null,
+    (block.options || []).length ? el('div', { class: 'row' }, ...block.options.map((item) =>
+      el('button', { class: 'ghost', onclick: () => ask(`訂 ${item.n}`) }, `備第 ${item.n} 家的訂位單：${item.name}`))) : null));
   else if (block.type === 'facts') card.append(factsBlock(block.reply));
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
@@ -1438,7 +1447,7 @@ const ERROR_TEXT = {
   conflict: '設定已經有新的版本，請重新讀取後再改。',
 };
 const ERROR_OTHER = `${HCA} 這次沒有處理這個請求。`;
-const CITE_KIND = { itinerary: '行程' };  // a cite with no label of its own
+const CITE_KIND = { itinerary: '行程', booking: '訂位單' };  // a cite with no label of its own
 const says = (text, sentence) => text === sentence || (text.endsWith(`，${sentence}`) && text.length - sentence.length <= 13);
 function hcaReading(reply, raw, from) {
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.say') {
@@ -1461,11 +1470,22 @@ function hcaReading(reply, raw, from) {
     const listed = (Array.isArray(reply.cites) ? reply.cites : []).filter((cite) => cite && typeof cite === 'object');
     const cites = listed.map((cite) => typeof cite.label === 'string' && cite.label.trim() ? cite.label.trim() : CITE_KIND[cite.kind] || '')
       .filter(Boolean).slice(0, 5);
+    // The places the assistant found that a booking sheet may be made for: a button for each asks 「訂 N」.
+    const options = (Array.isArray(reply.booking_options) ? reply.booking_options : [])
+      .filter((item) => item && Number.isSafeInteger(item.n) && item.n > 0 && typeof item.name === 'string' && item.name.trim())
+      .slice(0, 10).map((item) => ({ n: item.n, name: item.name.trim() }));
     const block = state === 'failed' ? { type: 'fail', text } : state === 'busy' ? { type: 'meta', text }
-      : { type: 'answer', text, ...(state === 'refused' || state === 'received' ? { plain: true } : {}), ...(cites.length ? { cites } : {}) };
+      : { type: 'answer', text, ...(state === 'refused' || state === 'received' ? { plain: true } : {}), ...(cites.length ? { cites } : {}),
+        ...(options.length ? { options } : {}) };
     // HCA sending an itinerary on its own (no question of this phone's): a member wanted this person to know it.
     const trip = !request && listed.some((cite) => cite.kind === 'itinerary');
     return { block, open, request, seq, trip };
+  }
+  if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.booking') {
+    // The sheet is a card of its own (showBooking); the question it answers only points to it, the first time.
+    const sheet = bookingReading(reply);
+    const first = sheet.state === 'prepared' && !cards.has(`booking-${sheet.sheet}`);
+    return { block: first ? { type: 'meta', text: BOOKING_HERE } : null, open: '', request: sheet.request, booking: reply };
   }
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.error') {
     const text = String(reply.text || '').trim() || ERROR_TEXT[reply.code] || ERROR_OTHER;
@@ -1763,7 +1783,9 @@ async function ask(said = null) {
   if (card.gone) return;
   // A reply that comes after this gave up waiting still lands on the card, by its id.
   if (result.failed) { await card.take({ block: { type: 'fail', text: result.failed } }); return; }
-  await card.take(hcaReading(result.reply, result.raw, hca), result.messageId, result.at, hca);
+  const reading = hcaReading(result.reply, result.raw, hca);
+  if (reading.booking) showBooking(reading.booking, result.at);
+  await card.take(reading, result.messageId, result.at, hca);
   await result.ack();
   // HCA says what it read before it answers; an HCA that did not read them says nothing about them.
   if ((card.qa.photos || []).length) setTimeout(() => {
@@ -1826,6 +1848,113 @@ function tripCard(trip) {
     trip.kind === 'tell' ? el('div', { class: 'trip-to' }, `會送給：${trip.to.join('、')}`) : null,
     trip.kind === 'tell' ? el('div', { class: 'trip-head' }, '送出的行程：') : null,
     list);
+}
+// A booking sheet HCA put together for this person (ADR 0054 second part; shared note hca-booking-sheet-design-
+// 2026-12-08.md §4): {type: cloudyfami.hca.booking, request, sheet: 'booking:N', at, state: prepared | booked |
+// replaced, replaces, place: {name, kind, url, phone, source: {url, title, found_at}}, when: {words, day, time, shown,
+// relative, unclear}, party: {words}, notices: [{ref, who, at, words, private}], copy, actions: [{kind: copy | open |
+// call}], text}. Not a question: nothing goes back. HCA sends nothing on anyone's behalf, and this card offers only
+// to copy, to open the place's own page, and to call it. One sheet is one card, kept and changed by its `sheet`.
+const BOOKING_STATES = { booked: '你說已經訂好了，這張單已記成行程。', replaced: '這張單已經有新的一張取代，請看新的那張。' };
+const BOOKING_HERE = '訂位單備好了，在「訂位單」那一張卡片。';
+const webAddress = (value) => {
+  try { const url = new URL(String(value || '')); return /^https?:$/.test(url.protocol) ? url.href : ''; } catch (_) { return ''; }
+};
+const dayOf = (seconds) => {
+  const at = new Date(Number(seconds) * 1000);
+  return Number.isNaN(at.getTime()) || !seconds ? '' : `${at.getFullYear()}/${String(at.getMonth() + 1).padStart(2, '0')}/${String(at.getDate()).padStart(2, '0')}`;
+};
+function bookingReading(value) {
+  if (!value || typeof value !== 'object' || value.type !== 'cloudyfami.hca.booking') return null;
+  const text = (item) => typeof item === 'string' ? item.trim() : typeof item === 'number' ? String(item) : '';
+  const part = (item) => item && typeof item === 'object' ? item : {};
+  const place = part(value.place), source = part(place.source), when = part(value.when), party = part(value.party);
+  const url = webAddress(place.url);
+  const listed = (Array.isArray(value.actions) ? value.actions : []).map(part);
+  const action = (kind) => listed.find((item) => item.kind === kind);
+  const all = !Array.isArray(value.actions);  // a sheet with no actions listed: whatever it has the words for
+  const dial = (number) => text(number).replace(/[^\d+]/g, '');
+  const tel = action('call') ? dial(action('call').tel) || dial(place.phone) : all ? dial(place.phone) : '';
+  const open = action('open') ? webAddress(action('open').url) || url : all ? url : '';
+  return {
+    sheet: text(value.sheet), request: text(value.request), at: Number(value.at) || 0,
+    state: ['booked', 'replaced'].includes(value.state) ? value.state : 'prepared', replaces: text(value.replaces),
+    name: text(place.name), kind: text(place.kind), url, phone: text(place.phone),
+    source: { url: webAddress(source.url), title: text(source.title), at: Number(source.found_at) || 0 },
+    when: { shown: text(when.shown), words: text(when.words), unclear: when.unclear === true, relative: when.relative === true },
+    party: text(party.words),
+    notices: (Array.isArray(value.notices) ? value.notices : []).map(part).filter((item) => text(item.words))
+      .map((item) => ({ who: text(item.who), at: Number(item.at) || 0, words: text(item.words), private: item.private === true })),
+    copy: typeof value.copy === 'string' ? value.copy : '',
+    open, call: tel.replace(/\D/g, '').length >= 3 ? tel : '',
+    copyable: (all || !!action('copy')) && typeof value.copy === 'string' && !!value.copy.trim(),
+    text: text(value.text),
+  };
+}
+function bookingCard(sheet) {
+  const done = sheet.state !== 'prepared';
+  const list = el('dl', { class: 'trip' });
+  const row = (label, ...value) => list.append(el('dt', {}, label), el('dd', {}, ...value));
+  if (sheet.name) row('哪一家', sheet.name + (sheet.kind ? `（${sheet.kind}）` : ''));
+  if (sheet.when.shown || sheet.when.words || sheet.when.unclear) {
+    row('日期時間', sheet.when.shown || (sheet.when.words ? `「${sheet.when.words}」` : ''),
+      sheet.when.unclear ? el('span', { class: 'said', style: 'color:var(--warn)' }, '看不出是哪天或幾點，請再說清楚，HCA 會另備一張。') : null,
+      sheet.when.words && sheet.when.shown ? el('span', { class: 'said' }, `你說的「${sheet.when.words}」`) : null);
+  }
+  if (sheet.party) row('人數', sheet.party);
+  if (sheet.notices.length) {
+    row('要告知的事', el('ul', { class: 'notices' }, ...sheet.notices.map((item) => el('li', {},
+      `・${item.who || '家人'}${item.at ? ` ${dayOf(item.at)}` : ''} 說：「${item.words}」`,
+      item.private ? el('span', { class: 'source guess', style: 'margin-left:6px' }, '私下記的') : null))));
+  }
+  // The address the button opens, in full: the person sees which site it is before going there.
+  if (sheet.open || sheet.url) row('訂位網址', el('span', { style: 'word-break:break-all' }, sheet.open || sheet.url));
+  if (sheet.phone) row('訂位電話', sheet.phone);
+  const status = el('div', { class: 'note' });
+  const actions = el('div', { class: 'row' });
+  if (sheet.copyable) {
+    actions.append(el('button', { onclick: async () => {
+      try { await navigator.clipboard.writeText(sheet.copy); note(status, '已複製，可以貼到訂位網頁或訊息裡。', 'ok'); }
+      catch (_) { note(status, '沒有複製成功；請長按下面的字自己複製。', 'bad'); status.append(el('div', { class: 'text' }, sheet.copy)); }
+    } }, '複製訂位內容'));
+  }
+  if (sheet.open) actions.append(el('a', { class: 'save', href: sheet.open, target: '_blank', rel: 'noopener noreferrer' }, '打開訂位網頁'));
+  if (sheet.call) actions.append(el('a', { class: 'save', href: `tel:${sheet.call}` }, `打電話 ${sheet.phone}`));
+  const source = sheet.source.url || sheet.source.title ? el('div', { class: 'muted', style: 'margin-top:8px' },
+    `出處：助理${sheet.source.at ? ` ${dayOf(sheet.source.at)} ` : ''}查到的${sheet.source.title ? `「${sheet.source.title}」` : '網頁'}`,
+    sheet.source.url ? el('a', { class: 'link', href: sheet.source.url, target: '_blank', rel: 'noopener noreferrer' }, sheet.source.url) : null) : null;
+  const readable = sheet.name || sheet.when.shown || sheet.when.words || sheet.copyable;
+  return el('div', { class: `msg booking${done ? ' done' : ''}` },
+    el('div', { class: 'meta' }, `${HCA} 備好的訂位單`, when(sheet.at || Date.now() / 1000)),
+    BOOKING_STATES[sheet.state] ? el('div', { class: `state ${sheet.state === 'booked' ? 'ok' : 'warn'}`, style: 'font-size:16px' }, BOOKING_STATES[sheet.state]) : null,
+    done ? null : el('div', { class: 'yours' }, `${HCA} 不會替你送出，請你自己訂。`),
+    readable ? list : el('div', { class: 'text' }, sheet.text || `${HCA} 傳來一張這個頁面看不懂的訂位單。`),
+    sheet.state === 'replaced' || !actions.childElementCount ? null : actions, status,
+    sheet.state === 'prepared' ? el('div', { class: 'muted' }, '訂好之後，附確認信截圖或跟 HCA 說「訂好了」，就能記成行程。') : null,
+    source);
+}
+// entry: { kind: 'booking', id: 'booking-<sheet>', at, booking: the message as it last stood }
+const BOOKING_RANK = { prepared: 0, booked: 1, replaced: 1 };
+function showBooking(message, at, entry = null) {
+  const sheet = bookingReading(message);
+  if (!sheet) return false;
+  const id = `booking-${sheet.sheet || randomId()}`;
+  const shown = cards.get(id);
+  const was = shown && bookingReading(shown.booking);
+  // A sheet that arrives late does not take back what a later one said of it (booked, replaced).
+  if (was && BOOKING_RANK[sheet.state] < BOOKING_RANK[was.state]) return true;
+  const card = bookingCard(sheet);
+  card.booking = message;
+  if (shown && shown.isConnected) shown.replaceWith(card); else $('#answers').prepend(card);
+  cards.set(id, card);
+  if (!entry) keepEntry({ kind: 'booking', id, at, booking: message });
+  // The one it replaces says so, if this phone has it.
+  const older = sheet.replaces && cards.get(`booking-${sheet.replaces}`);
+  if (older && older.booking && bookingReading(older.booking).state === 'prepared') {
+    showBooking({ ...older.booking, state: 'replaced' }, at);
+  }
+  if (!entry && !shown) { bump('ask'); banner(`${HCA} 備好訂位單了，在「問問題」頁。`, 'ok', 8000); }
+  return true;
 }
 // The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
 // HCA sends no receipt for it, so the card marks itself answered. A question past its time cannot be answered.
@@ -1948,6 +2077,14 @@ async function lateHca(sender, plainBytes, at, id) {
   }
   // The answer to a question asked here, or a further part of it, goes on that question's card. A note HCA sends
   // on its own gets a card of its own. All under 問問題, where people talk with HCA.
+  if (reply && reply.type === 'cloudyfami.hca.booking') {
+    if (sender !== helpers.record) return;
+    const reading = hcaReading(reply, raw, sender);
+    showBooking(reply, at);
+    const card = reading.block && cardFor(id, sender, reading, raw);
+    if (card) await card.take(reading, id, at, sender);
+    return;
+  }
   const reading = hcaReading(reply, raw, sender);
   let card = cardFor(id, sender, reading, raw);
   // Plain text names no question, and a question's first reply is read by its own wait (sendAndWait): after the
@@ -2191,6 +2328,7 @@ async function restoreKept() {
       else if (entry.kind === 'out') sentCard(entry);
       else if (entry.kind === 'ask') questionCard(entry.ask, entry.at, entry);
       else if (entry.kind === 'qa') askCard(entry.prompt, entry.label, entry);
+      else if (entry.kind === 'booking') showBooking(entry.booking, entry.at, entry);
     } catch (_) { /* one bad entry does not stop the rest */ }
   }
 }

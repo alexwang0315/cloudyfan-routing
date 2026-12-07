@@ -98,6 +98,19 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .question { border: 2px solid var(--accent); }
 .question .options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .question .options button { flex: 1 1 40%; }
+.trip { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 10px 0 4px; font-size: 17px; }
+.trip dt { color: var(--muted); font-size: 15px; padding-top: 2px; }
+.trip dd { margin: 0; word-break: break-word; }
+.trip .none { color: var(--muted); }
+.trip .was { display: block; color: var(--muted); font-size: 15px; }
+.trip .now { display: block; font-weight: 600; }
+.trip .said { display: block; color: var(--muted); font-size: 14px; }
+.trip-head { font-size: 15px; font-weight: 600; margin-top: 8px; }
+.trip-head.cancel { color: var(--bad); }
+.trip-to { margin-top: 10px; padding: 8px 10px; border: 2px solid var(--accent); border-radius: 10px; font-size: 17px; }
+.msg .text .older { color: var(--muted); }
+.msg .text .older-head { display: inline-block; width: 100%; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); color: var(--muted); font-size: 14px; }
+.msg .text .mark { color: var(--muted); font-size: 14px; }
 .confirm { margin-top: 10px; padding: 10px 12px; border: 2px solid var(--warn); border-radius: 10px; }
 .msg img { display: block; max-width: 100%; border-radius: 8px; margin-top: 6px; }
 .msg a.save { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 8px 16px;
@@ -1239,7 +1252,7 @@ function dropCards() {
   showUnread();
 }
 function renderBlock(card, qa, block, save = () => keepEntry(qa)) {
-  if (block.type === 'answer') card.append(answerBlock(el('div', { class: 'text' }, block.text),
+  if (block.type === 'answer') card.append(answerBlock(answerText(block.text),
     (block.cites || []).length ? el('div', { class: 'muted' }, `根據：${block.cites.join('、')}`) : null));
   else if (block.type === 'facts') card.append(factsBlock(block.reply));
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
@@ -1358,6 +1371,20 @@ async function sendAndWait(worker, body, state, { timeout = 900, onIds = null, s
   try { reply = JSON.parse(raw); } catch (_) { /* plain text */ }
   return { id, reply, raw, ack, messageId: answer.message.id, at: answer.message.created_at, label: answer.label };
 }
+// An answer's words as HCA wrote them; only its fixed marks of what newer lines replaced are set apart, by look:
+// the older lines under 「較早的紀錄（供參考）：」, a line marked 「［已被 … 取代］」, and 「（先前另有一筆（…）已被這一筆取代）」.
+function answerText(text) {
+  const node = el('div', { class: 'text' });
+  let older = false;
+  String(text).split('\n').forEach((line, index) => {
+    if (index) node.append('\n');
+    if (line === '較早的紀錄（供參考）：') { older = true; node.append(el('span', { class: 'older-head' }, line)); return; }
+    if (older || /^・［已被 .+取代］/.test(line)) { node.append(el('span', { class: 'older' }, line)); return; }
+    const parts = line.split(/(（先前另有一筆（[^）]*）已被這一筆取代）)/);
+    for (const [at, part] of parts.entries()) if (part) node.append(at % 2 ? el('span', { class: 'mark' }, part) : part);
+  });
+  return node;
+}
 const answerBlock = (...children) => el('div', { style: 'margin-top:8px;border-top:1px solid var(--line);padding-top:8px' }, ...children);
 // ---- the home record: facts with where each came from ----
 const GUESS = 'HCA 推測';
@@ -1395,13 +1422,13 @@ const FORWARDED = '這件事已交給家裡的助理處理，有結果會再告�
 const ASSISTANT_SAYS = '家裡的助理：';
 const SAY_OPEN = { working: 'working', handed: 'handed', busy: 'working' };
 // A request HCA refuses: {"type": "cloudyfami.hca.error", "v": 1, "request", "code", "text"}, its answer. The words
-// are HCA's; these, its catalog's (hca-agent capabilities_catalog.json 0.2, ErrorCode x-text), only stand in when
+// are HCA's; these, its catalog's (hca-agent capabilities_catalog.json 0.5, ErrorCode x-text), only stand in when
 // it sends none. A code not listed gets the last line.
 const ERROR_TEXT = {
   not_approved: '這項功能還沒開通，請用 Cloudyfami 的頁面。',
   household_off: '這一戶目前沒有開這項功能。',
   role: '這項功能沒有開放給這個裝置或程式。',
-  human_only: '這件事要由本人在 Cloudyfami 的頁面上做，代理不能代做。',
+  human_only: '這件事要本人親自做。',
   no_consent: '這件事要先問過本人，已代你去問。',
   module_missing: '這一戶沒有裝這項功能。',
   unsupported_version: '程式版本對不上，請更新。',
@@ -1411,6 +1438,7 @@ const ERROR_TEXT = {
   conflict: '設定已經有新的版本，請重新讀取後再改。',
 };
 const ERROR_OTHER = `${HCA} 這次沒有處理這個請求。`;
+const CITE_KIND = { itinerary: '行程' };  // a cite with no label of its own
 const says = (text, sentence) => text === sentence || (text.endsWith(`，${sentence}`) && text.length - sentence.length <= 13);
 function hcaReading(reply, raw, from) {
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.say') {
@@ -1430,11 +1458,14 @@ function hcaReading(reply, raw, from) {
     if (!text || (state === 'working' && says(text, STILL_WORKING)) || (state === 'handed' && says(text, FORWARDED))) {
       return { block: null, open, request, seq };
     }
-    const cites = (Array.isArray(reply.cites) ? reply.cites : []).map((cite) => cite && typeof cite.label === 'string' ? cite.label.trim() : '')
+    const listed = (Array.isArray(reply.cites) ? reply.cites : []).filter((cite) => cite && typeof cite === 'object');
+    const cites = listed.map((cite) => typeof cite.label === 'string' && cite.label.trim() ? cite.label.trim() : CITE_KIND[cite.kind] || '')
       .filter(Boolean).slice(0, 5);
     const block = state === 'failed' ? { type: 'fail', text } : state === 'busy' ? { type: 'meta', text }
       : { type: 'answer', text, ...(state === 'refused' || state === 'received' ? { plain: true } : {}), ...(cites.length ? { cites } : {}) };
-    return { block, open, request, seq };
+    // HCA sending an itinerary on its own (no question of this phone's): a member wanted this person to know it.
+    const trip = !request && listed.some((cite) => cite.kind === 'itinerary');
+    return { block, open, request, seq, trip };
   }
   if (reply && typeof reply === 'object' && reply.type === 'cloudyfami.hca.error') {
     const text = String(reply.text || '').trim() || ERROR_TEXT[reply.code] || ERROR_OTHER;
@@ -1742,6 +1773,60 @@ async function ask(said = null) {
   }, PHOTO_READ_WAIT);
 }
 
+// An itinerary HCA asks about (ADR 0054; hca-agent c6a23d8 itineraries.py): `ask.itinerary` = {kind: create | fill |
+// change | cancel | tell, id, fields: {what, start, end, place, who, transport, booking}, days: {start, start_time, end,
+// end_time}, before: fields | null, to: [names] (tell)}. The fields are members' own words, the days what HCA worked
+// out of them. `before_days`, the days before a change, is asked of hca-agent (2026-12-08); without it the time
+// before shows as said. One this page cannot read is shown as `layer1`.
+const TRIP_KINDS = new Set(['create', 'fill', 'change', 'cancel', 'tell']);
+const TRIP_ROWS = [['what', '什麼事'], ['time', '時間'], ['place', '地點'], ['who', '要去的人'], ['transport', '交通'], ['booking', '訂位']];
+function tripReading(value) {
+  const words = (fields) => Object.fromEntries(Object.entries(fields && typeof fields === 'object' ? fields : {})
+    .filter(([, text]) => typeof text === 'string' && text.trim()).map(([key, text]) => [key, text.trim()]));
+  if (!value || typeof value !== 'object' || !TRIP_KINDS.has(value.kind) || !value.fields || typeof value.fields !== 'object') return null;
+  const to = value.kind === 'tell' && Array.isArray(value.to) ? value.to.filter((name) => typeof name === 'string' && name.trim()) : [];
+  if (value.kind === 'tell' && !to.length) return null;
+  const days = (given) => given && typeof given === 'object' ? given : {};
+  return { kind: value.kind, fields: words(value.fields), days: days(value.days), before: value.before ? words(value.before) : null,
+    beforeDays: days(value.before_days), to };
+}
+function tripDay(day, time) {
+  const found = /^(\d{4})-(\d\d)-(\d\d)$/.exec(String(day || ''));
+  if (!found) return '';
+  const weekday = '日一二三四五六'[new Date(+found[1], found[2] - 1, +found[3]).getDay()];
+  return `${found[1]}/${found[2]}/${found[3]}（${weekday}）${/^\d\d:\d\d$/.test(String(time || '')) ? ` ${time}` : ''}`;
+}
+const tripSaid = (fields) => [fields.start, fields.end].filter(Boolean).join('～');
+// One row's words: the time row is the days HCA worked out, or what was said where it could not.
+function tripValue(key, fields, days) {
+  if (key !== 'time') return fields[key] || '';
+  const part = (which) => tripDay(days[which], days[`${which}_time`]) || (fields[which] ? `「${fields[which]}」` : '');
+  return [part('start'), part('end')].filter(Boolean).join('～');
+}
+function tripCard(trip) {
+  const list = el('dl', { class: 'trip' });
+  const asChanged = (trip.kind === 'fill' || trip.kind === 'change') && trip.before;
+  for (const [key, label] of TRIP_ROWS) {
+    const now = tripValue(key, trip.fields, trip.days);
+    const was = asChanged ? (key === 'time' && !trip.beforeDays.start && !trip.beforeDays.end ? tripSaid(trip.before)
+      : tripValue(key, trip.before, trip.beforeDays)) : '';
+    const changed = asChanged && (key === 'time' ? tripSaid(trip.before) !== tripSaid(trip.fields) : was !== now);
+    const row = el('dd', {});
+    if (changed) row.append(el('span', { class: 'was' }, `原本：${was || '沒有寫'}`));
+    row.append(changed ? el('span', { class: 'now' }, `改成：${now || '沒有寫'}`)
+      : now ? el('span', {}, now) : el('span', { class: 'none' }, '沒有寫'));
+    // What was said, beneath the days worked out of it: 「中午」 has no hour, and a person checks the day against it.
+    if (key === 'time' && (trip.days.start || trip.days.end) && tripSaid(trip.fields)) {
+      row.append(el('span', { class: 'said' }, `原話：${tripSaid(trip.fields)}`));
+    }
+    list.append(el('dt', {}, label), row);
+  }
+  return el('div', {},
+    trip.kind === 'cancel' ? el('div', { class: 'trip-head cancel' }, '要取消的是這一筆：') : null,
+    trip.kind === 'tell' ? el('div', { class: 'trip-to' }, `會送給：${trip.to.join('、')}`) : null,
+    trip.kind === 'tell' ? el('div', { class: 'trip-head' }, '送出的行程：') : null,
+    list);
+}
 // The home record asks the person whose phone this is (cloudyfami.hca.ask). Its answer goes back once;
 // HCA sends no receipt for it, so the card marks itself answered. A question past its time cannot be answered.
 // With `relay` it is another member's question, passed on in their words and answered in words: a text box, and
@@ -1760,11 +1845,14 @@ function questionCard(ask, at, entry = null) {
   const relay = ask.relay && typeof ask.relay === 'object' && ask.relay.answer === 'text'
     && String(ask.relay.words || '').trim() ? ask.relay : null;
   const asker = relay ? String(relay.from || '家人') : HCA;
+  const trip = relay ? null : tripReading(ask.itinerary);
   const controls = el('div', {});
   const status = el('div', { class: 'note' });
   const inputs = () => controls.querySelectorAll('button, input, textarea');
+  const hint = trip ? el('div', { class: 'muted' }, '請按上面的按鈕回答；打字回覆不算。') : null;
   const close = (text, tone = '') => {
     for (const input of inputs()) input.disabled = true;
+    if (hint) hint.hidden = true;
     note(status, text, tone);
   };
   const waiting = () => note(status, until ? `請在 ${until} 前回答` : '');
@@ -1777,11 +1865,13 @@ function questionCard(ask, at, entry = null) {
       await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, helpers.record, 'text', encoder.encode(JSON.stringify(body))));
     } catch (error) {
       for (const input of inputs()) input.disabled = false;
+      if (hint) hint.hidden = false;
       note(status, plain(error, HCA), 'bad');
       return false;
     }
     close(`你回答了：${said}`, 'ok');
-    keepEntry({ ...saved, answered: said });
+    saved.answered = said;
+    keepEntry({ ...saved });
     return true;
   };
   if (relay) {
@@ -1798,26 +1888,35 @@ function questionCard(ask, at, entry = null) {
     done(!!saved.answered);
   } else {
     const options = el('div', { class: 'options' });
-    const extra = el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
-    for (const option of Array.isArray(ask.options) ? ask.options : []) {
-      const button = el('button', { class: 'ghost', onclick: async () => {
+    // An itinerary card is answered by its buttons alone (HCA takes no note on it), its first one the plain yes.
+    const extra = trip ? null : el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
+    const list = Array.isArray(ask.options) ? ask.options : [];
+    const look = (option) => (saved.answered ? saved.answered === option : trip && option === list[0]) ? '' : 'ghost';
+    for (const option of list) {
+      const button = el('button', { class: look(option), onclick: async () => {
         button.className = '';
-        if (!await answer({ option, note: extra.value.trim() }, option)) button.className = 'ghost';
+        if (!await answer({ option, ...(extra ? { note: extra.value.trim() } : {}) }, option)) button.className = look(option);
       } }, String(option));
-      if (saved.answered === option) button.className = '';
       options.append(button);
     }
-    controls.append(options, extra);
+    controls.append(...[options, extra, hint].filter(Boolean));
   }
   const card = el('div', { class: 'msg question' },
     el('div', { class: 'meta' }, relay ? `${asker}想問你` : `${HCA} 想問你`, when(at)),
-    el('div', { class: 'text', style: 'font-size:17px' }, String(relay ? relay.words || '' : ask.layer1 || '')),
-    ...(Array.isArray(ask.reasons) ? ask.reasons : []).map((reason) => el('div', { class: 'muted' }, `根據：${reason}`)),
+    el('div', { class: 'text', style: 'font-size:17px' }, String(relay ? relay.words || '' : trip ? String(ask.layer1 || '').split('\n')[0] : ask.layer1 || '')),
+    trip ? tripCard(trip) : null,
+    // An itinerary card's reasons say 「依據：…」 themselves (hca-agent itineraries.py SOURCE_REASON).
+    ...(Array.isArray(ask.reasons) ? ask.reasons : []).map((reason) => el('div', { class: 'muted' },
+      /^(依據|根據)：/.test(String(reason)) ? String(reason) : `根據：${reason}`)),
     relay ? el('div', { class: 'muted' }, `你的回答會由${HCA} 轉給${asker}，也會記進家裡的紀錄。`) : null,
     controls, status);
   if (saved.answered) close(`你回答了：${saved.answered}`, 'ok');
-  else if (open()) waiting();
-  else close('這一題已經過期了，不用回答。');
+  else if (open()) {
+    waiting();
+    // Past its time while the page stays open: the buttons go, and say why.
+    const left = expires.getTime() - Date.now();
+    if (left < 2 ** 31 - 1) setTimeout(() => { if (!saved.answered && !open()) close('這一題已經過期了，不用回答。'); }, left + 1000);
+  } else close('這一題已經過期了，不用回答。');
   cards.set(`ask-${ask.question}`, card);
   $('#answers').prepend(card);  // with everything else from HCA; 訊息 is only family talking (2026-12-04)
   if (entry) return kept;
@@ -1860,7 +1959,7 @@ async function lateHca(sender, plainBytes, at, id) {
   }
   if (!card) {
     if (!reading.block) return;  // "still working" on a question this phone no longer shows
-    card = askCard('', `${HCA} 傳來`, null, { to: sender });
+    card = askCard('', reading.trip ? `${HCA} 轉來家人的行程` : `${HCA} 傳來`, null, { to: sender });
   }
   if (await card.take(reading, id, at, sender) && $('[data-tab=ask]').hidden) banner(`${HCA} 傳來訊息，在「問問題」頁。`, 'ok', 6000);
 }

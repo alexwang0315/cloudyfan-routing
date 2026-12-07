@@ -677,14 +677,14 @@ async function api(method, url, body, signal = undefined) {
 // sees the connection go and hands at once again what it had just given it) and holds the next ones until
 // `resumeInbox()`. `PAGE` names this page in the requests, so the platform's access log can tell pages apart.
 const PAGE = randomId().slice(0, 8);
-let inboxCut = new AbortController();
+let inboxCut = null;   // made at the first poll: AbortController is a page's, and the tests run this file in node's vm
 let inboxHeld = null;
 let releaseInbox = () => {};
 function holdInbox() {
   if (inboxHeld) return;
   inboxHeld = new Promise((resolve) => { releaseInbox = resolve; });
-  inboxCut.abort();
-  inboxCut = new AbortController();
+  if (inboxCut) inboxCut.abort();
+  inboxCut = null;
 }
 function resumeInbox() {
   if (!inboxHeld) return;
@@ -693,6 +693,7 @@ function resumeInbox() {
 }
 async function pollInbox(name, query) {
   while (inboxHeld) await inboxHeld;
+  if (!inboxCut) inboxCut = new AbortController();
   return api('GET', `/v1/inbox/${path(name)}?${query}&page=${PAGE}`, undefined, inboxCut.signal);
 }
 

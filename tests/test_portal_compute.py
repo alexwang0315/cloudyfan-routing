@@ -721,7 +721,8 @@ def ask_roles(service, prompt='晚餐吃什麼比較清淡？', number=1, **fiel
 def test_settings_show_all_five_roles_and_mark_the_stand_in(tmp_path):
     service = roles_service(tmp_path, Cloud())
     roles = {r['role']: r for r in service.settings()['roles']}
-    assert list(roles) == ['open_first', 'advisor', 'low', 'mid', 'high']
+    assert list(roles) == ['open_first', 'advisor', 'low', 'mid', 'high', 'triage']
+    assert roles['triage']['address'] is None and roles['triage']['enabled'] is False
     assert roles['open_first']['address'] == 'anthropic:claude-haiku-5-5' and roles['open_first']['stand_in'] is True
     assert roles['open_first']['label'] == '開源先答' and roles['high']['address'] == FABLE.address
     assert not any(roles[r]['stand_in'] for r in ('advisor', 'low', 'mid', 'high'))

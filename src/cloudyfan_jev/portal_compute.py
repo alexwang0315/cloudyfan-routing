@@ -55,11 +55,17 @@ from .pilot_bounds import ListPriceBounds
 from .receipt_store import _encoded
 from .vendors import ANTHROPIC, OPENROUTER, AnthropicVendor, VendorTransport, split_address
 
-ROLES = ('open_first', 'advisor', 'low', 'mid', 'high')
-ROLE_LABELS = {'open_first': '開源先答', 'advisor': '顧問先答', 'low': '低池', 'mid': '中池', 'high': '高池'}
+# triage：顧問先分流（ADR 0038）的分流顧問，只判斷每題走哪條路徑、不作答；放最後，既有角色的順序不變。
+ROLES = ('open_first', 'advisor', 'low', 'mid', 'high', 'triage')
+ROLE_LABELS = {'open_first': '開源先答', 'advisor': '顧問先答', 'low': '低池', 'mid': '中池', 'high': '高池',
+               'triage': '分流顧問'}
 POOLS = ('low', 'mid', 'high')
-ROUTES = ('open_first', 'advisor_first')
-ROUTE_LABELS = {'open_first': '路徑一：開源先答', 'advisor_first': '路徑二：顧問先答'}
+# advisor_triage（ADR 0038）：每題先由分流顧問判斷走路徑一或路徑二。明示選用，預設仍是 open_first。
+ROUTES = ('open_first', 'advisor_first', 'advisor_triage')
+ROUTE_LABELS = {'open_first': '路徑一：開源先答', 'advisor_first': '路徑二：顧問先答',
+                'advisor_triage': '顧問先分流：每題先判斷走路徑一或路徑二'}
+# 分流顧問的輸出上限：2026-11-26 實測（Haiku 5.5 xhigh、72 題）每次輸出 150～340 token，留足思考的餘裕。
+TRIAGE_MAX_OUTPUT_TOKENS = 2048
 # 舊設定檔的層級名稱（tier）對到角色；open_source 就是開源先答。
 _LEGACY_TIERS = {'open_source': 'open_first'}
 _ROLE_ORDER = {role: index for index, role in enumerate(ROLES)}
@@ -836,17 +842,91 @@ class ComputeService:
             return self._open_first(request, request_id, {role: slots[role]}, limit, notes,
                                     lead=f'指定模型：{ROLE_LABELS[role]}')
         route = _ROUTE_BY_OVERRIDE.get(overrides.get('route'), self.route)
+        if route == 'advisor_triage':
+            return self._triaged(request, request_id, slots, limit, notes, overrides)
         mark = len(notes)
+        skipped = (f'提問者指定{ROUTE_LABELS[route]}，不經分流顧問'
+                   if 'route' in overrides and self.route == 'advisor_triage' else None)
+        if skipped:
+            notes.append(skipped)
         if route == 'advisor_first':
             result = self._advisor_first(request, request_id, slots, limit, notes, risk=overrides.get('risk'))
             if result is not None:
-                return result, True
+                status, fields = result
+                return (status, _noted(fields, skipped) if skipped else fields), True
         why_path_one = notes[mark:]  # 路徑二沒走成的原因，一併寫進派工紀錄
         result, attempted = self._open_first(request, request_id, slots, limit, notes)
         if result is not None and why_path_one:
             status, fields = result
             result = status, {**fields, 'reason': '；'.join([*why_path_one, fields['reason']])}
         return result, attempted
+
+    def _triaged(self, request, request_id, slots, limit, notes, overrides):
+        """顧問先分流（ADR 0038 第 1～3、6 點）：分流顧問判斷這題走路徑一或路徑二，再照那條路徑作答。
+
+        分流費計入這一題的上限與回覆的 ``cost_usd``；判斷與理由寫在回覆的 ``reason`` 最前面。分流本身沒有作答，
+        之後的路徑照原本的規則走（路徑二不成改走路徑一，也照舊）。"""
+        route, spent, note = self._triage(request, request_id, slots, limit)
+        remaining = limit - spent
+        mark = len(notes)
+        result, attempted = None, spent > 0
+        if route == 'advisor_first':
+            result = self._advisor_first(request, request_id, slots, remaining, notes, risk=overrides.get('risk'))
+        if result is None:
+            why_path_one = notes[mark:]
+            result, tried = self._open_first(request, request_id, slots, remaining, notes)
+            attempted = attempted or tried
+            if result is not None and why_path_one:
+                status, fields = result
+                result = status, {**fields, 'reason': '；'.join([*why_path_one, fields['reason']])}
+        else:
+            attempted = True
+        if result is None:
+            if spent > 0:  # 分流已經花了錢：照實回報，不讓這筆錢在回覆裡消失
+                return ('error', {'model': slots['triage'].address, 'cost_usd': float(spent),
+                                  'reason': '；'.join([note, '分流之後沒有可作答的模型', *notes[mark:]])}), True
+            notes.insert(mark, note)
+            return None, attempted
+        status, fields = result
+        total = spent + Decimal(str(fields.get('cost_usd') or 0))
+        return (status, {**fields, 'cost_usd': float(total), 'reason': '；'.join(filter(None, [note, fields.get('reason')]))}), True
+
+    def _triage(self, request, request_id, slots, limit):
+        """問分流顧問一次，格式錯就用同一提示重問一次，仍錯就走路徑二（ADR 0038 第 3 點）。
+        回傳（路徑, 分流花費, 派工紀錄）。分流顧問看到的只有題目本身（``prompt``），和 2026-11-26 實測時一樣。"""
+        from .triage import ROUTE_SYSTEM_V3, parse_route
+        triager = slots.get('triage')
+        if triager is None:
+            return 'advisor_first', Decimal(0), '顧問先分流：分流顧問沒有指定模型或已關閉，依規則走路徑二'
+        question = SimpleNamespace(system=ROUTE_SYSTEM_V3, prompt=request.prompt,
+                                   max_output_tokens=TRIAGE_MAX_OUTPUT_TOKENS)
+        ceiling = triager.ceiling(question)
+        if 2 * ceiling > limit:  # 一次分流加一次重問都要先算進上限（第 6 點）
+            return ('advisor_first', Decimal(0),
+                    f'顧問先分流：分流兩次最多可能花 US${2 * ceiling:.6f}，超過上限 US${limit}，不分流、依規則走路徑二')
+        spent, raws = Decimal(0), []
+        for attempt in (1, 2):
+            blocked = self._spend_blocked(ceiling) if ceiling > 0 else None
+            if blocked:
+                return 'advisor_first', spent, f'顧問先分流：{blocked}，依規則走路徑二'
+            outcome = self._ask_cloud(triager, ceiling, question, f'{_call_id(request_id, triager)}.t{attempt}')
+            if outcome is None:
+                return ('advisor_first', spent,
+                        f'顧問先分流：{triager.address} 有一筆呼叫結果不明，依規則走路徑二')
+            if outcome[0] == BLOCKED:
+                return 'advisor_first', spent, f'顧問先分流：{outcome[1]["reason"]}，依規則走路徑二'
+            status, fields = outcome
+            spent += Decimal(str(fields['cost_usd']))
+            verdict = parse_route(_unfenced(fields.get('text'))) if status == 'ok' else None
+            if verdict is not None:
+                route = _ROUTE_BY_OVERRIDE[verdict['route']]
+                again = '（重問一次後）' if attempt == 2 else ''
+                reason = verdict['reason'].strip()[:200]
+                log.info('%s 分流：%s%s；%s', request_id, verdict['route'], again, reason)
+                return route, spent, f'顧問先分流{again}：{ROUTE_LABELS[route]}（{reason or "沒有寫理由"}）'
+            raws.append(status)
+        log.info('%s 分流兩次都沒有可用的回覆（%s），走路徑二', request_id, '、'.join(raws))
+        return 'advisor_first', spent, '顧問先分流：分流顧問兩次都沒有給出可用的判斷，依規則走路徑二'
 
     @staticmethod
     def _over(model, ceiling, limit):

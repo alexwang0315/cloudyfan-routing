@@ -998,8 +998,13 @@ function takeLook(message) {
   const have = keptLook();
   // What HCA can do for this phone comes with its settings, whatever their number (asked of hca-agent, 2026-12-08:
   // `can`, a list of capability names; none listed is none). For now only 「從相簿挑照片」 hangs on it.
+  // Its limits come the same way (`limits`, 2026-12-08): for now only how many photos one batch may have.
   const can = Array.isArray(message.can) ? message.can.filter((name) => typeof name === 'string').slice(0, 50) : [];
-  if (have.from === helpers.record && JSON.stringify(can) !== JSON.stringify(have.can || [])) { keepLook({ ...have, can }); applyLook(); }
+  const batch = albumBatch(message.limits);
+  if (have.from === helpers.record && (JSON.stringify(can) !== JSON.stringify(have.can || []) || batch !== (have.albumMax || ALBUM_MAX))) {
+    keepLook({ ...have, can, albumMax: batch });
+    applyLook();
+  }
   // An HCA that was set up again counts from the start: its settings are later, not higher. With none of its own
   // it says so with number 0, which is taken only when the person asked.
   const newer = have.from !== helpers.record || (rev >= 1 && (!(have.rev >= 1) || rev > have.rev || at > seconds(have.at)));
@@ -1009,7 +1014,7 @@ function takeLook(message) {
   // made: they were there before it asked.
   const fetched = anew || have.from !== helpers.record || (!(have.rev >= 1) && at * 1000 < have.asked);
   const was = lookParts(lookNow());
-  keepLook({ from: helpers.record, rev, at, settings, can, told: have.from === helpers.record ? have.told : 0 });
+  keepLook({ from: helpers.record, rev, at, settings, can, albumMax: batch, told: have.from === helpers.record ? have.told : 0 });
   applyLook();
   tellLookSoon();
   if (anew) note('#lookNote', '已換上家裡現在的畫面。', 'ok');
@@ -1860,7 +1865,12 @@ async function ask(said = null) {
 //    "text": what to say about it}
 // and then, when something may be worth keeping, asks with a card (questionCard, `ask.album`).
 // A batch is a card in 問問題 like a question with photos (askCard, `qa.album`), so it is kept and shown again the same way.
-const ALBUM_MAX = 10;   // the household's limit by default (hca-agent may lower it; the page does not know a higher one)
+const ALBUM_MAX = 10;   // the most the page takes in one batch; hca-agent may lower it for a household, never raise it
+function albumBatch(limits) {
+  const batch = limits && typeof limits === 'object' && !Array.isArray(limits) ? limits['album.batch'] : undefined;
+  return Number.isSafeInteger(batch) && batch >= 1 && batch <= ALBUM_MAX ? batch : ALBUM_MAX;
+}
+const albumMax = () => keptLook().albumMax || ALBUM_MAX;
 const ALBUM_STATES = new Set(['read', ...Object.keys(ALBUM_READ)]);
 let albumPicked = [];   // { file, url }
 function showAlbumPicked() {
@@ -1879,13 +1889,14 @@ function showAlbumPicked() {
 function pickAlbum(files) {
   const refused = [];
   let over = 0;
+  const most = albumMax();
   for (const file of files) {
     if (!/^image\//.test(file.type)) refused.push(`「${file.name}」不是照片，沒有加上。`);
     else if (file.size < 1) refused.push(`「${file.name}」是空的，沒有加上。`);
-    else if (albumPicked.length >= ALBUM_MAX) over++;
+    else if (albumPicked.length >= most) over++;
     else albumPicked.push({ file, url: URL.createObjectURL(file) });
   }
-  if (over) refused.push(`一次最多交 ${ALBUM_MAX} 張，多挑的 ${over} 張沒有加上；交完這批再挑。`);
+  if (over) refused.push(`一次最多交 ${most} 張，多挑的 ${over} 張沒有加上；交完這批再挑。`);
   note('#albumNote', refused.join(''), refused.length ? 'bad' : '');
   showAlbumPicked();
 }

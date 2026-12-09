@@ -43,6 +43,7 @@ from .transfer import (
 
 LINK = 'http'
 MAX_WAIT_SECONDS = 30.0
+MAX_RELATIONS = 50       # clients one GET /v1/relations asks about
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, SEALED_CHUNK_MAX)
 
@@ -427,6 +428,13 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     # 本名 (2026-12-09): by the person themselves or their family's host.
                     return 200, {'name': name, 'full_name': registry.set_full_name(
                         name, self._json().get('full_name'), by=client())}
+                case 'GET', ['v1', 'relations']:
+                    names = query.get('with', [])
+                    if not 1 <= len(names) <= MAX_RELATIONS:
+                        raise BadRequest(f'name 1 to {MAX_RELATIONS} clients, each as with=<name>')
+                    asker = client()
+                    return 200, {'me': {'name': asker.name, 'family': asker.family, 'household': asker.customer},
+                                 'relations': [registry.relation(asker, name) for name in names]}
                 case 'POST', ['v1', 'bonds']:
                     invited = registry.get(str(self._json().get('with') or ''))
                     if invited is None or invited.role is not Role.CLIENT or invited.service:
@@ -949,6 +957,11 @@ class PortalClient:
     def set_full_name(self, name, full_name):
         """Write down `name`'s own name (本名): this client's own, or a member's of the family it hosts. '' clears it."""
         return self._call('PUT', f'/v1/members/{parse.quote(name, safe="")}/full-name', {'full_name': full_name})
+    def relations(self, *names):
+        """How each of `names` stands to this client: self, household, family, bonded, other, service or
+        unknown, and who they are when they are family (ADR 0045; see docs/family-relations.md)."""
+        query = parse.urlencode([('with', name) for name in names])
+        return self._call('GET', f'/v1/relations?{query}')['relations']
 
     def devices(self):
         return self._call('GET', '/v1/devices')

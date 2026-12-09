@@ -499,6 +499,36 @@ class Registry:
                 for principal in self.list()
                 if principal.role is Role.CLIENT and principal.family == family and not principal.disabled]
 
+    def relation(self, asker, name):
+        """How the client called `name` stands to `asker` (ADR 0045), for an HCA taking a request relayed from
+        another household (ADR 0049) or anyone else who needs to know who a sender is:
+
+        - `self`, `household` (lives in the asker's household), `family`, `bonded` (in a family bonded with
+          the asker's): `family`, `household`, `title` and `external` come too, as the roster shows them.
+        - `other`: registered, in none of those. Only whether it is an HCA: where it lives is its family's.
+        - `service`: a platform service such as MRC, in no family.
+        - `unknown`: not a client here, or switched off. The two are not told apart.
+
+        It says how they are related, not what an HCA may tell them: that is the household's own (ADR 0044)."""
+        principal = self.get(name) if isinstance(name, str) else None
+        if principal is None or principal.role is not Role.CLIENT or principal.disabled:
+            return {'name': name, 'relation': 'unknown'}
+        found = {'name': name, 'hca': principal.hca or name == f'hca-{principal.customer}'}
+        if principal.service:
+            return {**found, 'relation': 'service'}
+        if principal.name == asker.name:
+            relation = 'self'
+        elif asker.customer is not None and principal.customer == asker.customer:
+            relation = 'household'
+        elif asker.family is not None and principal.family == asker.family:
+            relation = 'family'
+        elif asker.family is not None and principal.family in self.bonds.bonded(asker.family):
+            relation = 'bonded'
+        else:
+            return {**found, 'relation': 'other'}
+        return {**found, 'relation': relation, 'family': principal.family, 'household': principal.customer,
+                'title': principal.title, 'external': principal.external}
+
     def bonded_rosters(self, family):
         """The families bonded with `family`, each with its members (ADR 0045)."""
         return [{'family': other, 'members': self.roster(other)} for other in sorted(self.bonds.bonded(family))]

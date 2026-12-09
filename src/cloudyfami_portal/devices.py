@@ -266,7 +266,7 @@ class Devices:
         # A name nobody has is accepted too, so this does not tell who is registered: no device can find
         # that pairing, and it expires.
         if not isinstance(principal, str) or not principal.strip() or len(principal) > 64:
-            raise DeviceError('請輸入你在 Cloudyfami 的名稱，例如「爸爸」')
+            raise DeviceError('請輸入你在 Cloudyfami 的名稱（另一台「我的手機」頁寫著，不是家裡的叫法）')
         now = self._clock()
         pairing_id, secret = secrets.token_hex(8), secrets.token_urlsafe(24)
         with self._lock:
@@ -283,21 +283,31 @@ class Devices:
                               now + PAIRING_SECONDS))
         return pairing_id, code, secret, now + PAIRING_SECONDS
 
-    def _live(self, code, principal):
-        """The pairing `principal` may act on, by its code."""
+    def _live(self, code, principal, aliases=()):
+        """The pairing `principal` may act on, by its code. `aliases` are what `principal` is called at home
+        (the title shown at the top of /home): a new device that typed one of those instead of the name is told
+        so, since the person approving holds the code and the name typed is their own (2026-12-10: 「爸爸」 typed
+        for 「家人」)."""
         if not isinstance(code, str) or not code.isdigit() or len(code) != 6:
             raise DeviceError('配對碼是 6 位數字')
         with self._lock:
             row = self._db.execute('SELECT * FROM pairings WHERE code = ? AND principal = ? AND expires_at >= ?'
                                    ' AND approved_at IS NULL', (code, principal, self._clock())).fetchone()
+            typed = None if row is not None or not aliases else self._db.execute(
+                'SELECT principal FROM pairings WHERE code = ? AND expires_at >= ? AND approved_at IS NULL'
+                f' AND principal IN ({",".join("?" * len(aliases))})', (code, self._clock(), *aliases)).fetchone()
+        if typed is not None:
+            raise DeviceError(f'新裝置上填的名稱是「{typed["principal"]}」，那是家裡的叫法。請在新裝置按「回上一步」，'
+                              f'名稱改填「{principal}」再按「開始」，然後把新的配對碼填在這裡。')
         if row is None:
-            raise DeviceError('找不到這個配對碼，或它已經過期、已經用過；請在新裝置上重新開始')
+            raise DeviceError(f'找不到這個配對碼，或它已經過期、已經用過。也請確認新裝置上填的名稱是「{principal}」'
+                              f'（不是家裡的叫法），再在新裝置上重新開始')
         return row
 
-    def pairing(self, code, principal):
+    def pairing(self, code, principal, aliases=()):
         """What the approving device sees: the new device's name and key, and once both randoms are in, the
         new device's random so it can check the commitment and show the digits."""
-        row = self._live(code, principal)
+        row = self._live(code, principal, tuple(alias for alias in aliases if alias and alias != principal))
         return {'label': row['label'], 'pairing_key': _b64(row['pairing_key']), 'commitment': _b64(row['commitment']),
                 'approver_key': _b64(row['approver_key']), 'new_random': _b64(row['new_random']),
                 'expires_at': row['expires_at']}

@@ -450,7 +450,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     return 200, {'id': pairing_id, 'code': code, 'secret': secret, 'expires_at': expires_at}
                 case 'GET', ['v1', 'pairings', code]:
                     rate.take(f'pairing lookups {client().name}', LOOKUPS_PER_MINUTE)
-                    return 200, devices.pairing(code, principal.name)
+                    return 200, devices.pairing(code, principal.name, aliases=(client().title,))
                 case 'POST', ['v1', 'pairings', code, 'join']:
                     data = self._json()
                     devices.join(code, client().name, _b64(data, 'approver_key', PAIRING_KEY_BYTES),

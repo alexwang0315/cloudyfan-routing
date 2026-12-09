@@ -1975,6 +1975,9 @@ function questionCard(ask, at, entry = null) {
     && String(ask.relay.words || '').trim() ? ask.relay : null;
   const asker = relay ? String(relay.from || '家人') : HCA;
   const trip = relay ? null : tripReading(ask.itinerary);
+  // HCA's own question answered in the person's own words (hca-agent Q42, 2026-12-09): it comes with
+  // "answer": "text"; `text` alone is taken as knowing, with those words as the answer (home_record.take_answer).
+  const free = !relay && !trip && ask.answer === 'text';
   const controls = el('div', {});
   const status = el('div', { class: 'note' });
   const inputs = () => controls.querySelectorAll('button, input, textarea');
@@ -2003,7 +2006,7 @@ function questionCard(ask, at, entry = null) {
     keepEntry({ ...saved });
     return true;
   };
-  if (relay) {
+  if (relay || free) {
     // Once answered or past its time, only the question and what was answered stay.
     const done = (sent) => { controls.hidden = sent || !open(); };
     const words = el('textarea', { placeholder: '寫下你的回答', style: 'min-height:66px;margin-top:10px', oninput: () => { if (open()) waiting(); } });

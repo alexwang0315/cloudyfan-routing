@@ -1,0 +1,17 @@
+{
+  "_說明": "專屬客戶端能向 HCA 要求的能力（ADR 0047）。default 為 true 的，登記後就有；其他要公司核可。kinds 是平台看得到、要這項能力才放行的訊息種類。改這份檔就是改能力清單，不用改程式。",
+  "capabilities": [
+    {"code": "ask", "text": "發問與收回覆", "risk": "low", "default": true},
+    {"code": "confirm", "text": "回覆確認", "risk": "low", "default": true},
+    {"code": "answer_relay", "text": "回答代問", "risk": "low", "default": true},
+    {"code": "proactive", "text": "接收主動訊息", "risk": "low", "default": true},
+    {"code": "location", "text": "附上位置", "risk": "medium", "default": false},
+    {"code": "import.notes", "text": "匯入資料：備忘錄", "risk": "low", "default": false},
+    {"code": "import.calendar", "text": "匯入資料：行事曆", "risk": "low", "default": false},
+    {"code": "import.photos", "text": "匯入資料：照片", "risk": "medium", "default": false},
+    {"code": "files", "text": "傳檔", "risk": "medium", "default": false, "kinds": ["FILE", "TRANSFER"]},
+    {"code": "read.own", "text": "讀回自己的記憶與對話歷史", "risk": "high", "default": false},
+    {"code": "read.family", "text": "讀回家族公開的記憶", "risk": "highest", "default": false},
+    {"code": "settings", "text": "修改客戶端設定", "risk": "medium", "default": false}
+  ]
+}

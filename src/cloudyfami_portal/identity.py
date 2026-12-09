@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .bonds import Bonds
+from .custom_clients import BLOCKED, NOT_HCA, CustomClientError, CustomClients
+from .custom_clients import MAX_PER_OWNER as MAX_CUSTOM_PER_OWNER
 from .devices import FAMILY_INVITE_SECONDS, Devices
 from .envelope import check_name
 from .member_requests import APPROVED, REJECTED, MemberRequests, RequestError
@@ -217,6 +219,7 @@ class Registry:
         self.notices = Notices(self._db, self._lock, clock)
         self.requests = MemberRequests(self._db, self._lock, clock)
         self.bonds = Bonds(self._db, self._lock, clock)
+        self.custom = CustomClients(self._db, self._lock, clock)
         # Databases from before ADR 0045: each client's token becomes its first device, once.
         for row in self._db.execute("SELECT name, token_sha256 FROM principals WHERE role = 'client'"
                                     ' AND token_sha256 IS NOT NULL').fetchall():
@@ -468,6 +471,30 @@ class Registry:
             raise RequestError(f'「{household}」不是你們家族的戶；新的戶請另外告知 Cloudyfami')
         return self.requests.file(asker.family, asker.name, name, title, household, note)
 
+    def is_custom(self, name):
+        return self.custom.get(name) is not None
+
+    def register_custom(self, owner, name):
+        """A family member registers a custom client of their own (ADR 0047): a client of its own, with its own
+        token, in the owner's household and family, with the default capabilities until Cloudyfami approves
+        more. Returns its token, shown once. Only a person may: not an HCA, an agent, a service, or another
+        custom client."""
+        if owner.role is not Role.CLIENT or owner.external or owner.service or owner.hca \
+                or owner.name.startswith('hca-') or self.is_custom(owner.name):
+            raise CustomClientError('只有家族裡的人能登記專屬客戶端')
+        if owner.customer is None:
+            raise CustomClientError('你還沒有分到戶，不能登記專屬客戶端')
+        name = name.strip() if isinstance(name, str) else ''
+        if not name or name.startswith(('hca-', '@')) or self.get(name) is not None:
+            raise CustomClientError(f'「{name}」這個名稱不能用或已經有人用了，請換一個')
+        if len(self.custom.of_owner(owner.name)) >= MAX_CUSTOM_PER_OWNER:
+            raise CustomClientError(f'每個人最多登記 {MAX_CUSTOM_PER_OWNER} 個專屬客戶端')
+        token = self.add(name, Role.CLIENT, customer=owner.customer, research=owner.research)
+        if owner.family is not None:
+            self.place(name, family=owner.family, title=None)
+        self.custom.add(name, owner.name)
+        return token
+
     def approve_request(self, request_id, decided_by):
         """Register the new member in the family, with no device yet, and make their first invite code."""
         request = self.requests.get(request_id)
@@ -492,10 +519,11 @@ class Registry:
         """Everyone in a family, as its members and agents see it."""
         if family is None:
             return []
+        custom = self.custom.owners()
         return [{'name': principal.name, 'household': principal.customer, 'title': principal.title,
                  'full_name': principal.full_name,
                  'hca': principal.hca or principal.name == f'hca-{principal.customer}',
-                 'external': principal.external}
+                 'external': principal.external, 'custom_of': custom.get(principal.name)}
                 for principal in self.list()
                 if principal.role is Role.CLIENT and principal.family == family and not principal.disabled]
 
@@ -622,7 +650,25 @@ class Registry:
             if not open_ and mode is not None and parties[name].research != mode:
                 return Verdict(False, RESEARCH_BOUNDARY, f'{name} 是{_kind(parties[name].research)}的客戶端，'
                                                          f'不屬於這個{_kind(mode)}')
+        for name, other in ((sender, recipient), (recipient, sender)):
+            refused = self._custom_rule(name, parties[other], kind)
+            if refused is not None:
+                return refused
         return permitted(parties[sender], parties[recipient], self.consents(), kind, phase_one_open=open_)
+
+    def _custom_rule(self, name, other, kind):
+        """What the platform can enforce on a custom client (ADR 0047), phase one open or not: it talks
+        with its own household's HCA alone, and a kind of message a capability covers needs that capability."""
+        if self.custom.get(name) is None:
+            return None
+        household = self.get(name).customer
+        if other.customer != household or not (other.hca or other.name == f'hca-{household}'):
+            return Verdict(False, NOT_HCA, f'{name} 是專屬客戶端，只能和自己那一戶的 HCA 往來')
+        gated = self.custom.gate(name, kind) if kind is not None else None
+        if gated is None:
+            return None
+        reason, capability = gated
+        return Verdict(False, reason, f'{name} 的「{capability.text}」' + ('已被停用' if reason == BLOCKED else '還沒核可'))
 
     def contacts(self, client):
         """Whom `client` may message and why, and the consents waiting on one side."""

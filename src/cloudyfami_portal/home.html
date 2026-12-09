@@ -247,6 +247,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <h2>我的家族</h2>
         <p id="familyName" class="muted" style="margin:0"></p>
         <div id="familyMembers" class="list" style="margin-top:10px"></div>
+        <p class="muted">本名是這個人自己的全名，由本人或家族主持人填。各戶的 HCA 用它認出你們各自怎麼稱呼同一個人，例如舅公家說的「姊夫」就是老家的「爺爺」；各戶怎麼稱呼只記在各戶的 HCA。</p>
         <div id="bondedFamilies"></div>
       </section>
       <section id="requestBox" hidden>
@@ -2168,7 +2169,7 @@ function show(tab) {
   for (const pane of document.querySelectorAll('[data-tab]')) pane.hidden = pane.dataset.tab !== tab;
   for (const button of document.querySelectorAll('nav button')) button.classList.toggle('on', button.dataset.go === tab);
   seen();
-  if (tab === 'family') loadFamily();
+  if (tab === 'family') { fullNameOpen = null; loadFamily(); }  // an editor left open elsewhere is drawn anew
   window.scrollTo(0, 0);
 }
 async function start() {
@@ -2209,16 +2210,19 @@ async function aboutMe() {
 // ---- the family: its members, asking to add one, and bonds with other families (ADR 0045) ----
 const memberText = (member) => member.title && member.title !== member.name ? `${member.title}（${member.name}）` : member.name;
 function showFamily(mine) {
-  familyInfo = { family: mine.family || null, members: mine.members || [], bonded: mine.bonded || [] };
+  familyInfo = { family: mine.family || null, members: mine.members || [], bonded: mine.bonded || [], host: mine.host || null };
   showVouchRow();
   const has = !!familyInfo.family;
   for (const id of ['#familyBox', '#requestBox', '#bondBox']) $(id).hidden = !has;
   if (!has) return;
   $('#familyName').textContent = `你屬於「${familyInfo.family}」家族。家族裡的人都可以互傳，住不同戶也一樣。`;
-  $('#familyMembers').replaceChildren(...familyInfo.members.filter((member) => !member.hca).map((member) =>
+  // The list is drawn again every 15 seconds; not while someone is writing a 本名 in it.
+  if (!fullNameOpen) $('#familyMembers').replaceChildren(...familyInfo.members.filter((member) => !member.hca).map((member) =>
     el('div', { class: 'msg' }, el('div', {}, memberText(member) + (member.name === me ? '（你）' : '')),
+      member.full_name ? el('div', {}, `本名：${member.full_name}`) : null,
       el('div', { class: 'meta' }, el('span', {}, member.household ? `住「${member.household}」` : ''),
-        member.name === me ? null : trustText(member.name)))));
+        member.name === me ? null : trustText(member.name)),
+      fullNameEditor(member))));
   $('#bondedFamilies').replaceChildren(...familyInfo.bonded.map((other) => el('div', { class: 'msg' },
     el('div', {}, `連起來的家族「${other.family}」`),
     el('div', { class: 'meta' }, other.members.filter((member) => !member.hca).map(memberText).join('、') || '還沒有成員'))));
@@ -2227,6 +2231,26 @@ function showFamily(mine) {
   const was = $('#reqHousehold').value;
   $('#reqHousehold').replaceChildren(...households.map((name) => el('option', { value: name }, name)));
   $('#reqHousehold').value = households.includes(was) ? was : mineHere || households[0] || '';
+}
+// 本名 (2026-12-09): kept by the person themselves or the family's host. Each home's HCA reads it to tell who is
+// meant when that home calls someone its own way; what each home calls them stays with that home's HCA.
+let fullNameOpen = null;
+function fullNameEditor(member) {
+  if (member.external || (member.name !== me && familyInfo.host !== me)) return null;
+  const box = el('input', { type: 'text', maxlength: '40', autocomplete: 'off', placeholder: '例如：王大明', value: member.full_name || '' });
+  const status = el('div', { class: 'note' });
+  const form = el('div', { hidden: true }, box, el('div', { class: 'row' },
+    el('button', { onclick: async () => {
+      try {
+        await api('PUT', `/v1/members/${path(member.name)}/full-name`, { full_name: box.value });
+      } catch (error) { note(status, error.detail || plain(error), 'bad'); return; }
+      fullNameOpen = null;
+      loadFamily();
+    } }, '儲存'),
+    el('button', { class: 'quiet', onclick: () => { fullNameOpen = null; form.hidden = true; open.hidden = false; } }, '取消')), status);
+  const open = el('button', { class: 'ghost', onclick: () => { fullNameOpen = member.name; form.hidden = false; open.hidden = true; box.focus(); } },
+    member.full_name ? '改本名' : '填本名');
+  return el('div', {}, el('div', { class: 'row' }, open), form);
 }
 async function loadFamily() {
   if (!token) return;

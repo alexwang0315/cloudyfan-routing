@@ -54,6 +54,8 @@ from .permission import (
 from .quota import DEFAULT_QUOTA, Quota
 from .sealing import KEY_BYTES, display_fingerprint
 
+FULL_NAME_MAX = 40   # characters of a person's own name (本名)
+
 TOKEN_PREFIX = 'cfp_'
 
 _SCHEMA = '''
@@ -73,7 +75,9 @@ _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 
                       'research': 'INTEGER NOT NULL DEFAULT 0',
                       'quota_per_minute': 'INTEGER', 'quota_message_bytes': 'INTEGER', 'quota_spool_bytes': 'INTEGER',
                       # ADR 0045: the family a client belongs to, and what its family calls it.
-                      'family': 'TEXT', 'title': 'TEXT'}
+                      'family': 'TEXT', 'title': 'TEXT',
+                      # 2026-12-09: their own name, which each household's HCA matches its own ways of calling them to.
+                      'full_name': 'TEXT'}
 _FAMILIES_SCHEMA = 'CREATE TABLE IF NOT EXISTS families (name TEXT PRIMARY KEY, created_at REAL NOT NULL)'
 _CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0',
                          'family': 'TEXT'}
@@ -141,6 +145,7 @@ class Principal:
     research: bool = False
     family: str | None = None
     title: str | None = None
+    full_name: str | None = None
 
     @property
     def party(self):
@@ -162,7 +167,7 @@ def _digest(token):
 def _principal(row):
     return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
                      bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']),
-                     row['family'], row['title'])
+                     row['family'], row['title'], row['full_name'])
 
 
 def _kind(research):
@@ -399,6 +404,23 @@ class Registry:
         with self._lock:
             self._db.execute('UPDATE families SET host = ? WHERE name = ?', (name, family))
 
+    def set_full_name(self, name, full_name, *, by=None):
+        """Write down a person's own name (本名, 2026-12-09), as the person or their family's host (`by`) gives it, or
+        the operator (`by` None). What each household calls them stays with that household's HCA, never here.
+        An empty name clears it."""
+        target = self.get(name)
+        if target is None or target.role is not Role.CLIENT or target.hca or target.service or target.external \
+                or name.startswith('hca-'):
+            raise RequestError('只有家族裡的人有本名')
+        if by is not None and by.name != name and (target.family is None or self.host_of(target.family) != by.name):
+            raise RequestError('本名只能由本人或家族主持人填寫')
+        full_name = ' '.join(full_name.split()) if isinstance(full_name, str) else ''
+        if len(full_name) > FULL_NAME_MAX:
+            raise RequestError(f'本名最多 {FULL_NAME_MAX} 個字')
+        with self._lock:
+            self._db.execute('UPDATE principals SET full_name = ? WHERE name = ?', (full_name or None, name))
+        return full_name or None
+
     def declare_lost(self, principal, device_id, by):
         """`principal` declares one of their devices lost or stolen from `by`, another of theirs (Devices.declare_lost),
         and the platform leaves its family's host a fixed sentence about it. Returns (lost device, devices signed
@@ -471,6 +493,7 @@ class Registry:
         if family is None:
             return []
         return [{'name': principal.name, 'household': principal.customer, 'title': principal.title,
+                 'full_name': principal.full_name,
                  'hca': principal.hca or principal.name == f'hca-{principal.customer}',
                  'external': principal.external}
                 for principal in self.list()
@@ -483,7 +506,8 @@ class Registry:
     def me(self, principal, device):
         """What a signed-in device learns about itself: who, which family, its devices and its family."""
         return {'name': principal.name, 'family': principal.family, 'household': principal.customer,
-                'title': principal.title, 'device': device.id if device else None,
+                'title': principal.title, 'full_name': principal.full_name, 'host': self.host_of(principal.family),
+                'device': device.id if device else None,
                 'devices': [item.to_json() for item in self.devices.list(principal.name)],
                 'members': self.roster(principal.family), 'bonded': self.bonded_rosters(principal.family)}
 

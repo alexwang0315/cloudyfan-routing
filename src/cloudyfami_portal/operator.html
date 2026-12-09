@@ -259,7 +259,7 @@ async function load() {
     }
     const household = person.role !== 'client' || person.service ? '—'
       : person.household || el('span', { class: 'chip warn' }, '還沒分戶');
-    return el('tr', {}, el('td', {}, person.name), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
+    return el('tr', {}, el('td', {}, person.name, person.full_name ? el('div', { class: 'muted' }, `本名：${person.full_name}`) : null), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
       el('td', {}, household),
       el('td', {}, person.role !== 'client' || person.service ? '—'
         : person.family ? `${person.family}${person.title ? `（${person.title}）` : ''}` : el('span', { class: 'chip warn' }, '還沒加入')),

@@ -423,6 +423,10 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     return 200, {'family': client().family, 'host': registry.host_of(principal.family),
                                  'members': registry.roster(principal.family),
                                  'bonded': registry.bonded_rosters(principal.family)}
+                case 'PUT', ['v1', 'members', name, 'full-name']:
+                    # 本名 (2026-12-09): by the person themselves or their family's host.
+                    return 200, {'name': name, 'full_name': registry.set_full_name(
+                        name, self._json().get('full_name'), by=client())}
                 case 'POST', ['v1', 'bonds']:
                     invited = registry.get(str(self._json().get('with') or ''))
                     if invited is None or invited.role is not Role.CLIENT or invited.service:
@@ -941,6 +945,10 @@ class PortalClient:
     def me(self):
         """Who this device signs in as, its family and its devices (ADR 0045)."""
         return self._call('GET', '/v1/me')
+
+    def set_full_name(self, name, full_name):
+        """Write down `name`'s own name (本名): this client's own, or a member's of the family it hosts. '' clears it."""
+        return self._call('PUT', f'/v1/members/{parse.quote(name, safe="")}/full-name', {'full_name': full_name})
 
     def devices(self):
         return self._call('GET', '/v1/devices')

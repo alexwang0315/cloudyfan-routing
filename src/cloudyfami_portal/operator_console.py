@@ -57,7 +57,7 @@ class Refused(Exception):
 def _person(principal, key, devices):
     return {'name': principal.name, 'role': principal.role.value, 'household': principal.customer,
             'service': principal.service, 'disabled': principal.disabled, 'home': principal.home,
-            'family': principal.family, 'title': principal.title, 'devices': devices,
+            'family': principal.family, 'title': principal.title, 'full_name': principal.full_name, 'devices': devices,
             'key': key.to_json()['fingerprint'] if key else None, 'key_updated_at': key.updated_at if key else None}
 
 

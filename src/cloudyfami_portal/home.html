@@ -226,6 +226,10 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
     </div>
 
     <div data-tab="family" hidden>
+      <section id="noticeBox" hidden>
+        <h2>家族通知</h2>
+        <div id="notices" class="list"></div>
+      </section>
       <section>
         <h2>我的家人</h2>
         <p id="household" class="muted" style="margin:0"></p>
@@ -296,7 +300,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       <section id="devicesBox">
         <h2>我的裝置</h2>
         <div id="devices" class="list"></div>
-        <p class="muted">移除的那台會立刻登出。如果是被偷或遺失，請告訴 Cloudyfami。</p>
+        <p class="muted">移除的那台會立刻登出。手機遺失或被偷時，用你另一台還登入的裝置，在這裡按那台的「遺失或被偷」。如果被偷的是你唯一還登入的裝置，請告訴 Cloudyfami。</p>
         <div id="devicesNote" class="note"></div>
       </section>
       <section>
@@ -398,6 +402,7 @@ function when(seconds) {
 
 // ---- this device's key: is it new to the platform? (a moved device must be confirmed by others) ----
 async function startIdentity() {
+  if (localStorage.getItem(renewSlot())) await renewKeys(me);
   const mine = await myIdentity(me);
   if (freshKeys.has(me)) {
     let before = null;
@@ -859,7 +864,7 @@ const lookChanges = (was, now) => Object.keys(now).filter((part) => now[part] !=
 // person. 「其他頁面」 under the questions leads to the rest.
 let askedMe = 0;
 const refusedShown = () => [...cards.values()].some((card) => card.isConnected && card.dataset.refused);
-const NEEDS = { messages: () => unread.messages > 0 || refusedShown(), family: () => askedMe > 0, device: () => moved() || refusedShown() };
+const NEEDS = { messages: () => unread.messages > 0 || refusedShown(), family: () => askedMe > 0 || unreadNotices > 0, device: () => moved() || refusedShown() };
 function showNav(look = lookNow()) {
   let shown = 0;
   for (const button of document.querySelectorAll('nav button')) {
@@ -2184,6 +2189,7 @@ async function start() {
   }
   banner('');
   aboutMe();
+  loadNotices();
   await loadPeople().catch((error) => banner(plain(error), 'bad'));
   lookDue();
   await restoreKept();
@@ -2224,6 +2230,7 @@ function showFamily(mine) {
 }
 async function loadFamily() {
   if (!token) return;
+  loadNotices();
   try { showFamily(await api('GET', '/v1/me')); } catch (_) { return; }
   if (!familyInfo.family) return;
   try { showRequests((await api('GET', '/v1/member-requests')).requests || []); } catch (_) { /* keep the last list */ }
@@ -2626,7 +2633,8 @@ function showDevices(list, current) {
     el('div', {}, String(item.label || '裝置') + (item.id === current ? '（這台）' : '')),
     el('div', { class: 'meta' }, el('span', {}, HOW[item.how] || ''), when(item.created_at),
       item.last_seen ? el('span', {}, `最後上線 ${when(item.last_seen).textContent}`) : null),
-    item.id === current ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => removeDevice(item) }, '移除')))));
+    item.id === current ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => removeDevice(item) }, '移除'),
+      el('button', { class: 'ghost', onclick: () => declareLost(item) }, '遺失或被偷')))));
 }
 async function loadDevices() {
   try { const data = await api('GET', '/v1/devices'); showDevices(data.devices, data.current); } catch (_) { /* keep the last list */ }
@@ -2636,6 +2644,84 @@ async function removeDevice(item) {
   try { await api('DELETE', `/v1/devices/${path(item.id)}`); note('#devicesNote', `已移除「${item.label}」。`, 'ok'); }
   catch (error) { note('#devicesNote', plain(error), 'bad'); }
   loadDevices();
+}
+
+// ---- a device lost or stolen (2026-12-09, ADR 0045) ----
+// Declared from another device still signed in; the platform signs that one out for good, and the person's other
+// devices too, and tells the family's host. This device then makes a new encryption key, keeps the old one to open
+// what was already sent to it, and vouches for the new one with the person's signing key, which stays: the family
+// takes a key vouched for that way only when the signing key is the one they know (http_link._take_endorsed), so
+// they need not compare codes. The slot remembers the key being replaced until all of that is done, so a reload
+// finishes it.
+const renewSlot = () => `cloudyfami-renew${STORE}/${me}`;
+async function declareLost(item) {
+  if (!confirm(`「${item.label}」遺失或被偷了嗎？\n\n按「確定」之後：\n・那台立刻登出，不能再用。\n・你其他的裝置也會登出，之後要用這台重新配對登入。\n・這台換新的確認碼，家人那邊會自動接受。\n・家族主持人會收到一則通知。`)) return;
+  const record = await keyRecord(me).catch(() => null);
+  if (!record || record.legacy) { note('#devicesNote', '這台存的確認資料一時讀不到，請重新整理頁面再試。', 'bad'); return; }
+  localStorage.setItem(renewSlot(), JSON.stringify({ replaces: toBase64(record.publicRaw) }));
+  let reply;
+  try { reply = await api('POST', `/v1/devices/${path(item.id)}/lost`); } catch (error) {
+    if (error.status) localStorage.removeItem(renewSlot());
+    note('#devicesNote', error.code === 'device' && error.detail ? error.detail : plain(error), 'bad');
+    loadDevices();
+    return;
+  }
+  note('#devicesNote', `「${item.label}」已經登出，正在換新的確認碼…`);
+  try { await renewKeys(me); } catch (_) {
+    note('#devicesNote', `「${item.label}」已經登出，但新的確認碼還沒換好。請重新整理頁面，會自動再試；一直不行請告訴 Cloudyfami。`, 'bad');
+    loadDevices();
+    return;
+  }
+  const others = reply.signed_out.length ? `你另外 ${reply.signed_out.length} 台裝置也登出了，要用這台重新配對登入。` : '';
+  note('#devicesNote', `已讓「${item.label}」登出，這台也換了新的確認碼。${others}${reply.host_told ? '家族主持人會收到通知。' : ''}`, 'ok');
+  aboutMe();
+  startIdentity().catch(() => {});
+}
+async function renewKeys(name) {
+  const pending = JSON.parse(localStorage.getItem(renewSlot()) || 'null');
+  if (!pending) return;
+  if (!pending.box) {
+    const old = await keyRecord(name);
+    if (!old || old.legacy) throw new Error('no key to replace');
+    const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+    const fresh = { pkcs8: new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)),
+      publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)), sign: old.sign,
+      retired: [{ at: Math.floor(Date.now() / 1000), pkcs8: old.pkcs8, publicRaw: old.publicRaw }, ...freshRetired(old.retired)] };
+    if (old.sign) {
+      const signing = await signingKeys(old.sign);
+      pending.endorsement = await makeEndorsement(signing.signKey, { subject: name, by: name, kind: 'self',
+        replaces: fromBase64(pending.replaces), boxKey: fresh.publicRaw, signKey: signing.signPublic, at: Math.floor(Date.now() / 1000) });
+    }
+    pending.box = toBase64(fresh.publicRaw);
+    await saveKey(name, fresh);
+    localStorage.setItem(renewSlot(), JSON.stringify(pending));
+  }
+  identities.delete(name);
+  await publishedIdentity(name);
+  if (pending.endorsement) await api('POST', `/v1/keys/${path(name)}/endorsements`, pending.endorsement);
+  localStorage.removeItem(renewSlot());
+}
+
+// ---- notices the platform leaves for this person: a family member's device lost or stolen ----
+let unreadNotices = 0;
+let noticesAnnounced = false;
+async function loadNotices() {
+  let list;
+  try { list = (await api('GET', '/v1/notices')).notices || []; } catch (_) { return; }
+  unreadNotices = list.filter((item) => !item.read).length;
+  $('#noticeBox').hidden = !list.length;
+  $('#notices').replaceChildren(...list.map((item) => el('div', { class: 'msg' }, el('div', {}, item.text),
+    el('div', { class: 'meta' }, when(item.created_at), item.read ? el('span', {}, '已讀') : null),
+    item.read ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => readNotice(item) }, '知道了')))));
+  showNav();
+  if (unreadNotices && !noticesAnnounced) {
+    noticesAnnounced = true;
+    banner(`有 ${unreadNotices} 則家族通知，在「家人」頁。`, 'warn', 8000);
+  }
+}
+async function readNotice(item) {
+  try { await api('POST', `/v1/notices/${path(item.id)}/read`); } catch (_) { /* shown again next time */ }
+  loadNotices();
 }
 
 $('#setupGo').addEventListener('click', tokenLogin);

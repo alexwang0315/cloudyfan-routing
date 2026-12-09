@@ -83,7 +83,22 @@ td button { padding: 3px 10px; font-size: 13px; }
       <div><label for="familyName">新家族的名稱</label><input id="familyName" autocomplete="off" placeholder="例如：研究者家族"></div>
       <button id="addFamily">建立家族</button>
     </div>
+    <p class="muted">主持人：家族裡有人宣告手機遺失或被偷時，平台留一句固定的通知給他。沒有主持人時，通知只出現在下面的「平台通知」。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>家族</th><th>主持人</th><th></th></tr></thead>
+      <tbody id="familyRows"></tbody>
+    </table></div>
     <div id="familyNote" class="note"></div>
+  </section>
+
+  <section>
+    <h2>平台通知 <button id="noticesRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">平台自己留下的固定句，例如有人宣告手機遺失或被偷。收件人是「—」的，表示那個家族沒有主持人或宣告的就是主持人，只有這裡看得到。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>時間</th><th>家族</th><th>收件人</th><th>內容</th><th>已讀</th></tr></thead>
+      <tbody id="noticeRows"></tbody>
+    </table></div>
+    <div id="noticeNote" class="note"></div>
   </section>
 
   <section id="askSection" hidden>
@@ -455,13 +470,39 @@ loadHcas();
 // Families, devices and invite codes (ADR 0045).
 let families = [];
 async function loadFamilies() {
-  try { families = (await call('GET', '/api/families')).families; } catch (error) { note('#familyNote', error.message, 'bad'); }
+  try { showFamilies(await call('GET', '/api/families')); } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+function showFamilies(data) {
+  families = data.families;
+  const hosts = data.hosts || {};
+  $('#familyRows').replaceChildren(...(families.length ? families.map((family) => el('tr', {},
+    el('td', {}, family), el('td', {}, hosts[family] || '—'),
+    el('td', {}, el('button', { class: 'ghost', onclick: () => setHost(family, hosts[family]) }, '設主持人')))) :
+    [el('tr', {}, el('td', { colspan: '3', class: 'muted' }, '還沒有家族'))]));
+}
+async function setHost(family, current) {
+  const typed = await ask(`「${family}」的主持人`, `輸入家族裡一個人在 Cloudyfami 的名稱；輸入「不設」表示不要主持人。${current ? `現在是 ${current}。` : ''}`, '例如：媽媽');
+  if (!typed) return;
+  const host = typed === '不設' ? null : typed;
+  try {
+    showFamilies(await call('POST', `/api/families/${encodeURIComponent(family)}/host`, { host }));
+    note('#familyNote', host ? `「${family}」的主持人是 ${host}。` : `「${family}」不設主持人。`, 'ok');
+  } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+async function loadNotices() {
+  let data;
+  try { data = await call('GET', '/api/notices'); } catch (error) { note('#noticeNote', error.message, 'bad'); return; }
+  $('#noticeRows').replaceChildren(...(data.notices.length ? data.notices.map((item) => el('tr', {},
+    el('td', {}, when(item.created_at)), el('td', {}, item.family || '—'), el('td', {}, item.recipient || '—'),
+    el('td', {}, item.text), el('td', {}, item.recipient ? (item.read ? '已讀' : '未讀') : '—'))) :
+    [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, '沒有平台通知'))]));
 }
 async function addFamily() {
   const name = $('#familyName').value.trim();
   if (!name) { note('#familyNote', '請填家族的名稱。', 'bad'); return; }
   try {
     families = (await call('POST', '/api/families', { name })).families;
+    await loadFamilies();
     $('#familyName').value = '';
     note('#familyNote', `已建立「${name}」。在下面名單按「家族」把人放進去。`, 'ok');
   } catch (error) { note('#familyNote', error.message, 'bad'); }
@@ -575,6 +616,8 @@ loadBonds();
 $('#requestsRefresh').addEventListener('click', loadRequests);
 loadRequests();
 $('#addFamily').addEventListener('click', addFamily);
+$('#noticesRefresh').addEventListener('click', loadNotices);
+loadNotices();
 $('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden = true; deviceOwner = null; });
 $('#personSave').addEventListener('click', savePerson);
 $('#personClose').addEventListener('click', () => { $('#personSection').hidden = true; editing = null; });

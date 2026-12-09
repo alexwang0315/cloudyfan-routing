@@ -39,6 +39,7 @@ from .bonds import Bonds
 from .devices import FAMILY_INVITE_SECONDS, Devices
 from .envelope import check_name
 from .member_requests import APPROVED, REJECTED, MemberRequests, RequestError
+from .notices import DEVICE_LOST, Notices
 from .permission import (
     DISABLED,
     EXTERNAL,
@@ -206,7 +207,9 @@ class Registry:
             _add_columns(self._db, 'cloud_clients', _CLOUD_CLIENT_COLUMNS)
         self.keys = KeyDirectory(self._db, self._lock, clock)
         self._db.execute(_FAMILIES_SCHEMA)
+        _add_columns(self._db, 'families', {'host': 'TEXT'})   # 2026-12-09: who hears about lost devices
         self.devices = Devices(self._db, self._lock, clock, self._device_owner)
+        self.notices = Notices(self._db, self._lock, clock)
         self.requests = MemberRequests(self._db, self._lock, clock)
         self.bonds = Bonds(self._db, self._lock, clock)
         # Databases from before ADR 0045: each client's token becomes its first device, once.
@@ -374,6 +377,39 @@ class Registry:
     def families(self):
         with self._lock:
             return [row['name'] for row in self._db.execute('SELECT name FROM families ORDER BY name')]
+
+    def hosts(self):
+        """Each family's host, by family; None where the operator named none."""
+        with self._lock:
+            return {row['name']: row['host'] for row in self._db.execute('SELECT name, host FROM families ORDER BY name')}
+
+    def host_of(self, family):
+        return self.hosts().get(family) if family is not None else None
+
+    def set_host(self, family, name):
+        """Name the person who hosts `family` (2026-12-09): the one the platform tells when a member declares a
+        device lost or stolen. A person in that family, not an HCA, an agent or a service; None names nobody."""
+        if family not in self.families():
+            raise RegistryError(f'沒有家族「{family}」')
+        if name is not None:
+            principal = self.get(name)
+            if principal is None or principal.role is not Role.CLIENT or principal.family != family \
+                    or principal.hca or principal.service or principal.external or name.startswith('hca-'):
+                raise RegistryError(f'主持人要是家族「{family}」裡的人')
+        with self._lock:
+            self._db.execute('UPDATE families SET host = ? WHERE name = ?', (name, family))
+
+    def declare_lost(self, principal, device_id, by):
+        """`principal` declares one of their devices lost or stolen from `by`, another of theirs (Devices.declare_lost),
+        and the platform leaves its family's host a fixed sentence about it. Returns (lost device, devices signed
+        out, the notice)."""
+        lost, others = self.devices.declare_lost(principal.name, device_id, by)
+        host = self.host_of(principal.family)
+        text = (f'{principal.name} 宣告「{lost.label}」這台裝置遺失或被偷，那台已經登出；'
+                f'{principal.name} 接著會換新的確認碼。')
+        notice = self.notices.leave(host if host and host != principal.name else None, principal.family,
+                                    DEVICE_LOST, text)
+        return lost, others, notice
 
     def place(self, name, *, family=..., title=...):
         """Put a client in a family (None takes it out) and set what its family calls it."""

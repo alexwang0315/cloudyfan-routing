@@ -420,7 +420,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 case 'GET', ['v1', 'me']:
                     return 200, registry.me(client(), self._device)
                 case 'GET', ['v1', 'family']:
-                    return 200, {'family': client().family, 'members': registry.roster(principal.family),
+                    return 200, {'family': client().family, 'host': registry.host_of(principal.family),
+                                 'members': registry.roster(principal.family),
                                  'bonded': registry.bonded_rosters(principal.family)}
                 case 'POST', ['v1', 'bonds']:
                     invited = registry.get(str(self._json().get('with') or ''))
@@ -442,6 +443,16 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 case 'DELETE', ['v1', 'devices', device_id]:
                     devices.remove(client().name, device_id)
                     return 200, {'removed': device_id}
+                case 'POST', ['v1', 'devices', device_id, 'lost']:
+                    # Only from another of the person's own devices, still signed in (2026-12-09, ADR 0045).
+                    lost, others, notice = registry.declare_lost(client(), device_id, self._device)
+                    return 200, {'lost': lost.to_json(), 'signed_out': [item.to_json() for item in others],
+                                 'host_told': notice['recipient'] is not None}
+                case 'GET', ['v1', 'notices']:
+                    return 200, {'notices': registry.notices.of(client().name)}
+                case 'POST', ['v1', 'notices', notice_id, 'read']:
+                    registry.notices.read(client().name, notice_id)
+                    return 200, {'read': notice_id}
                 case 'POST', ['v1', 'pairings']:
                     data = self._json()
                     pairing_id, code, secret, expires_at = devices.start_pairing(

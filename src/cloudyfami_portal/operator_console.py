@@ -171,7 +171,13 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
             return 200, {'name': name}
         # ADR 0045: families, devices and invite codes.
         case 'GET', ['api', 'families']:
-            return 200, {'families': registry.families()}
+            return 200, {'families': registry.families(), 'hosts': registry.hosts()}
+        case 'POST', ['api', 'families', family, 'host']:
+            host = data.get('host')
+            registry.set_host(family, host.strip() if isinstance(host, str) and host.strip() else None)
+            return 200, {'families': registry.families(), 'hosts': registry.hosts()}
+        case 'GET', ['api', 'notices']:
+            return 200, {'notices': registry.notices.recent()}
         case 'POST', ['api', 'families']:
             registry.add_family(_text(data, 'name'))
             return 200, {'families': registry.families()}

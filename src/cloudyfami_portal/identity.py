@@ -36,9 +36,12 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .bonds import Bonds
+from .custom_clients import BLOCKED, NOT_HCA, CustomClientError, CustomClients
+from .custom_clients import MAX_PER_OWNER as MAX_CUSTOM_PER_OWNER
 from .devices import FAMILY_INVITE_SECONDS, Devices
 from .envelope import check_name
 from .member_requests import APPROVED, REJECTED, MemberRequests, RequestError
+from .notices import DEVICE_LOST, Notices
 from .permission import (
     DISABLED,
     EXTERNAL,
@@ -52,6 +55,8 @@ from .permission import (
 )
 from .quota import DEFAULT_QUOTA, Quota
 from .sealing import KEY_BYTES, display_fingerprint
+
+FULL_NAME_MAX = 40   # characters of a person's own name (本名)
 
 TOKEN_PREFIX = 'cfp_'
 
@@ -72,7 +77,9 @@ _PRINCIPAL_COLUMNS = {'customer': 'TEXT', 'external': 'INTEGER NOT NULL DEFAULT 
                       'research': 'INTEGER NOT NULL DEFAULT 0',
                       'quota_per_minute': 'INTEGER', 'quota_message_bytes': 'INTEGER', 'quota_spool_bytes': 'INTEGER',
                       # ADR 0045: the family a client belongs to, and what its family calls it.
-                      'family': 'TEXT', 'title': 'TEXT'}
+                      'family': 'TEXT', 'title': 'TEXT',
+                      # 2026-12-09: their own name, which each household's HCA matches its own ways of calling them to.
+                      'full_name': 'TEXT'}
 _FAMILIES_SCHEMA = 'CREATE TABLE IF NOT EXISTS families (name TEXT PRIMARY KEY, created_at REAL NOT NULL)'
 _CLOUD_CLIENT_COLUMNS = {'hca': 'INTEGER NOT NULL DEFAULT 0', 'research': 'INTEGER NOT NULL DEFAULT 0',
                          'family': 'TEXT'}
@@ -140,6 +147,7 @@ class Principal:
     research: bool = False
     family: str | None = None
     title: str | None = None
+    full_name: str | None = None
 
     @property
     def party(self):
@@ -161,7 +169,7 @@ def _digest(token):
 def _principal(row):
     return Principal(row['name'], Role(row['role']), row['home'], bool(row['disabled']), row['customer'],
                      bool(row['external']), bool(row['service']), bool(row['hca']), bool(row['research']),
-                     row['family'], row['title'])
+                     row['family'], row['title'], row['full_name'])
 
 
 def _kind(research):
@@ -206,9 +214,12 @@ class Registry:
             _add_columns(self._db, 'cloud_clients', _CLOUD_CLIENT_COLUMNS)
         self.keys = KeyDirectory(self._db, self._lock, clock)
         self._db.execute(_FAMILIES_SCHEMA)
+        _add_columns(self._db, 'families', {'host': 'TEXT'})   # 2026-12-09: who hears about lost devices
         self.devices = Devices(self._db, self._lock, clock, self._device_owner)
+        self.notices = Notices(self._db, self._lock, clock)
         self.requests = MemberRequests(self._db, self._lock, clock)
         self.bonds = Bonds(self._db, self._lock, clock)
+        self.custom = CustomClients(self._db, self._lock, clock)
         # Databases from before ADR 0045: each client's token becomes its first device, once.
         for row in self._db.execute("SELECT name, token_sha256 FROM principals WHERE role = 'client'"
                                     ' AND token_sha256 IS NOT NULL').fetchall():
@@ -375,6 +386,56 @@ class Registry:
         with self._lock:
             return [row['name'] for row in self._db.execute('SELECT name FROM families ORDER BY name')]
 
+    def hosts(self):
+        """Each family's host, by family; None where the operator named none."""
+        with self._lock:
+            return {row['name']: row['host'] for row in self._db.execute('SELECT name, host FROM families ORDER BY name')}
+
+    def host_of(self, family):
+        return self.hosts().get(family) if family is not None else None
+
+    def set_host(self, family, name):
+        """Name the person who hosts `family` (2026-12-09): the one the platform tells when a member declares a
+        device lost or stolen. A person in that family, not an HCA, an agent or a service; None names nobody."""
+        if family not in self.families():
+            raise RegistryError(f'沒有家族「{family}」')
+        if name is not None:
+            principal = self.get(name)
+            if principal is None or principal.role is not Role.CLIENT or principal.family != family \
+                    or principal.hca or principal.service or principal.external or name.startswith('hca-'):
+                raise RegistryError(f'主持人要是家族「{family}」裡的人')
+        with self._lock:
+            self._db.execute('UPDATE families SET host = ? WHERE name = ?', (name, family))
+
+    def set_full_name(self, name, full_name, *, by=None):
+        """Write down a person's own name (本名, 2026-12-09), as the person or their family's host (`by`) gives it, or
+        the operator (`by` None). What each household calls them stays with that household's HCA, never here.
+        An empty name clears it."""
+        target = self.get(name)
+        if target is None or target.role is not Role.CLIENT or target.hca or target.service or target.external \
+                or name.startswith('hca-'):
+            raise RequestError('只有家族裡的人有本名')
+        if by is not None and by.name != name and (target.family is None or self.host_of(target.family) != by.name):
+            raise RequestError('本名只能由本人或家族主持人填寫')
+        full_name = ' '.join(full_name.split()) if isinstance(full_name, str) else ''
+        if len(full_name) > FULL_NAME_MAX:
+            raise RequestError(f'本名最多 {FULL_NAME_MAX} 個字')
+        with self._lock:
+            self._db.execute('UPDATE principals SET full_name = ? WHERE name = ?', (full_name or None, name))
+        return full_name or None
+
+    def declare_lost(self, principal, device_id, by):
+        """`principal` declares one of their devices lost or stolen from `by`, another of theirs (Devices.declare_lost),
+        and the platform leaves its family's host a fixed sentence about it. Returns (lost device, devices signed
+        out, the notice)."""
+        lost, others = self.devices.declare_lost(principal.name, device_id, by)
+        host = self.host_of(principal.family)
+        text = (f'{principal.name} 宣告「{lost.label}」這台裝置遺失或被偷，那台已經登出；'
+                f'{principal.name} 接著會換新的確認碼。')
+        notice = self.notices.leave(host if host and host != principal.name else None, principal.family,
+                                    DEVICE_LOST, text)
+        return lost, others, notice
+
     def place(self, name, *, family=..., title=...):
         """Put a client in a family (None takes it out) and set what its family calls it."""
         principal = self._existing(name)
@@ -410,6 +471,30 @@ class Registry:
             raise RequestError(f'「{household}」不是你們家族的戶；新的戶請另外告知 Cloudyfami')
         return self.requests.file(asker.family, asker.name, name, title, household, note)
 
+    def is_custom(self, name):
+        return self.custom.get(name) is not None
+
+    def register_custom(self, owner, name):
+        """A family member registers a custom client of their own (ADR 0047): a client of its own, with its own
+        token, in the owner's household and family, with the default capabilities until Cloudyfami approves
+        more. Returns its token, shown once. Only a person may: not an HCA, an agent, a service, or another
+        custom client."""
+        if owner.role is not Role.CLIENT or owner.external or owner.service or owner.hca \
+                or owner.name.startswith('hca-') or self.is_custom(owner.name):
+            raise CustomClientError('只有家族裡的人能登記專屬客戶端')
+        if owner.customer is None:
+            raise CustomClientError('你還沒有分到戶，不能登記專屬客戶端')
+        name = name.strip() if isinstance(name, str) else ''
+        if not name or name.startswith(('hca-', '@')) or self.get(name) is not None:
+            raise CustomClientError(f'「{name}」這個名稱不能用或已經有人用了，請換一個')
+        if len(self.custom.of_owner(owner.name)) >= MAX_CUSTOM_PER_OWNER:
+            raise CustomClientError(f'每個人最多登記 {MAX_CUSTOM_PER_OWNER} 個專屬客戶端')
+        token = self.add(name, Role.CLIENT, customer=owner.customer, research=owner.research)
+        if owner.family is not None:
+            self.place(name, family=owner.family, title=None)
+        self.custom.add(name, owner.name)
+        return token
+
     def approve_request(self, request_id, decided_by):
         """Register the new member in the family, with no device yet, and make their first invite code."""
         request = self.requests.get(request_id)
@@ -434,11 +519,43 @@ class Registry:
         """Everyone in a family, as its members and agents see it."""
         if family is None:
             return []
+        custom = self.custom.owners()
         return [{'name': principal.name, 'household': principal.customer, 'title': principal.title,
+                 'full_name': principal.full_name,
                  'hca': principal.hca or principal.name == f'hca-{principal.customer}',
-                 'external': principal.external}
+                 'external': principal.external, 'custom_of': custom.get(principal.name)}
                 for principal in self.list()
                 if principal.role is Role.CLIENT and principal.family == family and not principal.disabled]
+
+    def relation(self, asker, name):
+        """How the client called `name` stands to `asker` (ADR 0045), for an HCA taking a request relayed from
+        another household (ADR 0049) or anyone else who needs to know who a sender is:
+
+        - `self`, `household` (lives in the asker's household), `family`, `bonded` (in a family bonded with
+          the asker's): `family`, `household`, `title` and `external` come too, as the roster shows them.
+        - `other`: registered, in none of those. Only whether it is an HCA: where it lives is its family's.
+        - `service`: a platform service such as MRC, in no family.
+        - `unknown`: not a client here, or switched off. The two are not told apart.
+
+        It says how they are related, not what an HCA may tell them: that is the household's own (ADR 0044)."""
+        principal = self.get(name) if isinstance(name, str) else None
+        if principal is None or principal.role is not Role.CLIENT or principal.disabled:
+            return {'name': name, 'relation': 'unknown'}
+        found = {'name': name, 'hca': principal.hca or name == f'hca-{principal.customer}'}
+        if principal.service:
+            return {**found, 'relation': 'service'}
+        if principal.name == asker.name:
+            relation = 'self'
+        elif asker.customer is not None and principal.customer == asker.customer:
+            relation = 'household'
+        elif asker.family is not None and principal.family == asker.family:
+            relation = 'family'
+        elif asker.family is not None and principal.family in self.bonds.bonded(asker.family):
+            relation = 'bonded'
+        else:
+            return {**found, 'relation': 'other'}
+        return {**found, 'relation': relation, 'family': principal.family, 'household': principal.customer,
+                'title': principal.title, 'external': principal.external}
 
     def bonded_rosters(self, family):
         """The families bonded with `family`, each with its members (ADR 0045)."""
@@ -447,7 +564,8 @@ class Registry:
     def me(self, principal, device):
         """What a signed-in device learns about itself: who, which family, its devices and its family."""
         return {'name': principal.name, 'family': principal.family, 'household': principal.customer,
-                'title': principal.title, 'device': device.id if device else None,
+                'title': principal.title, 'full_name': principal.full_name, 'host': self.host_of(principal.family),
+                'device': device.id if device else None,
                 'devices': [item.to_json() for item in self.devices.list(principal.name)],
                 'members': self.roster(principal.family), 'bonded': self.bonded_rosters(principal.family)}
 
@@ -532,7 +650,25 @@ class Registry:
             if not open_ and mode is not None and parties[name].research != mode:
                 return Verdict(False, RESEARCH_BOUNDARY, f'{name} 是{_kind(parties[name].research)}的客戶端，'
                                                          f'不屬於這個{_kind(mode)}')
+        for name, other in ((sender, recipient), (recipient, sender)):
+            refused = self._custom_rule(name, parties[other], kind)
+            if refused is not None:
+                return refused
         return permitted(parties[sender], parties[recipient], self.consents(), kind, phase_one_open=open_)
+
+    def _custom_rule(self, name, other, kind):
+        """What the platform can enforce on a custom client (ADR 0047), phase one open or not: it talks
+        with its own household's HCA alone, and a kind of message a capability covers needs that capability."""
+        if self.custom.get(name) is None:
+            return None
+        household = self.get(name).customer
+        if other.customer != household or not (other.hca or other.name == f'hca-{household}'):
+            return Verdict(False, NOT_HCA, f'{name} 是專屬客戶端，只能和自己那一戶的 HCA 往來')
+        gated = self.custom.gate(name, kind) if kind is not None else None
+        if gated is None:
+            return None
+        reason, capability = gated
+        return Verdict(False, reason, f'{name} 的「{capability.text}」' + ('已被停用' if reason == BLOCKED else '還沒核可'))
 
     def contacts(self, client):
         """Whom `client` may message and why, and the consents waiting on one side."""

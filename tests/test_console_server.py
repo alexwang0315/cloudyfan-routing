@@ -1,5 +1,6 @@
 """The console served from the user's own computer (#107): the platform answers its requests but
 cannot change its code."""
+import re
 import subprocess
 import sys
 import threading
@@ -69,8 +70,12 @@ def test_each_page_is_one_file_with_the_shared_code_put_in(source):
 @pytest.mark.parametrize('source', [CONSOLE, HOME])
 def test_the_page_loads_nothing_and_runs_nothing_from_elsewhere(source):
     text = page_bytes(source).decode('utf-8')
-    for where in ('<script src', '<img src', '<iframe', '<link', 'import('):
+    for where in ('<script src', '<img src', '<iframe', 'import('):
         assert where not in text
+    # Only the home-screen manifest and icon (2026-12-10), from the site the page came from; the console
+    # server's policy (default-src 'none') leaves them unloaded, which costs nothing there.
+    links = re.findall(r'<link[^>]*>', text)
+    assert all(re.fullmatch(r'<link rel="(manifest|apple-touch-icon)" href="/[\w.-]+">', link) for link in links), links
 
 
 @pytest.mark.parametrize('url', ['javascript:alert(1)', 'file:///etc/passwd', 'https://', 'https://p.example/?x=1',

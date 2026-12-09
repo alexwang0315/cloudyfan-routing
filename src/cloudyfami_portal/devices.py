@@ -17,10 +17,18 @@ A new device gets its token one of two ways, neither of which puts anything in t
 
 The platform keeps the sha256 of every token and of every invite code and pairing secret, never the
 values themselves.
+
+A device lost or stolen (2026-12-09, the user's decision on ADR 0045): the person declares it from another
+of their devices still signed in, never from the device itself, so a thief holding a signed-in phone
+cannot get in first and lock its owner out. The declared device is signed out for good, and so is every
+other device of theirs but the one declaring: the declaring device changes the person's keys next, and the
+others get the new ones by pairing again, instead of putting the old key back on the platform. Invites
+and pairings still open for the person end too, so nothing set up beforehand brings a device back.
 """
 import base64
 import hashlib
 import secrets
+import sqlite3
 import unicodedata
 from dataclasses import dataclass
 
@@ -94,10 +102,11 @@ class Device:
     created_at: float
     last_seen: float | None
     removed_at: float | None
+    lost_at: float | None = None
 
     def to_json(self):
         return {'id': self.id, 'label': self.label, 'how': self.how, 'created_at': self.created_at,
-                'last_seen': self.last_seen, 'removed': self.removed_at is not None}
+                'last_seen': self.last_seen, 'removed': self.removed_at is not None, 'lost': self.lost_at is not None}
 
 
 def digest(value):
@@ -120,7 +129,7 @@ def check_label(label):
 
 def _device(row):
     return Device(row['id'], row['principal'], row['label'], row['how'], row['created_at'], row['last_seen'],
-                  row['removed_at'])
+                  row['removed_at'], row['lost_at'])
 
 
 def normalise_invite(code):
@@ -141,6 +150,12 @@ class Devices:
         with lock:
             for statement in _SCHEMA:
                 db.execute(statement)
+            if 'lost_at' not in {row[1] for row in db.execute('PRAGMA table_info(devices)')}:
+                try:
+                    db.execute('ALTER TABLE devices ADD COLUMN lost_at REAL')
+                except sqlite3.OperationalError as error:   # another process opening the same database added it
+                    if 'duplicate column' not in str(error):
+                        raise
 
     # ----- devices
 
@@ -211,6 +226,37 @@ class Devices:
                                        ' AND removed_at IS NULL', (self._clock(), device_id, principal)).rowcount
         if not removed:
             raise DeviceError('沒有這台裝置，或它已經移除了')
+
+    def declare_lost(self, principal, device_id, by):
+        """`principal` says their device `device_id` was lost or stolen, from `by`, another of their devices
+        still signed in (see the module's docstring). Returns (the lost Device, the other Devices signed out)."""
+        if by is None or by.principal != principal:
+            raise DeviceError('要用你自己另一台登入中的裝置宣告')
+        if device_id == by.id:
+            raise DeviceError('不能宣告正在用的這台遺失；請用你另一台登入中的裝置')
+        now = self._clock()
+        with self._lock:
+            self._db.execute('BEGIN IMMEDIATE')
+            try:
+                live = 'SELECT * FROM devices WHERE id = ? AND principal = ? AND removed_at IS NULL'
+                if self._db.execute(live, (by.id, principal)).fetchone() is None:
+                    raise DeviceError('這台裝置已經登出了，不能再宣告別台遺失')
+                lost = self._db.execute(live, (device_id, principal)).fetchone()
+                if lost is None:
+                    raise DeviceError('沒有這台裝置，或它已經登出了')
+                others = self._db.execute('SELECT * FROM devices WHERE principal = ? AND removed_at IS NULL'
+                                          ' AND id NOT IN (?, ?)', (principal, device_id, by.id)).fetchall()
+                self._db.execute('UPDATE devices SET removed_at = ?, lost_at = ? WHERE id = ?', (now, now, device_id))
+                self._db.execute('UPDATE devices SET removed_at = ? WHERE principal = ? AND removed_at IS NULL'
+                                 ' AND id != ?', (now, principal, by.id))
+                self._db.execute('UPDATE invites SET used_at = ? WHERE principal = ? AND used_at IS NULL', (now, principal))
+                self._db.execute('UPDATE pairings SET expires_at = ? WHERE principal = ? AND collected_at IS NULL'
+                                 ' AND expires_at >= ?', (now - 1, principal, now))
+                self._db.execute('COMMIT')
+            except BaseException:
+                self._db.execute('ROLLBACK')
+                raise
+        return self.get(device_id), [self.get(row['id']) for row in others]
 
     def forget(self, principal):
         """Remove every device of a principal that is itself going away."""

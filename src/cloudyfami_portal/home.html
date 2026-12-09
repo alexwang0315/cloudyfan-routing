@@ -90,6 +90,20 @@ input[type=checkbox] { width: 22px; height: 22px; }
 .photo .read { white-space: pre-wrap; word-break: break-word; }
 .photo textarea { min-height: 120px; }
 .msg .photos .photo { flex: 1 1 100%; }
+.msg.album .photos .photo { flex: 0 0 96px; }
+.msg.album .photo .muted, .msg.album .photo summary { font-size: 13px; line-height: 1.35; }
+.album-items { list-style: none; margin: 10px 0 4px; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.album-items li { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+.album-items .pick { display: flex; gap: 10px; align-items: flex-start; margin: 0; color: var(--ink); font-size: 17px; }
+.album-items .pick input { flex: 0 0 auto; margin-top: 3px; }
+.album-items .why { color: var(--muted); font-size: 14px; margin: 4px 0 0 32px; }
+.album-items .thumbs { display: flex; gap: 6px; margin: 6px 0 0 32px; }
+.album-items .thumbs img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }
+.album-items .share { display: flex; gap: 8px; align-items: center; margin: 6px 0 0 32px; color: var(--muted); font-size: 15px; }
+.album-items .share input { width: 20px; height: 20px; }
+.album-seen { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 4px; font-size: 16px; }
+.album-seen label { display: flex; gap: 6px; align-items: center; margin: 0; color: var(--ink); font-size: 16px; }
+.album-seen input { width: 20px; height: 20px; }
 .msg .meta { font-size: 13px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
 .msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
 .msg .state { font-size: 13px; }
@@ -224,12 +238,26 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
           <input type="file" id="askFile" accept="image/*" multiple hidden>
         </div>
         <div id="askNote" class="note"></div>
+        <div id="albumRow" hidden>
+          <div class="row"><button id="albumPick" class="ghost">從相簿挑照片給 HCA</button></div>
+          <input type="file" id="albumFile" accept="image/*" multiple hidden>
+          <div id="albumPicked" hidden>
+            <p class="muted" style="margin:8px 0 0">這幾張會交給家裡的 HCA 讀，讀完就刪。讀到可能值得記的事，會先列出來問你，你勾了才記。</p>
+            <div id="albumPhotos" class="photos"></div>
+            <div class="row"><button id="albumGo">交給 HCA</button><button id="albumDrop" class="quiet">取消</button></div>
+          </div>
+          <div id="albumNote" class="note"></div>
+        </div>
       </section>
       <p id="more" hidden></p>
       <div id="answers" class="list"></div>
     </div>
 
     <div data-tab="family" hidden>
+      <section id="noticeBox" hidden>
+        <h2>家族通知</h2>
+        <div id="notices" class="list"></div>
+      </section>
       <section>
         <h2>我的家人</h2>
         <p id="household" class="muted" style="margin:0"></p>
@@ -247,6 +275,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
         <h2>我的家族</h2>
         <p id="familyName" class="muted" style="margin:0"></p>
         <div id="familyMembers" class="list" style="margin-top:10px"></div>
+        <p class="muted">本名是這個人自己的全名，由本人或家族主持人填。各戶的 HCA 用它認出你們各自怎麼稱呼同一個人，例如舅公家說的「姊夫」就是老家的「爺爺」；各戶怎麼稱呼只記在各戶的 HCA。</p>
         <div id="bondedFamilies"></div>
       </section>
       <section id="requestBox" hidden>
@@ -317,7 +346,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       <section id="devicesBox">
         <h2>我的裝置</h2>
         <div id="devices" class="list"></div>
-        <p class="muted">移除的那台會立刻登出。如果是被偷或遺失，請告訴 Cloudyfami。</p>
+        <p class="muted">移除的那台會立刻登出。手機遺失或被偷時，用你另一台還登入的裝置，在這裡按那台的「遺失或被偷」。如果被偷的是你唯一還登入的裝置，請告訴 Cloudyfami。</p>
         <div id="devicesNote" class="note"></div>
       </section>
       <section>
@@ -419,6 +448,7 @@ function when(seconds) {
 
 // ---- this device's key: is it new to the platform? (a moved device must be confirmed by others) ----
 async function startIdentity() {
+  if (localStorage.getItem(renewSlot())) await renewKeys(me);
   const mine = await myIdentity(me);
   if (freshKeys.has(me)) {
     let before = null;
@@ -847,6 +877,7 @@ function heldLook() {
   return Object.assign(held, { whose: me, look: sound ? look : {}, off: kept(LOOK.off()) === '1' });
 }
 const keptLook = () => heldLook().look;
+const canAlbum = () => !!token && !!helpers.record && keptLook().from === helpers.record && (keptLook().can || []).includes('album.import');
 function keepLook(value) {
   heldLook().look = value || {};
   keep(LOOK.kept(), value ? JSON.stringify(value) : '');
@@ -880,7 +911,7 @@ const lookChanges = (was, now) => Object.keys(now).filter((part) => now[part] !=
 // person. 「其他頁面」 under the questions leads to the rest.
 let askedMe = 0;
 const refusedShown = () => [...cards.values()].some((card) => card.isConnected && card.dataset.refused);
-const NEEDS = { messages: () => unread.messages > 0 || refusedShown(), family: () => askedMe > 0, device: () => moved() || refusedShown() };
+const NEEDS = { messages: () => unread.messages > 0 || refusedShown(), family: () => askedMe > 0 || unreadNotices > 0, device: () => moved() || refusedShown() };
 function showNav(look = lookNow()) {
   let shown = 0;
   for (const button of document.querySelectorAll('nav button')) {
@@ -910,6 +941,7 @@ function paintLook(look) {
   const greet = !theme ? '' : look.theme.day && Date.now() / 1000 < look.theme.day ? theme.greet.before : theme.greet.after;
   const off = heldLook().off;
   showNav(look);
+  $('#albumRow').hidden = !canAlbum();
   const sign = JSON.stringify([look, greet, off, look.quick.map(quickWaits)]);
   if (sign === painted) return;
   const root = document.documentElement;
@@ -959,7 +991,7 @@ async function tellLook(anew = false) {
     await api('POST', '/v1/messages', await sealedEnvelope(randomId(), me, hca, 'text', encoder.encode(JSON.stringify(body))));
     const now = keptLook();  // new settings may have come meanwhile
     if (helpers.record === hca && token) {
-      keepLook(now.from === hca ? { ...now, told: Date.now() } : { from: hca, rev: 0, told: Date.now(), asked: Date.now() });
+      keepLook(now.from === hca ? { ...now, told: Date.now() } : { from: hca, rev: 0, can: [], told: Date.now(), asked: Date.now() });
     }
     return true;
   } catch (_) { return false; } finally {
@@ -991,6 +1023,15 @@ function takeLook(message) {
   if (!token || message.v !== 1 || !Number.isSafeInteger(rev) || rev < 0 || !settings || typeof settings !== 'object'
     || Array.isArray(settings) || JSON.stringify(settings).length > 20000) return;
   const have = keptLook();
+  // What HCA can do for this phone comes with its settings, whatever their number (asked of hca-agent, 2026-12-08:
+  // `can`, a list of capability names; none listed is none). For now only 「從相簿挑照片」 hangs on it.
+  // Its limits come the same way (`limits`, 2026-12-08): for now only how many photos one batch may have.
+  const can = Array.isArray(message.can) ? message.can.filter((name) => typeof name === 'string').slice(0, 50) : [];
+  const batch = albumBatch(message.limits);
+  if (have.from === helpers.record && (JSON.stringify(can) !== JSON.stringify(have.can || []) || batch !== (have.albumMax || ALBUM_MAX))) {
+    keepLook({ ...have, can, albumMax: batch });
+    applyLook();
+  }
   // An HCA that was set up again counts from the start: its settings are later, not higher. With none of its own
   // it says so with number 0, which is taken only when the person asked.
   const newer = have.from !== helpers.record || (rev >= 1 && (!(have.rev >= 1) || rev > have.rev || at > seconds(have.at)));
@@ -1000,7 +1041,7 @@ function takeLook(message) {
   // made: they were there before it asked.
   const fetched = anew || have.from !== helpers.record || (!(have.rev >= 1) && at * 1000 < have.asked);
   const was = lookParts(lookNow());
-  keepLook({ from: helpers.record, rev, at, settings, told: have.from === helpers.record ? have.told : 0 });
+  keepLook({ from: helpers.record, rev, at, settings, can, albumMax: batch, told: have.from === helpers.record ? have.told : 0 });
   applyLook();
   tellLookSoon();
   if (anew) note('#lookNote', '已換上家裡現在的畫面。', 'ok');
@@ -1047,6 +1088,7 @@ function passedOn(message) {
 if (pages) pages.onmessage = async ({ data }) => {
   // What HCA read on photos asked about on another page of this person: the page that asked shows it.
   if (data && data.photosRead && data.me === me && token) { photosRead(data.photosRead, String(data.id || '')); return; }
+  if (data && data.albumRead && data.me === me && token) { albumRead(data.albumRead, String(data.id || '')); return; }
   if (!data || data.to !== PAGE || data.me !== me || !token) return;
   try {
     if (!settleAnswer(await openIncoming(me, data.message))) await handle(data.message);
@@ -1186,11 +1228,12 @@ function plainRefusal(reply) {
 // have, so what HCA sends for it lands on this card, after a reload too; `took` are the messages already on it.
 // `open` says more is coming: 'sent' (no answer yet), 'working' (HCA said it is still at it) or 'handed' (HCA
 // passed it to the household's assistant), since `changed`. It is absent once nothing more is expected.
-const OPEN_TEXT = { preparing: '準備照片', sent: `已送出，等${HCA} 回答`, working: `${HCA} 還在查`, handed: '已交給家裡的助理去查，通常要 1～3 分鐘' };
+const OPEN_TEXT = { preparing: '準備照片', sent: `已送出，等${HCA} 回答`, working: `${HCA} 還在查`, handed: '已交給家裡的助理去查，通常要 1～3 分鐘',
+  reading: `${HCA} 在讀照片` };
 const WAITED_LONG = 600;  // seconds after which an open card stops counting
 // Seconds in one state after which a card stops expecting more, so that it does not take what belongs to a later
 // question. HCA's own turn is short; the assistant's errand and a question HCA has not taken yet may run long.
-const GIVE_UP = { preparing: 1800, sent: 1800, working: 600, handed: 1800 };
+const GIVE_UP = { preparing: 1800, sent: 1800, working: 600, handed: 1800, reading: 3600 };
 const GAVE_UP = { block: { type: 'meta', text: '沒有等到回答。回答之後到了，會出現在這一頁。' } };
 const CONTENT = new Set(['answer', 'facts', 'hca']);
 const span = (seconds) => seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
@@ -1198,7 +1241,7 @@ const waited = (qa, until = Date.now() / 1000) => Math.max(0, Math.round(until -
 const asked = [];  // every card in 問問題, oldest first
 function showOpen({ qa, state }) {
   state.textContent = waited(qa) >= WAITED_LONG ? '比平常久了。回答到了會出現在這裡，可以先做別的事。'
-    : `${OPEN_TEXT[qa.open]}…（已等 ${span(waited(qa))}）`;
+    : `${qa.progress ? qa.progress.text : `${OPEN_TEXT[qa.open]}…`}（已等 ${span(waited(qa))}）`;
 }
 function askCard(prompt, label = '', entry = null, more = {}) {
   const qa = entry || { kind: 'qa', id: randomId(), at: Date.now() / 1000, label, prompt, blocks: [], ...more };
@@ -1207,12 +1250,13 @@ function askCard(prompt, label = '', entry = null, more = {}) {
   const sending = waitingList()[`prep:${qa.id}`];
   if (entry && qa.open === 'preparing' && !(sending && sending.page !== PAGE && sending.until > Date.now())) {
     delete qa.open;
-    qa.blocks.push({ type: 'fail', text: '照片還在傳的時候頁面被關掉了，問題沒有送出。請再問一次。' });
+    qa.blocks.push({ type: 'fail', text: qa.album ? '照片還在傳的時候頁面被關掉了，這一批沒有交出。請再挑一次。'
+      : '照片還在傳的時候頁面被關掉了，問題沒有送出。請再問一次。' });
   }
   const state = el('div', { class: 'state warn' }, '想一下…');
   const shelf = el('div', { class: 'photos' });
   const mine = !!qa.prompt || Array.isArray(qa.photos);  // photos alone are a question too
-  const card = el('div', { class: mine ? 'msg mine' : 'msg' }, el('div', { class: 'meta' }, qa.label, when(qa.at)),
+  const card = el('div', { class: `msg${mine ? ' mine' : ''}${qa.album ? ' album' : ''}` }, el('div', { class: 'meta' }, qa.label, when(qa.at)),
     qa.prompt ? el('div', { class: 'text' }, qa.prompt) : null, shelf, state);
   $('#answers').prepend(card);
   const kept = entry ? Promise.resolve() : keepEntry(qa);
@@ -1288,6 +1332,7 @@ function renderBlock(card, qa, block, save = () => keepEntry(qa)) {
   else if (block.type === 'hca') hcaReplyBlock(card, block.reply, qa, block.from || helpers.assistant);
   else if (block.type === 'fail') card.append(el('div', { class: 'state bad' }, block.text));
   else if (block.type === 'meta') card.append(el('div', { class: 'meta' }, block.text));
+  else if (block.type === 'again') card.append(againBlock(qa, block, save));
   const row = CONTENT.has(block.type) ? actions(qa, block, save) : null;
   if (row) card.lastElementChild.append(row);
 }
@@ -1579,6 +1624,15 @@ const PHOTO_STATES = {
   missing: `${HCA} 沒有收到這張照片，請再傳一次。`,
   unread: `${HCA} 這次沒有讀這張照片（可能還沒更新，或這一戶沒有開放附照片）。請直接打字告訴它照片上寫了什麼。`,
 };
+// The same for a photo from the album, short enough to stand under a small picture.
+const ALBUM_READ = {
+  no_text: '沒有讀到字。',
+  unreadable: '沒有讀到，請再交一次。',
+  missing: '沒有收到，請再交一次。',
+  seen_before: '之前交過了，這次沒有重讀。',
+  over_limit: '超過一批的上限，沒有收。',
+  waiting: '還沒輪到。',
+};
 let picked = [];   // { file, url } for the next question asked from the box
 function showPicked() {
   $('#askPhotos').replaceChildren(...picked.map((item) => el('div', { class: 'photo' },
@@ -1678,10 +1732,19 @@ function showRead(handle, photo) {
   const read = photo.read;
   if (!read) { slot.replaceChildren(); return; }
   if (read.state !== 'read') {
-    slot.replaceChildren(el('div', { class: 'muted' }, PHOTO_STATES[read.state] || PHOTO_STATES.unreadable));
+    const day = read.state === 'seen_before' && seconds(read.at) ? new Date(read.at * 1000) : null;
+    const said = handle.qa.album ? ALBUM_READ : PHOTO_STATES;
+    slot.replaceChildren(el('div', { class: 'muted' },
+      day ? `${day.getMonth() + 1}/${day.getDate()} 交過了，這次沒有重讀。` : said[read.state] || said.unreadable));
     return;
   }
   const words = el('div', { class: 'read' }, read.text);
+  // From an album: HCA keeps none of these words, only what the person ticks on its card (ADR 0055), so they are
+  // not put right here.
+  if (handle.qa.album) {
+    slot.replaceChildren(el('details', {}, el('summary', {}, `讀到的字：${readGlance(read.text)}`), words));
+    return;
+  }
   const status = el('div', { class: 'muted' }, photo.fixed ? `已照你改的告訴${HCA}。` : '');
   const fix = el('button', { class: 'ghost', style: 'font-size:15px' }, '改正');
   const glance = el('summary', {}, `${HCA} 讀到的字：${readGlance(read.text)}`);
@@ -1814,6 +1877,307 @@ async function ask(said = null) {
     for (const photo of card.qa.photos) if (!photo.read) { photo.read = { state: 'unread' }; showRead(card, photo); }
     card.keep();
   }, PHOTO_READ_WAIT);
+}
+
+// ---- photos from the album, a batch the person picks (ADR 0055, first part; the design note of 2026-12-08) ----
+// Offered only when HCA lists `album.import` in what it can do (takeLook). The photos go as file transfers, as with
+// a question, and then, once all are there:
+//   {"type": "cloudyfami.hca.album", "v": 1, "again": false,
+//    "photos": [{"id", "size", "type": "image/jpeg", "width", "height", "sha256",
+//                "source_sha256": of the file as the phone gave it, before it was drawn again,
+//                "taken": "2026-12-01T18:22:05", "taken_zone": "+08:00"}]}   (`taken*` only when the photo says)
+// HCA says how far it has read, each time the whole list, to this phone only:
+//   {"type": "cloudyfami.hca.album.read", "v": 1, "album": that message's id, "batch", "total", "done",
+//    "photos": [{"id", "state": read | no_text | unreadable | missing | seen_before | over_limit | waiting, "text"?, "at"?}],
+//    "text": what to say about it}
+// and then, when something may be worth keeping, asks with a card (questionCard, `ask.album`).
+// A batch is a card in 問問題 like a question with photos (askCard, `qa.album`), so it is kept and shown again the same way.
+const ALBUM_MAX = 10;   // the most the page takes in one batch; hca-agent may lower it for a household, never raise it
+function albumBatch(limits) {
+  const batch = limits && typeof limits === 'object' && !Array.isArray(limits) ? limits['album.batch'] : undefined;
+  return Number.isSafeInteger(batch) && batch >= 1 && batch <= ALBUM_MAX ? batch : ALBUM_MAX;
+}
+const albumMax = () => keptLook().albumMax || ALBUM_MAX;
+const ALBUM_STATES = new Set(['read', ...Object.keys(ALBUM_READ)]);
+let albumPicked = [];   // { file, url }
+function showAlbumPicked() {
+  $('#albumPhotos').replaceChildren(...albumPicked.map((item) => el('div', { class: 'photo' },
+    el('img', { src: item.url, alt: '要交出的照片' }),
+    el('button', { class: 'quiet', onclick: () => {
+      URL.revokeObjectURL(item.url);
+      albumPicked = albumPicked.filter((other) => other !== item);
+      note('#albumNote', '');
+      showAlbumPicked();
+    } }, '拿掉'))));
+  $('#albumPicked').hidden = !albumPicked.length;
+  $('#albumGo').textContent = `交給 HCA（${albumPicked.length} 張）`;
+  $('#albumPick').textContent = albumPicked.length ? '再挑幾張' : '從相簿挑照片給 HCA';
+}
+function pickAlbum(files) {
+  const refused = [];
+  let over = 0;
+  const most = albumMax();
+  for (const file of files) {
+    if (!/^image\//.test(file.type)) refused.push(`「${file.name}」不是照片，沒有加上。`);
+    else if (file.size < 1) refused.push(`「${file.name}」是空的，沒有加上。`);
+    else if (albumPicked.length >= most) over++;
+    else albumPicked.push({ file, url: URL.createObjectURL(file) });
+  }
+  if (over) refused.push(`一次最多交 ${most} 張，多挑的 ${over} 張沒有加上；交完這批再挑。`);
+  note('#albumNote', refused.join(''), refused.length ? 'bad' : '');
+  showAlbumPicked();
+}
+function dropAlbumPicked() {
+  const gone = albumPicked;
+  albumPicked = [];
+  showAlbumPicked();
+  for (const item of gone) URL.revokeObjectURL(item.url);
+}
+// When the photo was taken, from its EXIF, read from the file as the phone gave it (drawing it again drops EXIF):
+// DateTimeOriginal, and OffsetTimeOriginal when there is one. Nothing else in it is read, where it was taken least
+// of all. A JPEG keeps EXIF in APP1 and a HEIC in an item of its own; both have "Exif\0\0" right before the TIFF
+// data, so that is looked for near the start. { taken, taken_zone? } or null; never the file's own date, which on
+// an iPhone is often when it was picked.
+function photoTaken(bytes) {
+  const head = bytes.subarray(0, Math.min(bytes.length, 1 << 20));
+  for (let at = head.indexOf(0x45); at >= 0 && at + 6 < head.length; at = head.indexOf(0x45, at + 1)) {
+    if (head[at + 1] === 0x78 && head[at + 2] === 0x69 && head[at + 3] === 0x66 && head[at + 4] === 0 && head[at + 5] === 0) {
+      const taken = tiffTaken(bytes, at + 6);
+      if (taken) return taken;
+    }
+  }
+  return null;
+}
+function tiffTaken(bytes, start) {
+  try {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start);
+    const little = view.getUint16(0) === 0x4949;
+    if (!little && view.getUint16(0) !== 0x4d4d) return null;
+    const u16 = (at) => view.getUint16(at, little);
+    const u32 = (at) => view.getUint32(at, little);
+    if (u16(2) !== 42) return null;
+    const entry = (ifd, tag) => {
+      for (let n = 0, count = u16(ifd); n < count; n++) if (u16(ifd + 2 + n * 12) === tag) return ifd + 2 + n * 12;
+      return -1;
+    };
+    const exif = entry(u32(4), 0x8769);
+    if (exif < 0) return null;
+    const ifd = u32(exif + 8);
+    const ascii = (tag) => {
+      const at = entry(ifd, tag);
+      if (at < 0 || u16(at + 2) !== 2) return '';
+      const length = u32(at + 4);
+      const from = length <= 4 ? at + 8 : u32(at + 8);
+      return String.fromCharCode(...new Uint8Array(view.buffer, view.byteOffset + from, Math.min(length, 32))).replace(/\0.*$/, '');
+    };
+    const day = /^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)$/.exec(ascii(0x9003));
+    if (!day || day[1] < '1900' || day[2] < '01' || day[2] > '12' || day[3] < '01' || day[3] > '31') return null;
+    const zone = ascii(0x9011);
+    return { taken: `${day[1]}-${day[2]}-${day[3]}T${day[4]}:${day[5]}:${day[6]}`, ...(/^[+-]\d\d:\d\d$/.test(zone) ? { taken_zone: zone } : {}) };
+  } catch (_) { return null; }
+}
+// A photo from the album made ready: what readyPhoto makes, and what only the file as given says.
+async function albumPhoto(file) {
+  let source;
+  try { source = new Uint8Array(await file.arrayBuffer()); } catch (_) { return { failed: '讀不出來' }; }
+  const sourceSha = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', source)));
+  const taken = photoTaken(source);
+  source = null;
+  const photo = await readyPhoto(file);
+  return photo.failed ? photo : { ...photo, source_sha256: sourceSha, ...(taken || {}) };
+}
+// Gives HCA a batch: `items` are { file } picked now, or photos ready as before ({ bytes, ..., source_sha256 }) to
+// be read again (`again`). One that cannot be drawn is left out and said so; the rest go.
+async function giveAlbum(items, again = false) {
+  const hca = helpers.record;
+  if (!hca) { note('#albumNote', `這一戶還沒有接上${HCA}，請告訴 Cloudyfami。`, 'bad'); return false; }
+  const card = askCard('', again ? `請${HCA} 再看一次的照片` : `交給${HCA} 的照片`, null,
+    { to: hca, open: 'preparing', photos: [], album: true, ...(again ? { again: true } : {}) });
+  card.busy = true;
+  waits.add(`prep:${card.qa.id}`);
+  listWaits();
+  const done = () => { card.busy = false; waits.delete(`prep:${card.qa.id}`); listWaits(); };
+  const stop = async (text) => { done(); if (!card.gone) await card.take({ block: { type: 'fail', text } }); };
+  const ready = [];
+  const left = [];
+  for (const [index, item] of items.entries()) {
+    card.state.textContent = `準備第 ${index + 1} 張照片…`;
+    const photo = item.file ? await albumPhoto(item.file) : item;
+    if (card.gone) { done(); return false; }
+    if (photo.failed) left.push(`第 ${index + 1} 張${photo.failed.split('。')[0]}`);
+    else ready.push(photo);
+  }
+  if (left.length) await card.take({ block: { type: 'fail', text: `${left.join('；')}，沒有交出。` }, open: 'preparing' });
+  if (!ready.length) { await stop('這一批沒有交出。'); return false; }
+  for (const [index, photo] of ready.entries()) {
+    let id;
+    try {
+      id = await sendFileBytes(me, hca, `照片${index + 1}.jpg`, photo.bytes,
+        (step, sent, total) => { card.state.textContent = `傳送第 ${index + 1} 張照片… ${Math.round(sent / total * 100)}%`; });
+    } catch (error) {
+      await stop(`第 ${index + 1} 張照片沒有傳成功，這一批沒有交出。請再挑一次。${plain(error, HCA)}`);
+      return false;
+    }
+    if (card.gone) { done(); return false; }
+    await keepFile(`${card.qa.id}/${id}`, card.qa.at, photo.bytes);
+    const kept = { id, size: photo.bytes.length, width: photo.width, height: photo.height, sha256: photo.sha256,
+      source_sha256: photo.source_sha256, ...(photo.taken ? { taken: photo.taken } : {}),
+      ...(photo.taken_zone ? { taken_zone: photo.taken_zone } : {}), read: null };
+    card.qa.photos.push(kept);
+    card.shelf.append(photoView(card, kept));
+  }
+  // Named before it goes: what HCA has read may come back before the sending is over.
+  const request = randomId();
+  Object.assign(card.qa, { request, open: 'sent', changed: Date.now() / 1000 });
+  const body = { type: 'cloudyfami.hca.album', v: 1, again,
+    photos: card.qa.photos.map(({ id, size, width, height, sha256, source_sha256: source, taken, taken_zone: zone }) =>
+      ({ id, size, type: 'image/jpeg', width, height, sha256, source_sha256: source, ...(taken ? { taken } : {}), ...(zone ? { taken_zone: zone } : {}) })) };
+  try {
+    await api('POST', '/v1/messages', await sealedEnvelope(request, me, hca, 'text', encoder.encode(JSON.stringify(body))));
+  } catch (error) {
+    delete card.qa.request;
+    await stop(`照片傳好了，但沒有交出去。請再挑一次。${plain(error, HCA)}`);
+    return false;
+  }
+  done();
+  if (card.gone) return true;
+  await card.keep();
+  if (card.qa.open) showOpen(card);
+  return true;
+}
+// How far HCA has read a batch given here (message `id`): the whole list each time, an older one never over a newer
+// one. True if the batch is on this page; one that is not is passed to the other pages of this person.
+function albumRead(reply, id = '') {
+  const handle = asked.find(({ qa }) => qa.album && qa.request && qa.request === String(reply.album || ''));
+  if (!handle || !Array.isArray(reply.photos)) return false;
+  const { qa } = handle;
+  if (id && (qa.took || []).includes(id)) return true;
+  if (id) qa.took = [...(qa.took || []), id];
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const total = count(reply.total) || qa.photos.length;
+  const done = Math.min(count(reply.done), total);
+  const last = done >= total;
+  if (done < (qa.readDone || 0) || (qa.finished && !last)) return true;
+  qa.readDone = done;
+  qa.progress = last ? null : { done, total, text: words(reply.text, 200) || `已經讀完 ${done} 張，共 ${total} 張。` };
+  for (const photo of qa.photos) {
+    const item = reply.photos.find((one) => one && String(one.id || '') === photo.id);
+    const state = item && ALBUM_STATES.has(item.state) ? item.state : item ? 'unreadable' : '';
+    photo.read = !state ? null : state === 'read' && String(item.text || '').trim() ? { state, text: String(item.text).slice(0, READ_TEXT_MAX) }
+      : state === 'read' ? { state: 'no_text' } : { state, ...(state === 'seen_before' && seconds(item.at) ? { at: item.at } : {}) };
+    showRead(handle, photo);
+  }
+  const seen = qa.photos.filter((photo) => photo.read && photo.read.state === 'seen_before').map((photo) => photo.id);
+  if (!last) { handle.take({ block: null, open: 'reading' }); return true; }
+  if (qa.finished) { handle.keep(); return true; }
+  qa.finished = true;
+  handle.take({ block: { type: 'meta', text: words(reply.text, 200) || `${total} 張都讀完了。` }, open: '' })
+    .then(() => seen.length && !qa.again && handle.take({ block: { type: 'again', photos: seen }, open: '' }));
+  return true;
+}
+// After HCA said some were given before: a button to have it read those again, once.
+function againBlock(qa, block, save) {
+  const button = el('button', { class: 'ghost' }, `請${HCA} 再看一次這 ${block.photos.length} 張`);
+  const status = el('div', { class: 'note' });
+  button.disabled = !!block.used;
+  if (block.used) note(status, '已經請它再看一次了。', 'ok');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    const items = [];
+    for (const id of block.photos) {
+      const photo = (qa.photos || []).find((one) => one.id === id);
+      const bytes = photo && await keptFile(`${qa.id}/${id}`);
+      if (bytes) items.push({ ...photo, bytes });
+    }
+    if (!items.length) { note(status, '這幾張沒有留在這支手機上，請從相簿再挑一次。', 'bad'); return; }
+    if (await giveAlbum(items, true)) { block.used = true; save(); note(status, '已經請它再看一次了。', 'ok'); }
+    else button.disabled = false;
+  });
+  return el('div', {}, el('div', { class: 'row' }, button), status);
+}
+// The card HCA asks with after a batch (`ask.album`): what it read that may be worth keeping, each ticked or not.
+// What it read in words is ticked; what it guessed is not, and says it is a guess. Who may see what is kept: only
+// this person, unless they say the family too, for all of it or item by item.
+const ALBUM_BASIS = new Set(['text', 'look', 'pattern']);
+function albumReading(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.items)) return null;
+  const seen = new Set();
+  const items = value.items.filter((item) => item && Number.isSafeInteger(item.n) && item.n > 0 && !seen.has(item.n)
+    && typeof item.note === 'string' && item.note.trim() && seen.add(item.n)).slice(0, 20).map((item) => ({
+    n: item.n, note: item.note.trim(), guess: ALBUM_BASIS.has(item.basis) ? item.basis !== 'text' : true,
+    photos: (Array.isArray(item.photos) ? item.photos : []).filter((id) => typeof id === 'string').slice(0, 10),
+    taken: typeof item.taken === 'string' && /^\d{4}-\d\d-\d\d/.test(item.taken) ? item.taken.slice(0, 10) : '',
+    checked: item.checked === true && item.basis === 'text',
+    reasons: (Array.isArray(item.reasons) ? item.reasons : []).filter((reason) => typeof reason === 'string' && reason.trim()).slice(0, 5),
+  }));
+  if (!items.length) return null;
+  const nothing = value.nothing && typeof value.nothing === 'object' && typeof value.nothing.text === 'string' ? value.nothing.text.trim() : '';
+  return { items, nothing, family: value.visibility === 'family' };
+}
+// A photo a card names, as kept on this phone with the batch it came in; nothing when this phone did not give it.
+function albumThumb(id) {
+  const handle = asked.find(({ qa }) => qa.album && (qa.photos || []).some((photo) => photo.id === id));
+  if (!handle) return null;
+  const picture = el('img', { alt: '那一張照片' });
+  keptFile(`${handle.qa.id}/${id}`).then((bytes) => {
+    if (!bytes) { picture.remove(); return; }
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+    picture.addEventListener('load', () => URL.revokeObjectURL(url), { once: true });
+    picture.src = url;
+  });
+  return picture;
+}
+// The list to tick, and what was ticked: { keep: [n], family: [n] }. `chosen`: what was answered before, if it was.
+function albumChoices(pile, chosen) {
+  const rows = pile.items.map((item) => {
+    const keep = el('input', { type: 'checkbox' });
+    keep.checked = chosen ? chosen.keep.includes(item.n) : item.checked;
+    const family = el('input', { type: 'checkbox' });
+    family.checked = chosen ? chosen.family.includes(item.n) : pile.family;
+    const share = el('label', { class: 'share' }, family, '家人也看得到');
+    const show = () => { share.hidden = !keep.checked; };
+    keep.addEventListener('change', show);
+    show();
+    const thumbs = item.photos.map(albumThumb).filter(Boolean);
+    const li = el('li', {},
+      el('label', { class: 'pick' }, keep, el('span', {}, `${item.n}. ${item.note}`)),
+      item.guess ? el('div', { class: 'why' }, el('span', { class: 'source guess' }, `${HCA} 的推測`), ' 你勾了才記') : null,
+      item.taken ? el('div', { class: 'why' }, `照片拍攝日：${item.taken.replace(/-/g, '/')}`) : null,
+      ...item.reasons.map((reason) => el('div', { class: 'why' }, reason)),
+      thumbs.length ? el('div', { class: 'thumbs' }, ...thumbs) : null,
+      share);
+    return { item, keep, family, li };
+  });
+  const all = (family) => { for (const row of rows) row.family.checked = family; };
+  const mineOnly = el('input', { type: 'radio', name: `album-${randomId()}` });
+  const everyone = el('input', { type: 'radio', name: mineOnly.name });
+  const shown = () => rows.filter((row) => row.keep.checked);
+  const sync = () => {
+    const ticked = shown();
+    mineOnly.checked = ticked.length > 0 && ticked.every((row) => !row.family.checked);
+    everyone.checked = ticked.length > 0 && ticked.every((row) => row.family.checked);
+  };
+  mineOnly.addEventListener('change', () => { all(false); sync(); });
+  everyone.addEventListener('change', () => { all(true); sync(); });
+  for (const row of rows) { row.keep.addEventListener('change', sync); row.family.addEventListener('change', sync); }
+  sync();
+  const seen = el('div', {}, el('div', { class: 'muted', style: 'margin-top:8px;font-size:15px' }, '勾的這幾項誰看得到：'),
+    el('div', { class: 'album-seen' }, el('label', {}, mineOnly, '只有我'), el('label', {}, everyone, '家人也看得到')));
+  const view = el('div', {}, el('ul', { class: 'album-items' }, ...rows.map((row) => row.li)),
+    pile.nothing ? el('div', { class: 'muted' }, pile.nothing) : null, seen);
+  const picked = () => {
+    const keep = shown().map((row) => row.item.n);
+    const family = shown().filter((row) => row.family.checked).map((row) => row.item.n);
+    return { keep, family };
+  };
+  return { view, picked };
+}
+// What was ticked, said back in words.
+function albumSaid(option, { keep, family }) {
+  if (!keep.length) return option;
+  const list = keep.join('、');
+  const seen = family.length === keep.length ? '家人也看得到' : !family.length ? '只有你看得到' : `第 ${family.join('、')} 項家人也看得到，其他只有你看得到`;
+  return `記下第 ${list} 項（${seen}）`;
 }
 
 // An itinerary HCA asks about (ADR 0054; hca-agent c6a23d8 itineraries.py): `ask.itinerary` = {kind: create | fill |
@@ -1996,10 +2360,15 @@ function questionCard(ask, at, entry = null) {
     && String(ask.relay.words || '').trim() ? ask.relay : null;
   const asker = relay ? String(relay.from || '家人') : HCA;
   const trip = relay ? null : tripReading(ask.itinerary);
+  // HCA's own question answered in the person's own words (hca-agent Q42, 2026-12-09): it comes with
+  // "answer": "text"; `text` alone is taken as knowing, with those words as the answer (home_record.take_answer).
+  const free = !relay && !trip && ask.answer === 'text';
+  const pile = relay || trip ? null : albumReading(ask.album);
   const controls = el('div', {});
   const status = el('div', { class: 'note' });
   const inputs = () => controls.querySelectorAll('button, input, textarea');
-  const hint = trip ? el('div', { class: 'muted' }, '請按上面的按鈕回答；打字回覆不算。') : null;
+  const hint = trip ? el('div', { class: 'muted' }, '請按上面的按鈕回答；打字回覆不算。')
+    : pile ? el('div', { class: 'muted' }, '勾好要記的項目，再按上面的按鈕。') : null;
   const close = (text, tone = '') => {
     for (const input of inputs()) input.disabled = true;
     if (hint) hint.hidden = true;
@@ -2021,10 +2390,11 @@ function questionCard(ask, at, entry = null) {
     }
     close(`你回答了：${said}`, 'ok');
     saved.answered = said;
+    saved.option = fields.option || '';
     keepEntry({ ...saved });
     return true;
   };
-  if (relay) {
+  if (relay || free) {
     // Once answered or past its time, only the question and what was answered stay.
     const done = (sent) => { controls.hidden = sent || !open(); };
     const words = el('textarea', { placeholder: '寫下你的回答', style: 'min-height:66px;margin-top:10px', oninput: () => { if (open()) waiting(); } });
@@ -2039,21 +2409,37 @@ function questionCard(ask, at, entry = null) {
   } else {
     const options = el('div', { class: 'options' });
     // An itinerary card is answered by its buttons alone (HCA takes no note on it), its first one the plain yes.
-    const extra = trip ? null : el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
+    // An album card too: its first option keeps what is ticked (「記下勾選的」), the others keep nothing.
+    const extra = trip || pile ? null : el('input', { type: 'text', placeholder: '想補充的話（可以不填）', autocomplete: 'off' });
+    const choices = pile ? albumChoices(pile, saved.albumAnswer) : null;
     const list = Array.isArray(ask.options) ? ask.options : [];
-    const look = (option) => (saved.answered ? saved.answered === option : trip && option === list[0]) ? '' : 'ghost';
+    const answered = saved.option || saved.answered;
+    const look = (option) => (answered ? answered === option : (trip || pile) && option === list[0]) ? '' : 'ghost';
     for (const option of list) {
       const button = el('button', { class: look(option), onclick: async () => {
+        let fields = { option, ...(extra ? { note: extra.value.trim() } : {}) };
+        let said = String(option);
+        if (choices && option === list[0]) {
+          const chosen = choices.picked();
+          if (!chosen.keep.length) {
+            note(status, `請至少勾一項${list[1] ? `；都不要的話，按「${list[1]}」` : ''}。`, 'bad');
+            return;
+          }
+          const everyone = chosen.family.length === chosen.keep.length;
+          fields = { option, album: { keep: chosen.keep, visibility: everyone ? 'family' : 'private', family: chosen.family } };
+          said = albumSaid(option, chosen);
+          saved.albumAnswer = chosen;
+        }
         button.className = '';
-        if (!await answer({ option, ...(extra ? { note: extra.value.trim() } : {}) }, option)) button.className = look(option);
+        if (!await answer(fields, said)) { button.className = look(option); delete saved.albumAnswer; }
       } }, String(option));
       options.append(button);
     }
-    controls.append(...[options, extra, hint].filter(Boolean));
+    controls.append(...[choices && choices.view, options, extra, hint].filter(Boolean));
   }
   const card = el('div', { class: 'msg question' },
     el('div', { class: 'meta' }, relay ? `${asker}想問你` : `${HCA} 想問你`, when(at)),
-    el('div', { class: 'text', style: 'font-size:17px' }, String(relay ? relay.words || '' : trip ? String(ask.layer1 || '').split('\n')[0] : ask.layer1 || '')),
+    el('div', { class: 'text', style: 'font-size:17px' }, String(relay ? relay.words || '' : trip || pile ? String(ask.layer1 || '').split('\n')[0] : ask.layer1 || '')),
     trip ? tripCard(trip) : null,
     // An itinerary card's reasons say 「依據：…」 themselves (hca-agent itineraries.py SOURCE_REASON).
     ...(Array.isArray(ask.reasons) ? ask.reasons : []).map((reason) => el('div', { class: 'muted' },
@@ -2087,6 +2473,15 @@ async function lateHca(sender, plainBytes, at, id) {
     return;
   }
   if (sender === helpers.record && reply && reply.type === 'cloudyfami.hca.ask') { await questionCard(reply, at); return; }
+  if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.album')) {
+    // How far HCA has read a batch given here; anything else about albums (a later version's) is never a card.
+    try {
+      if (reply.type === 'cloudyfami.hca.album.read' && sender === helpers.record && !albumRead(reply, id) && pages) {
+        pages.postMessage({ albumRead: reply, id, me });
+      }
+    } catch (_) { /* nothing else stops */ }
+    return;
+  }
   if (reply && typeof reply.type === 'string' && reply.type.startsWith('cloudyfami.hca.photo')) {
     // What HCA read on photos asked about here; anything else about photos (a later version's) is never a card.
     try {
@@ -2184,7 +2579,7 @@ function show(tab) {
   for (const pane of document.querySelectorAll('[data-tab]')) pane.hidden = pane.dataset.tab !== tab;
   for (const button of document.querySelectorAll('nav button')) button.classList.toggle('on', button.dataset.go === tab);
   seen();
-  if (tab === 'family') loadFamily();
+  if (tab === 'family') { fullNameOpen = null; loadFamily(); }  // an editor left open elsewhere is drawn anew
   window.scrollTo(0, 0);
 }
 async function start() {
@@ -2207,6 +2602,7 @@ async function start() {
   aboutMe();
   showPush();
   if (pushReady()) pushWorker().catch(() => {});  // so a reminder tapped later opens this page
+  loadNotices();
   await loadPeople().catch((error) => banner(plain(error), 'bad'));
   lookDue();
   await restoreKept();
@@ -2226,16 +2622,19 @@ async function aboutMe() {
 // ---- the family: its members, asking to add one, and bonds with other families (ADR 0045) ----
 const memberText = (member) => member.title && member.title !== member.name ? `${member.title}（${member.name}）` : member.name;
 function showFamily(mine) {
-  familyInfo = { family: mine.family || null, members: mine.members || [], bonded: mine.bonded || [] };
+  familyInfo = { family: mine.family || null, members: mine.members || [], bonded: mine.bonded || [], host: mine.host || null };
   showVouchRow();
   const has = !!familyInfo.family;
   for (const id of ['#familyBox', '#requestBox', '#bondBox']) $(id).hidden = !has;
   if (!has) return;
   $('#familyName').textContent = `你屬於「${familyInfo.family}」家族。家族裡的人都可以互傳，住不同戶也一樣。`;
-  $('#familyMembers').replaceChildren(...familyInfo.members.filter((member) => !member.hca).map((member) =>
+  // The list is drawn again every 15 seconds; not while someone is writing a 本名 in it.
+  if (!fullNameOpen) $('#familyMembers').replaceChildren(...familyInfo.members.filter((member) => !member.hca).map((member) =>
     el('div', { class: 'msg' }, el('div', {}, memberText(member) + (member.name === me ? '（你）' : '')),
+      member.full_name ? el('div', {}, `本名：${member.full_name}`) : null,
       el('div', { class: 'meta' }, el('span', {}, member.household ? `住「${member.household}」` : ''),
-        member.name === me ? null : trustText(member.name)))));
+        member.name === me ? null : trustText(member.name)),
+      fullNameEditor(member))));
   $('#bondedFamilies').replaceChildren(...familyInfo.bonded.map((other) => el('div', { class: 'msg' },
     el('div', {}, `連起來的家族「${other.family}」`),
     el('div', { class: 'meta' }, other.members.filter((member) => !member.hca).map(memberText).join('、') || '還沒有成員'))));
@@ -2245,8 +2644,29 @@ function showFamily(mine) {
   $('#reqHousehold').replaceChildren(...households.map((name) => el('option', { value: name }, name)));
   $('#reqHousehold').value = households.includes(was) ? was : mineHere || households[0] || '';
 }
+// 本名 (2026-12-09): kept by the person themselves or the family's host. Each home's HCA reads it to tell who is
+// meant when that home calls someone its own way; what each home calls them stays with that home's HCA.
+let fullNameOpen = null;
+function fullNameEditor(member) {
+  if (member.external || (member.name !== me && familyInfo.host !== me)) return null;
+  const box = el('input', { type: 'text', maxlength: '40', autocomplete: 'off', placeholder: '例如：王大明', value: member.full_name || '' });
+  const status = el('div', { class: 'note' });
+  const form = el('div', { hidden: true }, box, el('div', { class: 'row' },
+    el('button', { onclick: async () => {
+      try {
+        await api('PUT', `/v1/members/${path(member.name)}/full-name`, { full_name: box.value });
+      } catch (error) { note(status, error.detail || plain(error), 'bad'); return; }
+      fullNameOpen = null;
+      loadFamily();
+    } }, '儲存'),
+    el('button', { class: 'quiet', onclick: () => { fullNameOpen = null; form.hidden = true; open.hidden = false; } }, '取消')), status);
+  const open = el('button', { class: 'ghost', onclick: () => { fullNameOpen = member.name; form.hidden = false; open.hidden = true; box.focus(); } },
+    member.full_name ? '改本名' : '填本名');
+  return el('div', {}, el('div', { class: 'row' }, open), form);
+}
 async function loadFamily() {
   if (!token) return;
+  loadNotices();
   try { showFamily(await api('GET', '/v1/me')); } catch (_) { return; }
   if (!familyInfo.family) return;
   try { showRequests((await api('GET', '/v1/member-requests')).requests || []); } catch (_) { /* keep the last list */ }
@@ -2363,6 +2783,7 @@ function signOut(reason = '') {
   stopVoice();
   $('#question').value = '';
   dropPicked();
+  dropAlbumPicked();
   token = '';
   keep(SLOTS.token, '');
   forgetInvites();
@@ -2649,7 +3070,8 @@ function showDevices(list, current) {
     el('div', {}, String(item.label || '裝置') + (item.id === current ? '（這台）' : '')),
     el('div', { class: 'meta' }, el('span', {}, HOW[item.how] || ''), when(item.created_at),
       item.last_seen ? el('span', {}, `最後上線 ${when(item.last_seen).textContent}`) : null),
-    item.id === current ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => removeDevice(item) }, '移除')))));
+    item.id === current ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => removeDevice(item) }, '移除'),
+      el('button', { class: 'ghost', onclick: () => declareLost(item) }, '遺失或被偷')))));
 }
 async function loadDevices() {
   try { const data = await api('GET', '/v1/devices'); showDevices(data.devices, data.current); } catch (_) { /* keep the last list */ }
@@ -2735,6 +3157,83 @@ if (fromHomeScreen()) {
   if (!$('#deviceLabel').value) $('#deviceLabel').value = onIos() ? 'iPhone 主畫面' : '主畫面';
 }
 $('#pushOff').addEventListener('click', pushOff);
+// ---- a device lost or stolen (2026-12-09, ADR 0045) ----
+// Declared from another device still signed in; the platform signs that one out for good, and the person's other
+// devices too, and tells the family's host. This device then makes a new encryption key, keeps the old one to open
+// what was already sent to it, and vouches for the new one with the person's signing key, which stays: the family
+// takes a key vouched for that way only when the signing key is the one they know (http_link._take_endorsed), so
+// they need not compare codes. The slot remembers the key being replaced until all of that is done, so a reload
+// finishes it.
+const renewSlot = () => `cloudyfami-renew${STORE}/${me}`;
+async function declareLost(item) {
+  if (!confirm(`「${item.label}」遺失或被偷了嗎？\n\n按「確定」之後：\n・那台立刻登出，不能再用。\n・你其他的裝置也會登出，之後要用這台重新配對登入。\n・這台換新的確認碼，家人那邊會自動接受。\n・家族主持人會收到一則通知。`)) return;
+  const record = await keyRecord(me).catch(() => null);
+  if (!record || record.legacy) { note('#devicesNote', '這台存的確認資料一時讀不到，請重新整理頁面再試。', 'bad'); return; }
+  localStorage.setItem(renewSlot(), JSON.stringify({ replaces: toBase64(record.publicRaw) }));
+  let reply;
+  try { reply = await api('POST', `/v1/devices/${path(item.id)}/lost`); } catch (error) {
+    if (error.status) localStorage.removeItem(renewSlot());
+    note('#devicesNote', error.code === 'device' && error.detail ? error.detail : plain(error), 'bad');
+    loadDevices();
+    return;
+  }
+  note('#devicesNote', `「${item.label}」已經登出，正在換新的確認碼…`);
+  try { await renewKeys(me); } catch (_) {
+    note('#devicesNote', `「${item.label}」已經登出，但新的確認碼還沒換好。請重新整理頁面，會自動再試；一直不行請告訴 Cloudyfami。`, 'bad');
+    loadDevices();
+    return;
+  }
+  const others = reply.signed_out.length ? `你另外 ${reply.signed_out.length} 台裝置也登出了，要用這台重新配對登入。` : '';
+  note('#devicesNote', `已讓「${item.label}」登出，這台也換了新的確認碼。${others}${reply.host_told ? '家族主持人會收到通知。' : ''}`, 'ok');
+  aboutMe();
+  startIdentity().catch(() => {});
+}
+async function renewKeys(name) {
+  const pending = JSON.parse(localStorage.getItem(renewSlot()) || 'null');
+  if (!pending) return;
+  if (!pending.box) {
+    const old = await keyRecord(name);
+    if (!old || old.legacy) throw new Error('no key to replace');
+    const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+    const fresh = { pkcs8: new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)),
+      publicRaw: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)), sign: old.sign,
+      retired: [{ at: Math.floor(Date.now() / 1000), pkcs8: old.pkcs8, publicRaw: old.publicRaw }, ...freshRetired(old.retired)] };
+    if (old.sign) {
+      const signing = await signingKeys(old.sign);
+      pending.endorsement = await makeEndorsement(signing.signKey, { subject: name, by: name, kind: 'self',
+        replaces: fromBase64(pending.replaces), boxKey: fresh.publicRaw, signKey: signing.signPublic, at: Math.floor(Date.now() / 1000) });
+    }
+    pending.box = toBase64(fresh.publicRaw);
+    await saveKey(name, fresh);
+    localStorage.setItem(renewSlot(), JSON.stringify(pending));
+  }
+  identities.delete(name);
+  await publishedIdentity(name);
+  if (pending.endorsement) await api('POST', `/v1/keys/${path(name)}/endorsements`, pending.endorsement);
+  localStorage.removeItem(renewSlot());
+}
+
+// ---- notices the platform leaves for this person: a family member's device lost or stolen ----
+let unreadNotices = 0;
+let noticesAnnounced = false;
+async function loadNotices() {
+  let list;
+  try { list = (await api('GET', '/v1/notices')).notices || []; } catch (_) { return; }
+  unreadNotices = list.filter((item) => !item.read).length;
+  $('#noticeBox').hidden = !list.length;
+  $('#notices').replaceChildren(...list.map((item) => el('div', { class: 'msg' }, el('div', {}, item.text),
+    el('div', { class: 'meta' }, when(item.created_at), item.read ? el('span', {}, '已讀') : null),
+    item.read ? null : el('div', { class: 'row' }, el('button', { class: 'ghost', onclick: () => readNotice(item) }, '知道了')))));
+  showNav();
+  if (unreadNotices && !noticesAnnounced) {
+    noticesAnnounced = true;
+    banner(`有 ${unreadNotices} 則家族通知，在「家人」頁。`, 'warn', 8000);
+  }
+}
+async function readNotice(item) {
+  try { await api('POST', `/v1/notices/${path(item.id)}/read`); } catch (_) { /* shown again next time */ }
+  loadNotices();
+}
 
 $('#setupGo').addEventListener('click', tokenLogin);
 $('#inviteGo').addEventListener('click', redeemInvite);
@@ -2863,6 +3362,16 @@ $('#askVoice').addEventListener('click', () => {
 });
 $('#askGo').addEventListener('click', () => { stopVoice(); ask(); });
 $('#askAttach').addEventListener('click', () => $('#askFile').click());
+$('#albumPick').addEventListener('click', () => $('#albumFile').click());
+$('#albumFile').addEventListener('change', () => { pickAlbum([...$('#albumFile').files]); $('#albumFile').value = ''; });
+$('#albumDrop').addEventListener('click', () => { dropAlbumPicked(); note('#albumNote', ''); });
+$('#albumGo').addEventListener('click', async () => {
+  const items = albumPicked.map(({ file }) => ({ file }));
+  if (!items.length) return;
+  dropAlbumPicked();
+  note('#albumNote', '');
+  await giveAlbum(items);
+});
 $('#askFile').addEventListener('change', () => { pick([...$('#askFile').files]); $('#askFile').value = ''; });
 $('#addGo').addEventListener('click', async () => {
   const peer = $('#addName').value.trim();

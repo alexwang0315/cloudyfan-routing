@@ -83,7 +83,22 @@ td button { padding: 3px 10px; font-size: 13px; }
       <div><label for="familyName">新家族的名稱</label><input id="familyName" autocomplete="off" placeholder="例如：研究者家族"></div>
       <button id="addFamily">建立家族</button>
     </div>
+    <p class="muted">主持人：家族裡有人宣告手機遺失或被偷時，平台留一句固定的通知給他。沒有主持人時，通知只出現在下面的「平台通知」。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>家族</th><th>主持人</th><th></th></tr></thead>
+      <tbody id="familyRows"></tbody>
+    </table></div>
     <div id="familyNote" class="note"></div>
+  </section>
+
+  <section>
+    <h2>平台通知 <button id="noticesRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">平台自己留下的固定句，例如有人宣告手機遺失或被偷。收件人是「—」的，表示那個家族沒有主持人或宣告的就是主持人，只有這裡看得到。</p>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>時間</th><th>家族</th><th>收件人</th><th>內容</th><th>已讀</th></tr></thead>
+      <tbody id="noticeRows"></tbody>
+    </table></div>
+    <div id="noticeNote" class="note"></div>
   </section>
 
   <section>
@@ -119,6 +134,18 @@ td button { padding: 3px 10px; font-size: 13px; }
       <tbody id="requestRows"></tbody>
     </table></div>
     <div id="requestNote" class="note"></div>
+  </section>
+
+  <section>
+    <h2>專屬客戶端送審 <button id="customRefresh" class="ghost" style="padding:2px 10px;font-size:13px">重新整理</button></h2>
+    <p class="muted">家人自己登記的專屬客戶端（例如讀備忘錄的捷徑）。登記後只有和官方客戶端一樣的基本能力；其他能力逐項核可、阻擋或要求補件。送出後產生一份營運端簽章的核可單，家裡的 HCA 自己驗章。核可只對申報的那個版本有效。</p>
+    <div id="customPending"></div>
+    <h2 style="margin-top:18px">已登記的專屬客戶端</h2>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>名稱</th><th>登記人</th><th>現在能用</th><th>已阻擋</th><th>核可到期</th><th></th></tr></thead>
+      <tbody id="customRows"></tbody>
+    </table></div>
+    <div id="customNote" class="note"></div>
   </section>
 
   <section>
@@ -251,7 +278,7 @@ async function load() {
     }
     const household = person.role !== 'client' || person.service ? '—'
       : person.household || el('span', { class: 'chip warn' }, '還沒分戶');
-    return el('tr', {}, el('td', {}, person.name), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
+    return el('tr', {}, el('td', {}, person.name, person.full_name ? el('div', { class: 'muted' }, `本名：${person.full_name}`) : null), el('td', {}, person.service ? '平台服務' : ROLES[person.role] || person.role),
       el('td', {}, household),
       el('td', {}, person.role !== 'client' || person.service ? '—'
         : person.family ? `${person.family}${person.title ? `（${person.title}）` : ''}` : el('span', { class: 'chip warn' }, '還沒加入')),
@@ -462,13 +489,39 @@ loadHcas();
 // Families, devices and invite codes (ADR 0045).
 let families = [];
 async function loadFamilies() {
-  try { families = (await call('GET', '/api/families')).families; } catch (error) { note('#familyNote', error.message, 'bad'); }
+  try { showFamilies(await call('GET', '/api/families')); } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+function showFamilies(data) {
+  families = data.families;
+  const hosts = data.hosts || {};
+  $('#familyRows').replaceChildren(...(families.length ? families.map((family) => el('tr', {},
+    el('td', {}, family), el('td', {}, hosts[family] || '—'),
+    el('td', {}, el('button', { class: 'ghost', onclick: () => setHost(family, hosts[family]) }, '設主持人')))) :
+    [el('tr', {}, el('td', { colspan: '3', class: 'muted' }, '還沒有家族'))]));
+}
+async function setHost(family, current) {
+  const typed = await ask(`「${family}」的主持人`, `輸入家族裡一個人在 Cloudyfami 的名稱；輸入「不設」表示不要主持人。${current ? `現在是 ${current}。` : ''}`, '例如：媽媽');
+  if (!typed) return;
+  const host = typed === '不設' ? null : typed;
+  try {
+    showFamilies(await call('POST', `/api/families/${encodeURIComponent(family)}/host`, { host }));
+    note('#familyNote', host ? `「${family}」的主持人是 ${host}。` : `「${family}」不設主持人。`, 'ok');
+  } catch (error) { note('#familyNote', error.message, 'bad'); }
+}
+async function loadNotices() {
+  let data;
+  try { data = await call('GET', '/api/notices'); } catch (error) { note('#noticeNote', error.message, 'bad'); return; }
+  $('#noticeRows').replaceChildren(...(data.notices.length ? data.notices.map((item) => el('tr', {},
+    el('td', {}, when(item.created_at)), el('td', {}, item.family || '—'), el('td', {}, item.recipient || '—'),
+    el('td', {}, item.text), el('td', {}, item.recipient ? (item.read ? '已讀' : '未讀') : '—'))) :
+    [el('tr', {}, el('td', { colspan: '5', class: 'muted' }, '沒有平台通知'))]));
 }
 async function addFamily() {
   const name = $('#familyName').value.trim();
   if (!name) { note('#familyNote', '請填家族的名稱。', 'bad'); return; }
   try {
     families = (await call('POST', '/api/families', { name })).families;
+    await loadFamilies();
     $('#familyName').value = '';
     note('#familyNote', `已建立「${name}」。在下面名單按「家族」把人放進去。`, 'ok');
   } catch (error) { note('#familyNote', error.message, 'bad'); }
@@ -588,11 +641,92 @@ async function breakBond(bond) {
   try { await call('POST', `/api/bonds/${encodeURIComponent(bond.id)}/break`); await loadBonds(); }
   catch (error) { note('#bondNote', error.message, 'bad'); }
 }
+let capabilityText = {};
+async function loadCustom() {
+  let data;
+  try { data = await call('GET', '/api/custom-clients'); } catch (error) { note('#customNote', error.message, 'bad'); return; }
+  capabilityText = Object.fromEntries(data.capabilities.map((item) => [item.code, item.text]));
+  const label = (code) => capabilityText[code] || code;
+  $('#customPending').replaceChildren(...(data.pending.length ? data.pending.map(reviewCard) :
+    [el('p', { class: 'muted' }, '沒有待審核的申報單')]));
+  $('#customRows').replaceChildren(...(data.clients.length ? data.clients.map((item) => el('tr', {},
+    el('td', {}, item.name), el('td', {}, item.owner),
+    el('td', {}, item.allowed.map(label).join('、')),
+    el('td', {}, Object.keys(item.approval ? item.approval.blocked : {}).map(label).join('、') || '—'),
+    el('td', {}, item.approval ? when(item.approval.expires_at) : '—'),
+    el('td', {}, el('div', { class: 'actions' },
+      el('button', { class: 'danger', onclick: () => amendCustom(item, 'block') }, '停用一項'),
+      el('button', { class: 'ghost', onclick: () => amendCustom(item, 'unblock') }, '恢復一項'))))) :
+    [el('tr', {}, el('td', { colspan: '6', class: 'muted' }, '還沒有專屬客戶端'))]));
+}
+function reviewCard(item) {
+  const declared = item.declaration;
+  const rows = Object.entries(declared.capabilities).map(([code, purpose]) => {
+    const result = el('select', {}, el('option', { value: 'approve' }, '核可'), el('option', { value: 'block' }, '阻擋'),
+      el('option', { value: 'more' }, '要補件'));
+    const reason = el('input', { placeholder: '阻擋或補件要寫理由，家人看得到', style: 'width:100%' });
+    return { code, result, reason, row: el('tr', {}, el('td', {}, capabilityText[code] || code), el('td', {}, purpose),
+      el('td', {}, result), el('td', {}, reason)) };
+  });
+  const days = el('input', { type: 'number', min: '1', max: '3650', value: '365', style: 'width:90px' });
+  const program = item.program_bytes == null ? '沒有附程式本體' :
+    el('button', { class: 'ghost', onclick: () => downloadProgram(item) }, `下載程式本體（${item.program_bytes} 位元組）`);
+  return el('div', { class: 'card', style: 'margin:10px 0;padding:10px;border:1px solid var(--line);border-radius:8px' },
+    el('div', {}, el('strong', {}, item.client), ` 由 ${item.filed_by} 送出，${when(item.created_at)}`),
+    el('div', { class: 'muted' }, `版本 ${item.version.slice(0, 16)}…；資料去向：${declared.data_leaves}；私鑰保管：${declared.key_custody}`),
+    declared.note ? el('div', { class: 'muted' }, `備註：${declared.note}`) : null,
+    el('div', {}, program),
+    el('div', { style: 'overflow-x:auto' }, el('table', {},
+      el('thead', {}, el('tr', {}, el('th', {}, '能力'), el('th', {}, '用途'), el('th', {}, '結果'), el('th', {}, '理由'))),
+      el('tbody', {}, ...rows.map((entry) => entry.row)))),
+    el('div', { class: 'row', style: 'margin-top:8px' }, el('span', {}, '核可天數 '), days,
+      el('button', { onclick: () => decideCustom(item, rows, days) }, '送出審核結果')));
+}
+async function downloadProgram(item) {
+  try {
+    const data = await call('GET', `/api/custom-clients/submissions/${encodeURIComponent(item.id)}`);
+    const bytes = Uint8Array.from(atob(data.program), (ch) => ch.charCodeAt(0));
+    const link = el('a', { href: URL.createObjectURL(new Blob([bytes])), download: `${item.client}-${item.version.slice(0, 12)}.bin` });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  } catch (error) { note('#customNote', error.message, 'bad'); }
+}
+async function decideCustom(item, rows, days) {
+  const decisions = Object.fromEntries(rows.map((entry) => [entry.code,
+    { result: entry.result.value, reason: entry.reason.value.trim() || null }]));
+  if (!confirm(`送出 ${item.client} 的審核結果？平台會用營運端金鑰簽一份核可單，家裡的 HCA 以這份為準。`)) return;
+  try {
+    await call('POST', `/api/custom-clients/submissions/${encodeURIComponent(item.id)}/decide`,
+      { decisions, days: Number(days.value) });
+    note('#customNote', `已送出 ${item.client} 的審核結果`, 'ok');
+    await loadCustom();
+  } catch (error) { note('#customNote', error.message, 'bad'); }
+}
+async function amendCustom(item, change) {
+  const codes = Object.entries(capabilityText).map(([code, text]) => `${code}（${text}）`).join('、');
+  const code = await ask(change === 'block' ? `停用 ${item.name} 的一項能力` : `恢復 ${item.name} 的一項能力`,
+    `輸入能力代號：${codes}`, '例如：files');
+  if (!code || !code.trim()) return;
+  let reason = null;
+  if (change === 'block') {
+    reason = await ask(`停用「${capabilityText[code.trim()] || code.trim()}」的理由`, `${item.owner} 看得到。`, '例如：短時間大量傳檔');
+    if (!reason || !reason.trim()) return;
+  }
+  try {
+    await call('POST', `/api/custom-clients/${encodeURIComponent(item.name)}/amend`,
+      { [change]: [code.trim()], reason: reason && reason.trim() });
+    await loadCustom();
+  } catch (error) { note('#customNote', error.message, 'bad'); }
+}
+$('#customRefresh').addEventListener('click', loadCustom);
+loadCustom();
 $('#bondsRefresh').addEventListener('click', loadBonds);
 loadBonds();
 $('#requestsRefresh').addEventListener('click', loadRequests);
 loadRequests();
 $('#addFamily').addEventListener('click', addFamily);
+$('#noticesRefresh').addEventListener('click', loadNotices);
+loadNotices();
 $('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden = true; deviceOwner = null; });
 $('#personSave').addEventListener('click', savePerson);
 $('#personClose').addEventListener('click', () => { $('#personSection').hidden = true; editing = null; });

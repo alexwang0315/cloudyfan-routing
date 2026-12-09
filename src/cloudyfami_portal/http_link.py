@@ -24,6 +24,7 @@ from .endorsement import fingerprint as keys_fingerprint
 from .envelope import Envelope, EnvelopeError, Kind, hca_defect
 from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import FingerprintMismatch, KeyChanged, NoKey, UnknownPeer
+from .custom_clients import CustomClientError
 from .member_requests import RequestError
 from .permission import PHASE_ONE_OPEN, RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
 from .quota import QuotaExceeded, RateLimiter, check_message_size
@@ -292,6 +293,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 log.warning('refused over quota (%s): %s', exc.code, exc)
             except (DeviceError, RequestError, BondError) as exc:
                 status, payload = 400, {'error': str(exc), 'code': 'device'}
+            except CustomClientError as exc:
+                status, payload = 400, {'error': str(exc), 'code': 'custom_client'}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
                 payload = {'error': str(exc), 'code': payload}
@@ -413,6 +416,26 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     raise NotAllowed(f'{principal.name} 不是客戶端，沒有裝置與家族')
                 return principal
 
+            def person():
+                # A custom client is an entrance to the household's HCA, not a family member (ADR 0047):
+                # it does not vouch for keys, bond families, ask to add people or register clients.
+                if registry.is_custom(client().name):
+                    raise NotAllowed(f'{principal.name} 是專屬客戶端，只能和家裡的 HCA 往來，不能管家族與金鑰')
+                return principal
+
+            def custom_client(name, *, viewers):
+                # The custom client called `name`, for those who may see it: itself, its owner, or (with
+                # viewers='all') an HCA of its household too.
+                found = registry.custom.get(name)
+                me = client()
+                if found is None:
+                    raise NotFound(f'{name} 不是專屬客戶端')
+                household = registry.get(name).customer
+                hca = me.customer == household and (me.hca or me.name == f'hca-{household}')
+                if me.name not in (name, found[0]) and not (viewers == 'all' and hca):
+                    raise NotAllowed(f'只有 {name} 本身、登記它的人與那一戶的 HCA 能看')
+                return found
+
             devices = registry.devices
             match method, parts:
                 case 'GET', ['health']:
@@ -424,16 +447,17 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                                  'bonded': registry.bonded_rosters(principal.family)}
                 case 'POST', ['v1', 'bonds']:
                     invited = registry.get(str(self._json().get('with') or ''))
-                    if invited is None or invited.role is not Role.CLIENT or invited.service:
+                    if invited is None or invited.role is not Role.CLIENT or invited.service \
+                            or registry.is_custom(invited.name):
                         raise BondError('找不到這位成員，請輸入對方在 Cloudyfami 的名稱')
-                    return 200, registry.bonds.ask(client().name, principal.family, invited.name,
+                    return 200, registry.bonds.ask(person().name, principal.family, invited.name,
                                                    invited.family).to_json()
                 case 'GET', ['v1', 'bonds']:
                     family = client().family
                     return 200, {'bonds': [{**bond.to_json(), 'log': registry.bonds.log(bond.id)}
                                            for bond in (registry.bonds.of_family(family) if family else [])]}
                 case 'POST', ['v1', 'bonds', bond_id, ('accept' | 'decline') as answer]:
-                    return 200, registry.bonds.answer(bond_id, client().name, answer == 'accept').to_json()
+                    return 200, registry.bonds.answer(bond_id, person().name, answer == 'accept').to_json()
                 case 'DELETE', ['v1', 'bonds', bond_id]:
                     return 200, registry.bonds.end(bond_id, client().name).to_json()
                 case 'GET', ['v1', 'devices']:
@@ -518,12 +542,35 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     sign_key = _b64(data, 'sign_key', 32) if data.get('sign_key') else None
                     return 200, registry.keys.put(name, _public_key(data), sign_key).to_json()
                 case 'POST', ['v1', 'keys', name, 'endorsements']:
-                    return 200, self._endorse(client(), name)
+                    return 200, self._endorse(person(), name)
                 case 'POST', ['v1', 'member-requests']:
                     data = self._json()
-                    request = registry.ask_to_add(client(), data.get('name'), data.get('title'), data.get('household'),
+                    request = registry.ask_to_add(person(), data.get('name'), data.get('title'), data.get('household'),
                                                   data.get('note'))
                     return 200, request.to_json()
+                # ADR 0047: custom clients and the capabilities Cloudyfami approves for them.
+                case 'GET', ['v1', 'capabilities']:
+                    client()
+                    return 200, {'capabilities': [item.to_json() for item in registry.custom.catalogue.values()]}
+                case 'POST', ['v1', 'custom-clients']:
+                    name = self._json().get('name')
+                    token = registry.register_custom(person(), name)
+                    return 200, {'name': name.strip(), 'token': token,
+                                 'allowed': sorted(registry.custom.allowed(name.strip()))}
+                case 'GET', ['v1', 'custom-clients']:
+                    return 200, {'clients': [registry.custom.describe(name)
+                                             for name in registry.custom.of_owner(client().name)]}
+                case 'GET', ['v1', 'custom-clients', name]:
+                    custom_client(name, viewers='all')
+                    return 200, registry.custom.describe(name)
+                case 'PUT', ['v1', 'custom-clients', name, 'version']:
+                    if client().name != name or not registry.is_custom(name):
+                        raise NotAllowed('只有專屬客戶端自己能報它正在跑的版本')
+                    registry.custom.set_running(name, self._json().get('version'))
+                    return 200, registry.custom.describe(name)
+                case 'POST', ['v1', 'custom-clients', name, 'submissions']:
+                    custom_client(name, viewers='own')
+                    return 200, registry.custom.file(name, principal.name, self._json())
                 case 'GET', ['v1', 'member-requests']:
                     if client().family is None:
                         return 200, {'requests': []}
@@ -715,7 +762,11 @@ class DeviceRefused(PortalError):
     """A device, invite or pairing request the portal turned down (ADR 0045); the message says why."""
 
 
-_ERROR_CODES = {'device': DeviceRefused, 'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
+class CustomClientRefused(PortalError):
+    """A custom client's registration or declaration the portal turned down (ADR 0047); the message says why."""
+
+
+_ERROR_CODES = {'device': DeviceRefused, 'custom_client': CustomClientRefused, 'storage_full': StorageFullError, 'chunk_unavailable': ChunkUnavailableError,
                 'conflict': ConflictError, 'unauthorized': Unauthorized, 'forbidden': Forbidden,
                 'not_found': NotFoundError, 'not_permitted': NotPermitted,
                 'rate_limited': OverQuota, 'too_large': OverQuota, 'over_quota': OverQuota}
@@ -930,6 +981,31 @@ class PortalClient:
     def me(self):
         """Who this device signs in as, its family and its devices (ADR 0045)."""
         return self._call('GET', '/v1/me')
+
+    # ----- custom clients (ADR 0047; see docs/custom-clients.md)
+
+    def capabilities(self):
+        return self._call('GET', '/v1/capabilities')['capabilities']
+
+    def register_custom_client(self, name):
+        """Register a custom client of this person's: its name, its token (shown once) and what it may do."""
+        return self._call('POST', '/v1/custom-clients', {'name': name})
+
+    def custom_clients(self):
+        return self._call('GET', '/v1/custom-clients')['clients']
+
+    def custom_client(self, name):
+        """A custom client's owner, running version, latest approval and what it may do now. An HCA verifies
+        the approval with `custom_clients.verify` and the operator key it trusts."""
+        return self._call('GET', f'/v1/custom-clients/{parse.quote(name, safe="")}')
+
+    def report_version(self, version):
+        """A custom client says which version of its program it runs now."""
+        return self._call('PUT', f'/v1/custom-clients/{parse.quote(self.name, safe="")}/version',
+                          {'version': version})
+
+    def submit_custom_client(self, name, declaration):
+        return self._call('POST', f'/v1/custom-clients/{parse.quote(name, safe="")}/submissions', declaration)
 
     def devices(self):
         return self._call('GET', '/v1/devices')
@@ -1245,8 +1321,8 @@ class PortalClient:
                 raise NotPermitted(problem.get('error') or detail, problem.get('reason')) from exc
             if kind is OverQuota:
                 raise OverQuota(problem.get('error') or detail, code) from exc
-            if kind is DeviceRefused:
-                raise DeviceRefused(problem.get('error') or detail) from exc
+            if kind in (DeviceRefused, CustomClientRefused):
+                raise kind(problem.get('error') or detail) from exc
             raise kind(f'{method} {path} failed with {exc.code}: {detail}') from exc
         except (error.URLError, OSError) as exc:
             self.connectivity = self.connectivity.observe(False)

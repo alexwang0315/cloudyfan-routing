@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from . import hca_permissions
 from .bonds import BondError
+from .custom_clients import CustomClientError
 from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
 from .endorsement import OPERATOR, Endorsement, same_fingerprint
 from .endorsement import fingerprint as keys_fingerprint
@@ -210,6 +211,26 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
         case 'POST', ['api', 'member-requests', request_id, 'reject']:
             registry.reject_request(request_id, '營運端', data.get('reason'))
             return 200, {'id': request_id}
+        # ADR 0047: review custom clients' declarations; every decision is an approval signed with the
+        # operator's key, which the household's HCA checks for itself.
+        case 'GET', ['api', 'custom-clients']:
+            custom = registry.custom
+            return 200, {'capabilities': [item.to_json() for item in custom.catalogue.values()],
+                         'pending': custom.submissions(status='pending'),
+                         'clients': [custom.describe(name) for name in custom.owners()]}
+        case 'GET', ['api', 'custom-clients', 'submissions', submission_id]:
+            submission = registry.custom.submission(submission_id, program=True)
+            if submission is None:
+                raise Refused(404, '沒有這份申報單')
+            return 200, submission
+        case 'POST', ['api', 'custom-clients', 'submissions', submission_id, 'decide'] if operator_key is not None:
+            return 200, registry.custom.decide(submission_id, data.get('decisions'), operator_key,
+                                               days=data.get('days'), by=OPERATOR)
+        case 'POST', ['api', 'custom-clients', name, 'amend'] if operator_key is not None:
+            if not registry.is_custom(name):
+                raise Refused(404, f'{name} 不是專屬客戶端')
+            return 200, registry.custom.amend(name, operator_key, by=OPERATOR, block=data.get('block') or (),
+                                              unblock=data.get('unblock') or (), reason=data.get('reason'))
         case 'POST', ['api', 'people', name, 'invite']:
             seconds = FAMILY_INVITE_SECONDS if data.get('long') is True else INVITE_SECONDS
             code, expires_at = registry.devices.invite(name, seconds=seconds)
@@ -274,7 +295,8 @@ class OperatorConsole:
                     status, body = act(registry, method, parts, data, asker, operator_key)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
-                except (RegistryError, EnvelopeError, DeviceError, RequestError, BondError) as error:
+                except (RegistryError, EnvelopeError, DeviceError, RequestError, BondError,
+                        CustomClientError) as error:
                     status, body = 400, {'error': _plain(str(error))}
                 self._answer(status, body)
 

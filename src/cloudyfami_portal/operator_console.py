@@ -29,7 +29,7 @@ from urllib import parse
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import hca_permissions
+from . import hca_permissions, push
 from .bonds import BondError
 from .devices import FAMILY_INVITE_SECONDS, INVITE_SECONDS, DeviceError
 from .endorsement import OPERATOR, Endorsement, same_fingerprint
@@ -129,11 +129,25 @@ def operator_signing_key(db):
     return Ed25519PrivateKey.from_private_bytes(path.read_bytes())
 
 
-def act(registry, method, parts, data, asker=None, operator_key=None):
+def households(registry, switches):
+    """Each household with its switches on the platform (2026-12-10: phone reminders, `push`)."""
+    names = sorted({principal.customer for principal in registry.list()
+                    if principal.role is Role.CLIENT and principal.customer and not principal.service})
+    return [{'household': name, 'push': switches.setting(name)} for name in names]
+
+
+def act(registry, method, parts, data, asker=None, operator_key=None, switches=None):
     """One request's work on the registry, or with an HCA through `asker`: (status, body)."""
     if parts[:2] == ['api', 'hca'] and len(parts) > 2 and asker is None:
         raise Refused(409, '營運主控台沒有設定自己的收發身分（--name 營運台），問不了 HCA')
     match method, parts:
+        case 'GET', ['api', 'households'] if switches is not None:
+            return 200, {'households': households(registry, switches)}
+        case 'POST', ['api', 'households', household, 'push'] if switches is not None:
+            if not isinstance(data.get('enabled'), bool):
+                raise Refused(400, '要寫 enabled: true 或 false')
+            switches.set_setting(household, data['enabled'], by='營運台')
+            return 200, {'households': households(registry, switches)}
         case 'GET', ['api', 'hca']:
             return 200, {'hcas': hca_clients(registry), 'asker': asker.client.name if asker else None}
         case 'GET', ['api', 'hca', hca, 'permissions']:
@@ -220,6 +234,7 @@ def act(registry, method, parts, data, asker=None, operator_key=None):
 class OperatorConsole:
     def __init__(self, db, port=DEFAULT_PORT, client=None):
         registry = Registry(db)
+        switches = self.switches = push.Store(db)
         operator_key = operator_signing_key(db)
         self.operator_public = operator_key.public_key().public_bytes_raw()
         registry.set_operator_sign_key(self.operator_public)
@@ -271,7 +286,7 @@ class OperatorConsole:
                         if not isinstance(data, dict):
                             raise Refused(400, '內容要是 JSON 物件')
                     parts = [parse.unquote(part) for part in url.path.strip('/').split('/')]
-                    status, body = act(registry, method, parts, data, asker, operator_key)
+                    status, body = act(registry, method, parts, data, asker, operator_key, switches)
                 except Refused as error:
                     status, body = error.status, {'error': str(error)}
                 except (RegistryError, EnvelopeError, DeviceError, RequestError, BondError) as error:
@@ -304,6 +319,7 @@ class OperatorConsole:
         self._server.shutdown()
         self._server.server_close()
         self.registry.close()
+        self.switches.close()
 
 
 _PLAIN = [(re.compile(r'(.+) is already registered'), r'「\1」已經登記過了'),

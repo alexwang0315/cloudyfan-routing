@@ -784,8 +784,16 @@ def cmd_serve(args):
     transfers = Transfers(relay, spool, limit=args.spool_limit)
     access_log = (AccessLog(args.access_log, max_bytes=int(args.access_log_max_mb * 1024 * 1024))
                   if args.access_log else None)
+    pusher = None
+    if args.role != 'base' and not args.no_push:
+        from .push import Pusher
+
+        try:
+            pusher = Pusher(args.db, relay, registry, subject=args.push_subject).start()
+        except (OSError, ValueError) as error:
+            raise SettingsError(f'cannot use the push key {args.db}.vapid-key: {error}') from error
     link = HttpLink(relay, args.host, args.port, registry=registry, transfers=transfers, access_log=access_log,
-                    console_origins=args.console_origin)
+                    console_origins=args.console_origin, pusher=pusher)
     stop = threading.Event()
     worker = None
     tidy = threading.Thread(target=_keep_tidy, args=(relay, transfers, retention, stop), daemon=True)
@@ -828,6 +836,8 @@ def cmd_serve(args):
         for thread in (worker, tidy):
             if thread and thread.is_alive():
                 thread.join(timeout=5)
+        if pusher:
+            pusher.stop()
         relay.close()
         registry.close()
         if access_log:
@@ -883,6 +893,10 @@ def build_parser():
                               'once. 0 keeps the metadata (default: 365, at least the time to live)')
     serving.add_argument('--access-log-max-mb', type=float, default=10.0,
                          help='rotate the access log to <file>.1 past this size (default: 10)')
+    serving.add_argument('--no-push', action='store_true',
+                         help='send no reminders to phones (Web Push); /home then offers none')
+    serving.add_argument('--push-subject', default='https://cloudyfami.com',
+                         help='contact the push services are given with each reminder (an https URL or mailto:)')
     serving.add_argument('--spool-limit', type=int, default=DEFAULT_SPOOL_LIMIT,
                          help='bytes of spool shared by unfinished file transfers')
 

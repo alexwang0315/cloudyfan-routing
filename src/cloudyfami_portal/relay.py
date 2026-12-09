@@ -439,6 +439,23 @@ class Relay:
         with self._changed:
             return self._row(message_id) is not None
 
+    def unseen_by(self, message_id, device):
+        """Whether a reminder about a message is worth sending to one of the recipient's devices (see `push`):
+        the message is still here and this device has not got it: not acknowledged by it, nor out on its poll
+        right now. A hand-out that never reached the device (`release`) does not count as getting it. Another
+        device having it does not count either: a page left open on a computer takes every message, and the
+        person may be nowhere near it."""
+        with self._changed:
+            row = self._row(message_id)
+            # Acknowledged by one device, a message stays here for the others (see `ack`), so ACKED still counts.
+            if row is None or row['state'] not in (State.QUEUED.value, State.DELIVERED.value, State.ACKED.value):
+                return False
+            got = self._db.execute('SELECT state, next_attempt_at FROM deliveries WHERE message_id = ? AND device = ?',
+                                   (message_id, device)).fetchone()
+        if got is None:
+            return True
+        return got['state'] != State.ACKED.value and (got['next_attempt_at'] or 0) <= self._clock()
+
     def status(self, message_id, *, wait_for=None, wait=0.0):
         """Return a message's delivery record, optionally waiting until it reaches `wait_for`."""
         deadline = time.monotonic() + wait

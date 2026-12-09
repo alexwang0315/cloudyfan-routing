@@ -86,6 +86,13 @@ td button { padding: 3px 10px; font-size: 13px; }
     <div id="familyNote" class="note"></div>
   </section>
 
+  <section>
+    <h2>每戶的手機提醒</h2>
+    <p class="muted">頁面沒開著時，HCA 或家人傳訊息來，住戶的手機會跳出一句固定的提醒（Web Push，2026-12-10）。第一階段每戶預設開；這裡可以替一戶關掉或打開。</p>
+    <table><thead><tr><th>戶</th><th>手機提醒</th><th></th></tr></thead><tbody id="households"></tbody></table>
+    <div id="householdNote" class="note"></div>
+  </section>
+
   <section id="askSection" hidden>
     <h2 id="askTitle"></h2>
     <p class="muted" id="askText"></p>
@@ -466,6 +473,17 @@ async function addFamily() {
     note('#familyNote', `已建立「${name}」。在下面名單按「家族」把人放進去。`, 'ok');
   } catch (error) { note('#familyNote', error.message, 'bad'); }
 }
+async function loadHouseholds(list) {
+  try { list = list || (await call('GET', '/api/households')).households; } catch (error) { note('#householdNote', error.message, 'bad'); return; }
+  $('#households').replaceChildren(...list.map((item) => el('tr', {}, el('td', {}, item.household),
+    el('td', {}, item.push ? '開' : el('span', { class: 'chip warn' }, '關')),
+    el('td', {}, el('button', { class: 'ghost', onclick: async () => {
+      try {
+        loadHouseholds((await call('POST', `/api/households/${encodeURIComponent(item.household)}/push`, { enabled: !item.push })).households);
+        note('#householdNote', `「${item.household}」的手機提醒已${item.push ? '關掉' : '打開'}。`, 'ok');
+      } catch (error) { note('#householdNote', error.message, 'bad'); }
+    } }, item.push ? '關掉' : '打開')))));
+}
 const HOW = { migrated: '原本的裝置', operator: '營運端發的登入碼', invite: '邀請碼', paired: '由自己的舊裝置配對' };
 let deviceOwner = null;
 async function showDevices(name) {
@@ -579,6 +597,7 @@ $('#deviceClose').addEventListener('click', () => { $('#deviceSection').hidden =
 $('#personSave').addEventListener('click', savePerson);
 $('#personClose').addEventListener('click', () => { $('#personSection').hidden = true; editing = null; });
 loadFamilies();
+loadHouseholds();
 $('#add').addEventListener('click', add);
 $('#refresh').addEventListener('click', load);
 $('#copy').addEventListener('click', async () => {

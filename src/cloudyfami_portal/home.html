@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Cloudyfami">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-180.png">
 <meta name="cloudyfami-build" content="{{BUILD}}">
 <title>Cloudyfami</title>
 <style>
@@ -145,6 +148,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
     <section id="setupChoose">
       <h2>第一次使用</h2>
       <p class="muted" style="margin:0">選一種方式登入就好，這台裝置會記住。</p>
+      <p id="homeScreenFirst" class="note warnbox" hidden>這是從主畫面打開的 Cloudyfami，它跟 Chrome、Safari 裡的是分開的，所以要再登入一次。請在下面「用我的另一台裝置登入」填你的名稱、按「開始」；接著打開 Chrome 裡的 Cloudyfami，到「我的手機」頁的「加一台新裝置」，填上這裡顯示的 6 碼配對碼，把這台加進來。</p>
       <label for="deviceLabel">這台裝置叫什麼</label>
       <input type="text" id="deviceLabel" autocomplete="off" maxlength="40" placeholder="例如：媽媽的 iPhone">
       <h3>我有邀請碼</h3>
@@ -281,7 +285,7 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       </section>
       <section>
         <h2>加一台新裝置</h2>
-        <p class="muted" style="margin:0">在新的手機或電腦打開 cloudyfami.com/home，選「用我的另一台裝置登入」，名稱填 <b id="pairMyName"></b>。新裝置會顯示 6 碼配對碼，填在這裡。</p>
+        <p class="muted" style="margin:0">在新的手機或電腦打開 cloudyfami.com/home，選「用我的另一台裝置登入」，名稱填 <b id="pairMyName"></b>。新裝置會顯示 6 碼配對碼，填在這裡。加到 iPhone 主畫面的 Cloudyfami 也算一台新裝置，一樣這樣加。</p>
         <p class="note warn warnbox">新裝置必須就在你手上。有人打電話請你同意，不要同意。</p>
         <label for="approveCode">新裝置上的配對碼</label>
         <input type="text" id="approveCode" autocomplete="off" inputmode="numeric" maxlength="7">
@@ -292,6 +296,23 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
           <div class="row"><button id="approveSame">一樣，加入這台</button><button id="approveDiffer" class="ghost">不一樣</button></div>
         </div>
         <div id="approveNote" class="note"></div>
+      </section>
+      <section id="pushBox" hidden>
+        <h2>手機提醒</h2>
+        <p class="muted" style="margin:0">頁面沒開著的時候，HCA 有話要問你、或家人傳訊息來，手機會跳出一句提醒。提醒只會寫「有新的消息」這類固定的話，不會出現訊息內容或名字；點一下就打開這個頁面。</p>
+        <div id="pushHow" class="muted" hidden>
+          <p style="margin:8px 0 4px">iPhone 在 Chrome 或 Safari 的分頁裡收不到提醒，要先把 Cloudyfami 加到主畫面：</p>
+          <ol style="margin:0;padding-left:22px">
+            <li>Chrome 按網址列右邊的「分享」（Safari 是畫面下方的「分享」），選「加入主畫面」。</li>
+            <li>從主畫面上的 Cloudyfami 打開。它跟瀏覽器裡的是分開的，第一次要選「用我的另一台裝置登入」，再用這個頁面的「加一台新裝置」把它加進來。</li>
+            <li>在主畫面那個 Cloudyfami 的「我的手機」頁按「開啟提醒」，系統問的時候按「允許」。</li>
+          </ol>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="pushOn" hidden>開啟提醒</button>
+          <button id="pushOff" class="ghost" hidden>關掉提醒</button>
+        </div>
+        <div id="pushNote" class="note"></div>
       </section>
       <section id="devicesBox">
         <h2>我的裝置</h2>
@@ -2184,6 +2205,8 @@ async function start() {
   }
   banner('');
   aboutMe();
+  showPush();
+  if (pushReady()) pushWorker().catch(() => {});  // so a reminder tapped later opens this page
   await loadPeople().catch((error) => banner(plain(error), 'bad'));
   lookDue();
   await restoreKept();
@@ -2637,6 +2660,81 @@ async function removeDevice(item) {
   catch (error) { note('#devicesNote', plain(error), 'bad'); }
   loadDevices();
 }
+
+// ---- reminders on this phone when the page is not open (Web Push, 2026-12-10; the platform's push.py) ----
+// The person presses 開啟提醒 and allows it in the system's own prompt; the subscription is kept against this
+// device. An iPhone gets reminders only from the page added to its home screen.
+const pushReady = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const onIos = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const fromHomeScreen = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+async function pushWorker() { return navigator.serviceWorker.register('/sw.js', { scope: '/' }); }
+async function showPush() {
+  let state;
+  try { state = await api('GET', '/v1/push'); } catch (_) { $('#pushBox').hidden = true; return; }
+  $('#pushBox').hidden = !state.available;
+  if (!state.available) return;
+  const ready = pushReady() && (!onIos() || fromHomeScreen());
+  $('#pushHow').hidden = ready || !onIos();
+  if (!state.enabled) {
+    for (const id of ['#pushOn', '#pushOff']) $(id).hidden = true;
+    note('#pushNote', '這一戶的手機提醒目前沒有開放，需要的話請告訴 Cloudyfami。');
+    return;
+  }
+  if (!ready) {
+    for (const id of ['#pushOn', '#pushOff']) $(id).hidden = true;
+    note('#pushNote', onIos() ? '' : '這個瀏覽器收不到提醒，請改用手機上的 Safari 或 Chrome。');
+    return;
+  }
+  const denied = Notification.permission === 'denied';
+  $('#pushOn').hidden = state.subscribed;
+  $('#pushOff').hidden = !state.subscribed;
+  note('#pushNote', state.subscribed ? '這台手機的提醒已經開了。'
+    : denied ? '這台手機之前選了不允許通知。要開，請到手機的「設定」裡找 Cloudyfami，打開「通知」，再回來按「開啟提醒」。' : '');
+}
+async function pushOn() {
+  $('#pushOn').disabled = true;
+  try {
+    // Asked first, straight from the press: Safari shows its prompt only for a person's own tap.
+    const allowed = await Notification.requestPermission();
+    if (allowed !== 'granted') { note('#pushNote', '沒有允許通知，所以提醒沒有開。之後想開，再按一次「開啟提醒」。', 'bad'); return; }
+    const state = await api('GET', '/v1/push');
+    const worker = await pushWorker();
+    await navigator.serviceWorker.ready;
+    const subscription = await worker.pushManager.getSubscription()
+      || await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64Url(state.key) });
+    await api('PUT', '/v1/push/subscription', subscription.toJSON());
+    note('#pushNote', '提醒開好了。頁面沒開著的時候，有新消息手機會跳出提醒。', 'ok');
+  } catch (error) {
+    note('#pushNote', error.code === 'device' && error.detail ? error.detail : `提醒沒有開成功：${plain(error)}`, 'bad');
+  } finally {
+    $('#pushOn').disabled = false;
+    showPush();
+  }
+}
+async function pushOff() {
+  $('#pushOff').disabled = true;
+  try {
+    const worker = await navigator.serviceWorker.getRegistration('/');
+    const subscription = worker && await worker.pushManager.getSubscription();
+    if (subscription) await subscription.unsubscribe();
+    await api('DELETE', '/v1/push/subscription');
+    note('#pushNote', '這台手機的提醒關掉了。', 'ok');
+  } catch (error) { note('#pushNote', plain(error), 'bad'); } finally {
+    $('#pushOff').disabled = false;
+    showPush();
+  }
+}
+function fromBase64Url(text) {
+  const plainText = atob(text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - text.length % 4) % 4));
+  return Uint8Array.from(plainText, (c) => c.charCodeAt(0));
+}
+$('#pushOn').addEventListener('click', pushOn);
+if (fromHomeScreen()) {
+  // The home-screen app keeps its own storage, apart from Chrome's and Safari's: a new device the first time.
+  $('#homeScreenFirst').hidden = false;
+  if (!$('#deviceLabel').value) $('#deviceLabel').value = onIos() ? 'iPhone 主畫面' : '主畫面';
+}
+$('#pushOff').addEventListener('click', pushOff);
 
 $('#setupGo').addEventListener('click', tokenLogin);
 $('#inviteGo').addEventListener('click', redeemInvite);

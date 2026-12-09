@@ -26,6 +26,7 @@ from .identity import Action, NotAllowed, RegistryError, Role
 from .keys import FingerprintMismatch, KeyChanged, NoKey, UnknownPeer
 from .member_requests import RequestError
 from .permission import PHASE_ONE_OPEN, RELATION_TEXT, SAME_HOUSEHOLD, SERVICE, Refused
+from .push import PushError
 from .quota import QuotaExceeded, RateLimiter, check_message_size
 from .relay import Conflict, NotFound, State
 from .sealing import CHUNK, SealError, fingerprint, open_chunk, open_sealed, seal, seal_chunk
@@ -49,6 +50,9 @@ MAX_BODY_BYTES = max(MAX_REQUEST_BYTES, SEALED_CHUNK_MAX)
 
 CONSOLE = Path(__file__).with_name('console.html')
 HOME = Path(__file__).with_name('home.html')
+SERVICE_WORKER = Path(__file__).with_name('sw.js')
+MANIFEST = Path(__file__).with_name('manifest.webmanifest')
+ICON = Path(__file__).with_name('icon-180.png')
 CLIENT = Path(__file__).with_name('client.js')
 
 
@@ -76,7 +80,8 @@ def page_build(page):
 _LOOPBACK_ORIGIN = re.compile(r'http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?')
 CORS_METHODS = 'GET, POST, PUT, DELETE'
 CORS_HEADERS = 'Authorization, Content-Type'
-OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)), ('GET', ('v1', 'build')),
+OPEN_ROUTES = {('GET', ('health',)), ('GET', ('',)), ('GET', ('console',)), ('GET', ('home',)),
+               ('GET', ('sw.js',)), ('GET', ('manifest.webmanifest',)), ('GET', ('icon-180.png',)), ('GET', ('v1', 'build')),
                # ADR 0045: a new device has no token yet. Starting a pairing and redeeming an invite are limited
                # to PAIRING_PER_MINUTE a minute for each address; following a pairing takes its secret instead.
                ('POST', ('v1', 'pairings')), ('POST', ('v1', 'invites', 'redeem'))}
@@ -112,6 +117,15 @@ class _Unauthenticated(Exception):
 
 class _Page(bytes):
     """An HTML page, as opposed to raw chunk bytes."""
+
+
+class _Asset(bytes):
+    """A file /home needs besides the page (its service worker, manifest and icon), with its own type."""
+
+    def __new__(cls, data, content_type):
+        asset = super().__new__(cls, data)
+        asset.content_type = content_type
+        return asset
 
 
 def _message_id(text):
@@ -212,7 +226,7 @@ class AccessLog:
             self._file.close()
 
 
-def _handler(relay, transfers, registry, access_log, rate, console_origins):
+def _handler(relay, transfers, registry, access_log, rate, console_origins, pusher=None):
     def allowed_origin(origin):
         return origin is not None and (_LOOPBACK_ORIGIN.fullmatch(origin) is not None or origin in console_origins)
 
@@ -290,7 +304,7 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 over = exc.code
                 status, payload = exc.status, {'error': str(exc), 'code': exc.code}
                 log.warning('refused over quota (%s): %s', exc.code, exc)
-            except (DeviceError, RequestError, BondError) as exc:
+            except (DeviceError, RequestError, BondError, PushError) as exc:
                 status, payload = 400, {'error': str(exc), 'code': 'device'}
             except (BadRequest, EnvelopeError, TransferError, RegistryError) as exc:
                 status, payload = (507, 'storage_full') if isinstance(exc, StorageFull) else (400, 'bad_request')
@@ -303,6 +317,8 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 status, payload = 409, {'error': str(exc), 'code': 'conflict'}
             if isinstance(payload, _Page):
                 body, content_type = payload, 'text/html; charset=utf-8'
+            elif isinstance(payload, _Asset):
+                body, content_type = payload, payload.content_type
             elif isinstance(payload, bytes):
                 body, content_type = payload, 'application/octet-stream'
             else:
@@ -336,7 +352,9 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                 self.send_response(status)
                 self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(body)))
-                if not isinstance(payload, _Page):
+                if isinstance(payload, _Asset):
+                    self.send_header('Cache-Control', 'no-cache')
+                elif not isinstance(payload, _Page):
                     self._cors()
                 self.end_headers()
                 self.wfile.write(body)
@@ -472,15 +490,47 @@ def _handler(relay, transfers, registry, access_log, rate, console_origins):
                     return 200, _Page(page_bytes(CONSOLE))
                 case 'GET', ['home']:
                     return 200, _Page(page_bytes(HOME))
+                case 'GET', ['sw.js']:
+                    return 200, _Asset(SERVICE_WORKER.read_bytes(), 'text/javascript; charset=utf-8')
+                case 'GET', ['manifest.webmanifest']:
+                    return 200, _Asset(MANIFEST.read_bytes(), 'application/manifest+json; charset=utf-8')
+                case 'GET', ['icon-180.png']:
+                    return 200, _Asset(ICON.read_bytes(), 'image/png')
+                case 'GET', ['v1', 'push']:
+                    # Reminders on the phone (Web Push, 2026-12-10, see `push`): the key the browser subscribes
+                    # with, whether this household has them on, and whether this device is subscribed.
+                    me = client()
+                    if pusher is None:
+                        return 200, {'available': False}
+                    return 200, {'available': True, 'key': pusher.public_key,
+                                 'enabled': pusher.store.setting(me.customer),
+                                 'subscribed': self._device is not None
+                                 and pusher.store.subscription(self._device.id) is not None}
+                case 'PUT', ['v1', 'push', 'subscription']:
+                    client()
+                    if pusher is None:
+                        raise NotFound('這個平台沒有開提醒')
+                    if self._device is None:
+                        raise RequestError('要用登入的手機或電腦開啟提醒')
+                    pusher.subscribe(self._device, self._json())
+                    return 200, {'subscribed': True}
+                case 'DELETE', ['v1', 'push', 'subscription']:
+                    client()
+                    removed = pusher is not None and self._device is not None \
+                        and pusher.store.unsubscribe(self._device.id)
+                    return 200, {'subscribed': False, 'removed': bool(removed)}
                 case 'GET', ['v1', 'build']:
                     return 200, {'home': page_build(HOME)}
                 case 'POST', ['v1', 'messages']:
                     envelope = Envelope.from_json(self._json())
                     if envelope.kind is Kind.TRANSFER:
                         raise BadRequest('file transfers are registered with POST /v1/transfers')
-                    allow_submit(envelope.kind, envelope.sender, envelope.recipient, envelope.size,
-                                 retry=relay.exists(envelope.message_id))
-                    return 200, {'state': relay.submit(envelope, LINK).value}
+                    retry = relay.exists(envelope.message_id)
+                    allow_submit(envelope.kind, envelope.sender, envelope.recipient, envelope.size, retry=retry)
+                    state = relay.submit(envelope, LINK)
+                    if pusher is not None and not retry and envelope.kind is not Kind.RECEIPT:
+                        pusher.notice(envelope.recipient, envelope.message_id, envelope.sender)
+                    return 200, {'state': state.value}
                 case 'GET', ['v1', 'messages', message_id]:
                     message_id, wait = _message_id(message_id), _wait(query)
                     wait_for = State(query['until'][0]) if 'until' in query else None
@@ -621,14 +671,16 @@ class HttpLink:
     """Serves the relay over HTTP. Clients only ever dial out to it."""
 
     def __init__(self, relay, host='127.0.0.1', port=0, *, registry, transfers=None, access_log=None, rate=None,
-                 console_origins=()):
+                 console_origins=(), pusher=None):
         """Callers are identified by their tokens in `registry`, a `Registry`. Each request is recorded
         in `access_log`, an `AccessLog`, when one is given. `rate` counts each sender's messages per
         minute (#105); by default a fresh `RateLimiter`. Pages from loopback origins, and from
-        `console_origins`, may call it across sites (#107)."""
+        `console_origins`, may call it across sites (#107). `pusher`, a `push.Pusher`, reminds people's
+        phones of messages they have not got (2026-12-10)."""
         relay.per_device = True   # each of a person's devices gets its own copy (ADR 0045)
         self._server = ThreadingHTTPServer((host, port), _handler(relay, transfers, registry, access_log,
-                                                                  rate or RateLimiter(), frozenset(console_origins)))
+                                                                  rate or RateLimiter(), frozenset(console_origins),
+                                                                  pusher))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 

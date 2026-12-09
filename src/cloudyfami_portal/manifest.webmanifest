@@ -1,0 +1,11 @@
+{
+  "name": "Cloudyfami",
+  "short_name": "Cloudyfami",
+  "start_url": "/home",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#1f2430",
+  "theme_color": "#1f2430",
+  "lang": "zh-TW",
+  "icons": [{"src": "/icon-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any"}]
+}

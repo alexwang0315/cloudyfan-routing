@@ -482,3 +482,14 @@ def test_content_kept_for_a_device_that_never_acknowledges_goes_after_the_time_t
     assert relay.claim('爸爸', 'test', device=computer) == []
     relay.close()
     registry.close()
+
+
+def test_a_new_device_that_typed_what_home_calls_the_person_is_told_so(portal):
+    # 2026-12-10: the top of /home shows what the family calls a person; a new device typed that for the name.
+    portal.registry.add_family('測試家族')
+    portal.registry.place('爸爸', family='測試家族', title='老爸')
+    typed = joining.start(portal.url, '老爸', '主畫面')
+    with pytest.raises(DeviceRefused, match='新裝置上填的名稱是「老爸」，那是家裡的叫法.*改填「爸爸」'):
+        joining.Approval.begin(portal.client('爸爸'), typed.code)
+    with pytest.raises(DeviceRefused, match='找不到這個配對碼.*名稱是「媽媽」'):
+        joining.Approval.begin(portal.client('媽媽'), typed.code)   # not what home calls 媽媽: nothing said

@@ -170,8 +170,8 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       <input type="text" id="inviteCode" autocomplete="off" autocapitalize="characters" maxlength="12" placeholder="例如：K7QM 2XHP">
       <div class="row"><button id="inviteGo">用邀請碼登入</button></div>
       <h3>用我的另一台裝置登入</h3>
-      <p class="muted" style="margin:0">你已經在另一台手機或電腦上用 Cloudyfami。那台的「我的手機」頁，寫著這裡要填的名稱。</p>
-      <label for="pairName">你在 Cloudyfami 的名稱</label>
+      <p class="muted" style="margin:0">你已經在另一台手機或電腦上用 Cloudyfami。那台「我的手機」頁的「加一台新裝置」用大字寫著這裡要填的名稱，可以按「複製名稱」；頁面最上面顯示的「爸爸」「媽媽」這類是家裡的叫法，不是這裡要填的。</p>
+      <label for="pairName">你在 Cloudyfami 的名稱（不是家裡的叫法）</label>
       <input type="text" id="pairName" autocomplete="off">
       <div class="row"><button id="pairGo">開始</button></div>
       <details>
@@ -314,7 +314,12 @@ nav .dot { display: inline-block; min-width: 20px; padding: 0 6px; border-radius
       </section>
       <section>
         <h2>加一台新裝置</h2>
-        <p class="muted" style="margin:0">在新的手機或電腦打開 cloudyfami.com/home，選「用我的另一台裝置登入」，名稱填 <b id="pairMyName"></b>。新裝置會顯示 6 碼配對碼，填在這裡。加到 iPhone 主畫面的 Cloudyfami 也算一台新裝置，一樣這樣加。</p>
+        <p class="muted" style="margin:0">在新的手機或電腦打開 cloudyfami.com/home，選「用我的另一台裝置登入」，名稱要填這一個（不是頁面最上面家裡的叫法）：</p>
+        <div class="row" style="align-items:center;margin:6px 0">
+          <span id="pairMyName" class="code big"></span>
+          <button id="pairNameCopy" class="ghost">複製名稱</button>
+        </div>
+        <p class="muted" style="margin:0">新裝置會顯示 6 碼配對碼，填在這裡。加到 iPhone 主畫面的 Cloudyfami 也算一台新裝置，一樣這樣加。</p>
         <p class="note warn warnbox">新裝置必須就在你手上。有人打電話請你同意，不要同意。</p>
         <label for="approveCode">新裝置上的配對碼</label>
         <input type="text" id="approveCode" autocomplete="off" inputmode="numeric" maxlength="7">
@@ -2997,7 +3002,9 @@ async function beginApproving() {
   $('#approveGo').disabled = true;
   let info;
   try { info = await api('GET', `/v1/pairings/${code}`); } catch (error) {
-    stopApproving(error.status === 404 || error.status === 400 ? '找不到這組配對碼：可能打錯、過期，或新裝置填的名稱不是你。'
+    // The platform names the cause when it can, such as a new device that typed what home calls this person.
+    stopApproving(error.code === 'device' && error.detail ? error.detail
+      : error.status === 404 || error.status === 400 ? `找不到這組配對碼：可能打錯、過期，或新裝置填的名稱不是「${me}」。`
       : error.status === 429 ? '試太多次了，請一分鐘後再試。' : plain(error), 'bad');
     return;
   }
@@ -3157,6 +3164,12 @@ if (fromHomeScreen()) {
   if (!$('#deviceLabel').value) $('#deviceLabel').value = onIos() ? 'iPhone 主畫面' : '主畫面';
 }
 $('#pushOff').addEventListener('click', pushOff);
+
+$('#pairNameCopy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(me); note('#approveNote', `已複製「${me}」，到新裝置貼上。`, 'ok'); } catch (_) {
+    note('#approveNote', `複製不了，請照著打：${me}`, 'bad');
+  }
+});
 // ---- a device lost or stolen (2026-12-09, ADR 0045) ----
 // Declared from another device still signed in; the platform signs that one out for good, and the person's other
 // devices too, and tells the family's host. This device then makes a new encryption key, keeps the old one to open
